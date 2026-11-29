@@ -152,5 +152,15 @@ it.each([
     item_id: "id:101", time_ms: 2000, text: "合成弹幕", font_size: 25, color_rgb: 0xFFFFFF, mode: 5,
     checkbox_type: 0, effect_differences: [], account_role: "secondary",
   }} />);
-  expect(markup).toContain(`0分2秒 · 字号 25 · #ffffff · 顶部弹幕 · ${label}`);
+  expect(markup).toContain(`00:02.000 · 字号 25 · #ffffff · 顶部弹幕 · ${label}`);
+  expect(markup).not.toContain("毫秒");
+});
+
+it("formats negative send offsets as signed media time without a unit suffix", () => {
+  const markup = renderToStaticMarkup(<SendAttributes item={{
+    item_id: "id:102", time_ms: -150, text: "合成弹幕", font_size: 25, color_rgb: 0xFFFFFF, mode: 5,
+    checkbox_type: 0, effect_differences: [], account_role: null,
+  }} />);
+  expect(markup).toContain("-00:00.150");
+  expect(markup).not.toContain("毫秒");
 });

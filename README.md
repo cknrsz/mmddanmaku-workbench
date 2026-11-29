@@ -25,9 +25,9 @@
 1. 下载 [Releases](https://github.com/cknrsz/mmddanmaku-workbench/releases) 中的 Windows ZIP 压缩包并解压。
 2. 确保已经安装 Python 3.12 或更高版本。可以在终端运行 `py -0p`，查看本机已安装的 Python 版本。如果没有，请前往 [Python 官网](https://www.python.org/downloads/windows/) 下载安装。安装时建议勾选 `Add Python to PATH`。
 3. 双击 `首次安装.cmd`，程序会尝试创建 Python 虚拟环境并下载所需依赖。默认使用官方 PyPI 源，失败后会尝试清华镜像。
-4. 完事之后双击 `launch-windows.cmd`，程序会启动后端并自动打开前端页面。默认访问地址为 http://127.0.0.1:8000/。
+4. 完事之后双击 `launch-windows.cmd`，程序会启动后端并自动打开前端页面。默认访问地址为 [http://127.0.0.1:8000/](http://127.0.0.1:8000/)。
 5. 点击右上角的登录按钮，使用 B 站客户端扫描二维码即可登录。
-6. 点击右上角的设置，配置弹幕分析时使用的大模型。目前支持 DeepSeek V4.1 Flash，以及通过 ChatGPT 的 OAuth 授权机制登录，使用自己账号可用的订阅额度。ChatGPT 接入为本项目自行实现，并非 OpenAI 官方提供的本工具集成。
+6. 点击右上角的设置，配置弹幕分析时使用的大模型。目前支持 DeepSeek V4.1 Flash，以及通过 ChatGPT 的 OAuth 授权机制登录，使用自己账号可用的订阅额度。
 
 ### 2. 创建项目与拉取弹幕
 

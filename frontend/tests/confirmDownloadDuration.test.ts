@@ -12,5 +12,5 @@ it.each([[1001, true], [-1001, false]] as const)("uses the confirmation result f
     const confirm = vi.fn(() => accepted);
     expect(confirmDownloadDuration(60_000 + difference, 60_000, confirm)).toBe(accepted);
     expect(confirm).toHaveBeenCalledOnce();
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("相差 1.001 秒。\n是否继续下载弹幕？"));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("相差 00:01.001。\n是否继续下载弹幕？"));
   });

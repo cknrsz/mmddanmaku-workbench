@@ -7,5 +7,5 @@ export function confirmDownloadDuration<T extends boolean | Promise<boolean>>(
   if (differenceMs <= 1000) return true;
 
   return confirm(`源视频分 P 时长 ${formatDuration(sourceMs)}，目标视频分 P 时长 ${formatDuration(targetMs)}，` +
-    `相差 ${differenceMs / 1000} 秒。\n是否继续下载弹幕？`);
+    `相差 ${formatDuration(differenceMs)}。\n是否继续下载弹幕？`);
 }

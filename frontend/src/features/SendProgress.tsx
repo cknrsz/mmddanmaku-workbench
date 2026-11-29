@@ -6,7 +6,7 @@ import {
 } from "../api/workbench";
 import { Connection, watchTask } from "../api/taskEvents";
 import { useQuestion } from "../components/QuestionDialog";
-import { formatDuration } from "../formatDuration";
+import { formatDuration, formatDurationSeconds } from "../formatDuration";
 import { DeliveryPanel } from "./DeliveryPanel";
 import { poll } from "../poll";
 
@@ -29,7 +29,7 @@ function RetryTime({ deadline }: { deadline: string }) {
   }, [deadline]);
   const date = new Date(deadline);
   const remainingMs = Math.max(0, date.getTime() - now);
-  return <span className="text-ink-muted">下次尝试 {date.toLocaleTimeString()} · 剩余 {formatDuration(remainingMs)}</span>;
+  return <span className="text-ink-muted">下次尝试 {date.toLocaleTimeString()} · 剩余 {formatDurationSeconds(remainingMs)}</span>;
 }
 
 function PublicationCountdown({ publishAt, now }: { publishAt: number; now: number }) {
@@ -60,7 +60,7 @@ function EstimatedRemainingTime({ remaining, rate }: { remaining: number | null;
   }, [remaining, rate]);
 
   return <span className="ml-auto whitespace-nowrap tabular-nums">
-    预计剩余时间：{remainingMs === null ? "暂不可用" : formatDuration(remainingMs)}
+    预计剩余时间：{remainingMs === null ? "暂不可用" : formatDurationSeconds(remainingMs)}
   </span>;
 }
 

@@ -15,7 +15,7 @@ export function SendAttributes({ item, accountRole = item.account_role }: {
   item: SendItem; accountRole?: SendItem["account_role"];
 }) {
   return <span className="text-ink-muted">
-    {item.time_ms < 0 ? `${item.time_ms} 毫秒` : formatDuration(item.time_ms)} · 字号 {item.font_size} · {danmakuColorLabel(item.color_rgb)} · {danmakuModeLabel(item.mode)}
+    {formatDuration(item.time_ms)} · 字号 {item.font_size} · {danmakuColorLabel(item.color_rgb)} · {danmakuModeLabel(item.mode)}
     {item.checkbox_type === 4 && " · UP 主弹幕"}
     {item.effect_differences.map((effect) => <span key={effect} className="text-warning"> · {effects[effect]}</span>)}
     {accountRole && (accountRole === "secondary" ? " · 次账号发送" : " · 主账号发送")}
