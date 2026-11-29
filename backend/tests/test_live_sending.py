@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from functools import partial
 import sqlite3
@@ -22,7 +23,7 @@ from danmaku.persistence.repository import ProjectSendShareRow, TaskEventRow
 from test_analysis import app_with_inputs, classify, upload_subtitle
 from test_review import get_review, patch_review
 from test_sending import make_run as make_mock_run
-from test_sending import control, deliveries, no_send_delay, resolve, seed_legacy_send, submit
+from test_sending import control, deliveries, mark_simulated, no_send_delay, resolve, seed_send, submit
 from test_workbench import API, PROJECT, connect_session, event_frames, open_client, wait_task
 
 ACCOUNT = "17001"
@@ -31,6 +32,7 @@ CREDENTIAL = {"sessdata": "synthetic-session-value", "bili_jct": "synthetic-csrf
 SECONDARY = "17002"
 SECONDARY_CREDENTIAL = {"sessdata": "synthetic-second-session", "bili_jct": "synthetic-second-csrf"}
 CONFIRM = {"mode": "live", "confirmation": {"account_id": ACCOUNT, "target_cid": CID}}
+LOGIN = f"{API}/bilibili/login"
 NOTICE = "站内转载，因此会将之前的弹幕一并搬运过来（不含弹幕翻译）"
 ADVANCED_RECEIPT = "900000000000000001"
 
@@ -45,7 +47,8 @@ class FakeSource:
         self.items = items
 
     async def parts(self, bvid):
-        return [VideoPart(bvid=bvid, page=page, cid=cid, duration_ms=15_000, title=f"合成分 P{page}")
+        return [VideoPart(bvid=bvid, page=page, cid=cid, duration_ms=15_000, title=f"合成分 P{page}",
+                          owner_id=ACCOUNT)
                 for page, cid in ((1, "72001"), (2, CID))]
 
     async def fetch(self, part, segment, count):
@@ -133,6 +136,8 @@ def transport(monkeypatch):
     calls = []
 
     def handle(request):
+        if request.method == "POST" and request.url.path == "/login/exit/v2":
+            return httpx.Response(200, json={"code": 0})
         assert request.url.host == "api.bilibili.com"
         if request.method == "GET":
             assert request.url.path == "/x/web-interface/nav"
@@ -269,6 +274,165 @@ def test_repost_notice_review_and_live_delivery(tmp_path, transport):
         wait_task(client, duplicate_id, "succeeded")
         assert deliveries(client, duplicate_id)["items"][0]["error_code"] == "duplicate_live_delivery"
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_project_freezes_repost_notice_for_download_merge_and_delivery(tmp_path, transport, enabled):
+    custom = "自定义合成声明"
+    settings = f"{API}/settings"
+    options = {"live_source": FakeSource([sample(0), sample(1, text=NOTICE)]), "bilibili_transport": transport[0],
+               "credential_store": MemoryCredentialStore()}
+    with open_client(tmp_path, **options) as client:
+        headers = connect_session(client)
+        saved = client.put(settings, headers=headers, json={"sending": {
+            "repost_notice_enabled": enabled, "repost_notice_text": custom,
+        }})
+        assert saved.status_code == 200
+        created = client.post(f"{API}/projects?source=bilibili", json=PROJECT, headers=headers)
+        assert created.status_code == 201
+        project = created.json()["id"]
+        changed = client.put(settings, headers=headers, json={"sending": {
+            "repost_notice_enabled": not enabled, "repost_notice_text": "之后项目的合成声明",
+        }})
+        assert changed.status_code == 200
+
+    with open_client(tmp_path, **options) as client:
+        headers = connect_session(client)
+        assert client.get(settings).json() == changed.json()
+        no_send_delay(client, headers)
+        path = f"{API}/projects/{project}"
+        _, run = make_run(client, headers, project=project)
+        rows = get_review(client, f"{path}/review", run)["items"]
+        assert [row["text"] for row in rows if row["checkbox_type"] == 4] == ([custom] if enabled else [])
+        assert [(row["text"], row["checkbox_type"]) for row in rows if row["text"] == NOTICE] == [(NOTICE, 0)]
+
+        pulled = client.post(f"{path}/tasks", headers=headers | {"Idempotency-Key": "second-source"}, json={
+            "kind": "download", "mode": "bilibili", "source_bvid": PROJECT["source_bvid"], "source_page": 2,
+        })
+        assert pulled.status_code == 202, pulled.text
+        wait_task(client, pulled.json()["id"], "succeeded")
+        snapshot_ids = client.get(f"{path}/inputs").json()["merge_snapshot_ids"]
+        assert len(snapshot_ids) == 2
+        merged = client.post(f"{path}/snapshots/merge", headers=headers, json={"snapshot_ids": snapshot_ids})
+        assert merged.status_code == 200, merged.text
+        analysis = classify(client, project, {
+            "kind": "classify", "snapshot_id": merged.json()["id"], "skip_analysis": True,
+        }, headers, key="merged-analysis")
+        assert analysis.status_code == 202, analysis.text
+        merged_run = wait_task(client, analysis.json()["id"], "succeeded")["id"]
+        page = get_review(client, f"{path}/review", merged_run)
+        notices = [row for row in page["items"] if row["checkbox_type"] == 4]
+        assert [(row["text"], row["time_ms"], row["mode"], row["selected"]) for row in notices] == (
+            [(custom, 500, 5, True)] if enabled else []
+        )
+
+        assert account_settings(client, headers).status_code == 200
+        preview = client.get(f"{path}/send-preview", params={"run_id": merged_run, "mode": "live"})
+        assert preview.status_code == 200
+        assert [item["text"] for item in preview.json()["items"] if item["checkbox_type"] == 4] == (
+            [custom] if enabled else []
+        )
+        batch = submit(client, headers, project, merged_run, page["revision"], **CONFIRM)
+        assert batch.status_code == 202, batch.text
+        wait_task(client, batch.json()["id"], "succeeded")
+        calls = transport[1]
+        assert any(call["msg"] == [NOTICE] and "checkbox_type" not in call for call in calls)
+        assert [call["msg"] for call in calls if call.get("checkbox_type") == ["4"]] == ([[custom]] if enabled else [])
+
+
+def test_v36_projects_keep_default_repost_notice_on_first_download(tmp_path):
+    options = {"live_source": FakeSource([])}
+    with open_client(tmp_path, **options) as client:
+        headers = connect_session(client)
+        created = client.post(f"{API}/projects?source=bilibili", json=PROJECT, headers=headers)
+        assert created.status_code == 201
+        project = created.json()["id"]
+    with sqlite3.connect(tmp_path / "workbench.sqlite3") as connection:
+        connection.execute("ALTER TABLE projects DROP COLUMN repost_notice_text")
+        connection.execute("UPDATE schema_version SET version = 36")
+
+    with open_client(tmp_path, **options) as client:
+        headers = connect_session(client)
+        response = client.put(f"{API}/settings", headers=headers, json={"sending": {"repost_notice_enabled": False}})
+        assert response.status_code == 200
+        _, run = make_run(client, headers, project=project)
+        rows = get_review(client, f"{API}/projects/{project}/review", run)["items"]
+        assert [(row["text"], row["checkbox_type"]) for row in rows] == [(NOTICE, 4)]
+
+
+def test_v30_source_payload_migration_preserves_snapshots_review_and_delivery(tmp_path, transport):
+    gateway, calls = transport
+    source = FakeSource([sample(0, font_size=25)])
+    store = MemoryCredentialStore()
+    with open_client(tmp_path, live_source=source, bilibili_transport=gateway, credential_store=store) as client:
+        headers = connect_session(client)
+        no_send_delay(client, headers)
+        project, run = make_run(client, headers)
+        route = f"{API}/projects/{project}"
+        saved_snapshot = client.get(f"{route}/runs/{run}").json()["snapshot_id"]
+        second = client.post(f"{route}/tasks", headers=headers | {"Idempotency-Key": "second"},
+                             json={"kind": "download", "mode": "bilibili", "source_bvid": PROJECT["source_bvid"],
+                                   "source_page": 2}).json()["id"]
+        wait_task(client, second, "succeeded")
+        merged = client.post(f"{route}/snapshots/merge", headers=headers,
+                             json={"snapshot_ids": [saved_snapshot, second]}).json()["id"]
+        merged_items = client.get(f"{route}/snapshots/{merged}/items").json()
+        revision = choose(client, headers, project, run, [(0, True)])
+        review = get_review(client, f"{route}/review", run)
+        assert account_settings(client, headers).status_code == 200
+        batch = submit(client, headers, project, run, revision, **CONFIRM).json()["id"]
+        wait_task(client, batch, "succeeded")
+        delivery = deliveries(client, batch)
+
+    database_path = tmp_path / "workbench.sqlite3"
+    with sqlite3.connect(database_path) as connection:
+        connection.executescript("""
+            CREATE TABLE source_items_v30 (
+                snapshot_id VARCHAR NOT NULL REFERENCES source_snapshots(id),
+                source_key VARCHAR NOT NULL,
+                time_ms INTEGER NOT NULL,
+                raw JSON NOT NULL,
+                normalized JSON NOT NULL,
+                row_created_at INTEGER,
+                PRIMARY KEY (snapshot_id, source_key)
+            );
+            INSERT INTO source_items_v30
+            SELECT i.snapshot_id, i.source_key, i.time_ms, p.raw,
+                   json_set(p.normalized, '$.source_key', i.source_key, '$.delivery_key', i.delivery_key),
+                   i.row_created_at
+            FROM source_items i JOIN source_item_payloads p ON p.id = i.payload_id;
+            DROP TABLE source_items;
+            ALTER TABLE source_items_v30 RENAME TO source_items;
+            CREATE INDEX ix_source_items_time ON source_items (snapshot_id, time_ms, source_key);
+            DROP TABLE source_item_payloads;
+            DROP TABLE source_pulls;
+            UPDATE source_snapshots SET summary = json_remove(summary, '$.content_hash');
+            UPDATE source_items SET normalized = json_remove(normalized, '$.checkbox_type', '$.diagnostic')
+                WHERE source_key NOT LIKE 'notice:%';
+            UPDATE schema_version SET version = 30;
+        """)
+        connection.execute("UPDATE task_events SET row_created_at = 1700000000 WHERE task_id = ?", (saved_snapshot,))
+
+    with open_client(tmp_path, live_source=source, bilibili_transport=gateway, credential_store=store) as client:
+        headers = connect_session(client)
+        assert client.get(f"{route}/snapshots/{merged}/items").json() == merged_items
+        assert get_review(client, f"{route}/review", run) == review
+        assert deliveries(client, batch) == delivery
+        assert client.get(f"{route}/snapshots/{saved_snapshot}/reusable-analysis").json()["run_id"] == run
+        again = client.post(f"{route}/tasks", headers=headers | {"Idempotency-Key": "after-upgrade"},
+                            json={"kind": "download", "mode": "bilibili"}).json()["id"]
+        assert wait_task(client, again, "succeeded")["checkpoint"]["source_snapshot_id"] == saved_snapshot
+        snapshots = client.get(f"{route}/inputs").json()["snapshots"]
+        pull = next(row["last_pull"] for row in snapshots if row["id"] == saved_snapshot)
+        assert pull["unchanged"] and pull["previous_completed_at"] == "2023-11-14T22:13:20Z"
+        assert len(calls) == 1
+
+    with sqlite3.connect(database_path.with_suffix(".sqlite3.v30.bak")) as backup:
+        assert backup.execute("SELECT count(*) FROM source_items").fetchone() == (7,)
+        assert backup.execute("SELECT version FROM schema_version").fetchone() == (30,)
+    with sqlite3.connect(database_path) as upgraded:
+        assert upgraded.execute("SELECT count(*) FROM source_item_payloads").fetchone() == (2,)
+        assert not upgraded.execute("PRAGMA foreign_key_check").fetchall()
 
 
 @pytest.mark.parametrize("downloaded_notice", [False, True])
@@ -450,7 +614,7 @@ def test_assign_accounts(level, secondary_ids):
     assert [row.item_id for row in assigned if row.account_role is None] == ["id:7", "id:8"]
 
 
-@pytest.mark.parametrize("fallback", ["disable", "logout", None])
+@pytest.mark.parametrize("fallback", ["disable", "logout", "primary-logout", None])
 def test_dual_live_preview_freezes_roles_and_schedules_each_account(tmp_path, monkeypatch, live_clock, fallback):
     monkeypatch.setattr(bilibili_sender, "_aid", lambda _: 9001)
     primary_entered, release = Event(), Event()
@@ -463,7 +627,7 @@ def test_dual_live_preview_freezes_roles_and_schedules_each_account(tmp_path, mo
         if request.method == "GET":
             return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "mid": int(account)}})
         if request.url.path == "/login/exit/v2":
-            assert secondary
+            assert secondary == (fallback == "logout")
             return httpx.Response(200, json={"code": 0})
         payload = parse_qs(request.content.decode())
         assert payload["csrf"] == [(SECONDARY_CREDENTIAL if secondary else CREDENTIAL)["bili_jct"]]
@@ -474,7 +638,7 @@ def test_dual_live_preview_freezes_roles_and_schedules_each_account(tmp_path, mo
             while not release.is_set():
                 await asyncio.sleep(0.01)
         if secondary and sum(uid == SECONDARY for uid, _ in posts) == 1:
-            return httpx.Response(429, headers={"Retry-After": "11"})
+            return httpx.Response(200, json={"code": 36703}, headers={"Retry-After": "11"})
         return httpx.Response(200, json={"code": 0, "data": {"dmid_str": str(76000 + len(posts))}})
 
     with open_client(tmp_path, live_source=FakeSource(items), bilibili_transport=httpx.MockTransport(gateway),
@@ -547,8 +711,26 @@ def test_dual_live_preview_freezes_roles_and_schedules_each_account(tmp_path, mo
             response = client.put(f"{API}/settings", headers=headers, json={"sending": {"dual_account_enabled": False}})
             assert response.status_code == 200
         elif fallback == "logout":
-            response = client.delete(f"{API}/bilibili/login/?role=secondary", headers=headers)
+            impact = client.get(f"{LOGIN}/logout-impact?role=secondary").json()
+            assert impact["secondary_impact"] == "takeover"
+            assert client.delete(f"{LOGIN}/?role=secondary", headers=headers).status_code == 409
+            response = client.request("DELETE", f"{LOGIN}/?role=secondary", headers=headers, json={
+                "account_confirmation": impact["account_confirmation"], "secondary_confirmation": "takeover",
+            })
             assert response.status_code == 204, response.text
+        elif fallback == "primary-logout":
+            impact = client.get(f"{LOGIN}/logout-impact").json()
+            assert impact["pause_required"]
+            command = {"account_confirmation": impact["account_confirmation"], "pause_active": True}
+            assert account_settings(client, headers).status_code == 200
+            assert client.request("DELETE", f"{LOGIN}/", headers=headers, json=command).status_code == 409
+            assert client.get(f"{API}/tasks/{task_id}").json()["state"] == "backoff"
+            command["account_confirmation"] = client.get(f"{LOGIN}/logout-impact").json()["account_confirmation"]
+            assert client.request("DELETE", f"{LOGIN}/", headers=headers, json=command).status_code == 204
+            paused = wait_task(client, task_id, "paused")
+            assert paused["next_attempt_at"] == waiting["next_attempt_at"]
+            assert len(posts) == 2
+            return
         if fallback:
             switched = wait_task(client, task_id, "backoff", after_version=waiting["version"])
             assert switched["checkpoint"]["primary_only"]
@@ -588,7 +770,8 @@ def test_dual_live_preview_freezes_roles_and_schedules_each_account(tmp_path, mo
         assert posts[-1] == (SECONDARY, items[3].text)
 
 
-@pytest.mark.parametrize("action", ["pause", "send-cancel", "restart", "secondary-rejected"])
+@pytest.mark.parametrize("action", ["pause", "send-cancel", "restart", "secondary-rejected", "primary-logout",
+                                    "secondary-logout-no-primary"])
 def test_dual_send_drains_or_recovers_both_in_flight_items(tmp_path, transport, live_clock, action):
     gateway, _ = transport
     entered = {"primary": Event(), "secondary": Event()}
@@ -618,6 +801,56 @@ def test_dual_send_drains_or_recovers_both_in_flight_items(tmp_path, transport, 
         assert created.status_code == 202, created.text
         task_id = created.json()["id"]
         assert all(event.wait(5) for event in entered.values())
+        if action == "secondary-logout-no-primary":
+            with client.app.state.tasks.database(write=True) as repository:
+                repository.delete_bilibili_account(LOCAL_OWNER_ID)
+            impact = client.get(f"{LOGIN}/logout-impact?role=secondary").json()
+            assert impact["secondary_impact"] == "wait_for_primary"
+            command = {"account_confirmation": impact["account_confirmation"], "secondary_confirmation": "takeover"}
+            assert client.request("DELETE", f"{LOGIN}/?role=secondary", headers=headers, json=command).status_code == 409
+            command["secondary_confirmation"] = "wait_for_primary"
+            assert client.request("DELETE", f"{LOGIN}/?role=secondary", headers=headers, json=command).status_code == 204
+            for event in release.values():
+                event.set()
+            stopped = wait_for_live_cooldown(client, task_id, live_clock.now)
+            live_clock.advance(7)
+            assert stopped["progress"]["done"] == 2
+            assert client.app.state.tasks.next_send_work(()) is None
+            assert len(calls) == 2
+            assert account_settings(client, headers).status_code == 200
+            wait_for_live_cooldown(client, task_id, live_clock.now)
+            live_clock.advance(7)
+            wait_task(client, task_id, "succeeded")
+            assert [work.account_role for work in calls[2:]] == ["primary", "primary"]
+            return
+        if action == "primary-logout":
+            impact = client.get(f"{LOGIN}/logout-impact").json()
+            assert impact["pause_required"] and impact["preload_confirmation"] is None
+            assert client.delete(f"{LOGIN}/", headers=headers).status_code == 409
+            command = {"account_confirmation": impact["account_confirmation"], "pause_active": True}
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(client.request, "DELETE", f"{LOGIN}/", headers=headers, json=command)
+                try:
+                    stopping = wait_task(client, task_id, "pausing")
+                    assert client.get(f"{API}/settings/bilibili").json()["account_id"] == ACCOUNT
+                    release["primary"].set()
+                    settled = wait_task(client, task_id, "pausing", after_version=stopping["version"])
+                    assert settled["progress"]["done"] == 1
+                    assert not pending.done()
+                    duplicate = client.request("DELETE", f"{LOGIN}/", headers=headers, json=command)
+                    assert duplicate.status_code == 409 and duplicate.json()["error"]["code"] == "bilibili_logout_busy"
+                finally:
+                    for event in release.values():
+                        event.set()
+                paused = wait_task(client, task_id, "paused")
+                assert pending.result(timeout=5).status_code == 204
+            assert client.get(f"{API}/settings/bilibili").json()["account_id"] is None
+            assert [row["status"] for row in deliveries(client, task_id)["items"]] == ["confirmed"] * 2 + ["pending"] * 2
+            assert account_settings(client, headers).status_code == 200
+            assert control(client, headers, paused, "resume").status_code == 202
+            live_clock.advance(7)
+            wait_task(client, task_id, "succeeded")
+            return
         if action == "secondary-rejected":
             release["secondary"].set()
             running = wait_task(client, task_id, "running")
@@ -765,8 +998,8 @@ def test_dual_share_last_pending_item_only_when_it_can_send_sooner(
         assert [attempt["account_role"] for attempt in sent["attempts"]] == [expected_role]
 
 
-@pytest.mark.parametrize("restart", [False, True])
-def test_dual_idle_account_starts_next_batch_after_its_cooldown(tmp_path, transport, live_clock, restart):
+@pytest.mark.parametrize("action", ["continue", "restart", "logout"])
+def test_dual_idle_account_starts_next_batch_after_its_cooldown(tmp_path, transport, live_clock, action):
     head_entered, release_head, next_entered, release_next = (Event() for _ in range(4))
     calls = []
     items = [sample(0), sample(1), sample(2, mode=1, color=0xFFFFFF), sample(3, mode=1, color=0xFFFFFF)]
@@ -817,15 +1050,37 @@ def test_dual_idle_account_starts_next_batch_after_its_cooldown(tmp_path, transp
             assert [(row["status"], row["item"]["account_role"]) for row in head_rows] == [
                 ("in_flight", "primary"), ("pending", "primary"), ("confirmed", "secondary"),
             ]
-            if not restart:
+            if action == "logout":
+                impact = client.get(f"{LOGIN}/logout-impact").json()
+                command = {"account_confirmation": impact["account_confirmation"], "pause_active": True}
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(client.request, "DELETE", f"{LOGIN}/", headers=headers, json=command)
+                    try:
+                        wait_task(client, following, "pausing")
+                        release_head.set()
+                        assert wait_task(client, head, "paused")["progress"]["done"] == 2
+                        assert not pending.done()
+                    finally:
+                        release_head.set()
+                        release_next.set()
+                    assert wait_task(client, following, "paused")["progress"]["done"] == 1
+                    assert pending.result(timeout=5).status_code == 204
+                assert len(calls) == 3
+                return
+            if action == "continue":
                 release_next.set()
                 requeued = wait_task(client, following, "queued", after_version=1)
                 assert requeued["checkpoint"]["started"] and requeued["progress"]["done"] == 1
+                card = client.get(f"{API}/projects/{following_project}").json()
+                assert card["activity"] == {"stage": "send", "running": True, "active": True}
+                listed = next(item for item in client.get(f"{API}/projects").json()["items"]
+                              if item["id"] == following_project)
+                assert listed["send_queue"] == {"position": 1, "total": 1}
         finally:
-            if not restart:
+            if action != "restart":
                 release_head.set()
                 release_next.set()
-        if not restart:
+        if action == "continue":
             wait_for_live_cooldown(client, head, live_clock.now)
             live_clock.advance(7)
             wait_task(client, head, "succeeded")
@@ -845,11 +1100,22 @@ def test_dual_idle_account_starts_next_batch_after_its_cooldown(tmp_path, transp
             assert unknown["attempts"][0]["account_role"] == role
 
 
-def test_primary_only_can_be_selected_at_submission_or_during_delivery(tmp_path, transport, live_clock):
+@pytest.mark.parametrize("restore_dual", [False, True])
+def test_primary_only_can_be_selected_at_submission_or_during_delivery(tmp_path, transport, live_clock, restore_dual):
     gateway, _ = transport
     entered = {role: Event() for role in ("primary", "secondary")}
     release = Event()
     calls = []
+    secondary_response = None
+    secondary_checks = []
+
+    def handle(request):
+        if request.method == "GET" and "synthetic-second-session" in request.headers["cookie"]:
+            secondary_checks.append(request.url.path)
+            assert secondary_response is not None
+            status, payload = secondary_response
+            return httpx.Response(status, json=payload)
+        return gateway.handle_request(request)
 
     class Sender:
         async def send(self, work):
@@ -860,7 +1126,7 @@ def test_primary_only_can_be_selected_at_submission_or_during_delivery(tmp_path,
             return SendResult(outcome="confirmed", receipt=str(78000 + int(work.delivery_id)))
 
     items = [sample(i, mode=1, color=0xFFFFFF) for i in range(4)]
-    with open_client(tmp_path, live_source=FakeSource(items), bilibili_transport=gateway,
+    with open_client(tmp_path, live_source=FakeSource(items), bilibili_transport=httpx.MockTransport(handle),
                      credential_store=MemoryCredentialStore(), live_sender=Sender()) as client:
         headers = connect_session(client)
         assert account_settings(client, headers).status_code == 200
@@ -897,16 +1163,52 @@ def test_primary_only_can_be_selected_at_submission_or_during_delivery(tmp_path,
             assert [row["account_role"] for row in preview["items"]] == [
                 "primary", "secondary", "primary", "primary",
             ]
+            if restore_dual:
+                restore_endpoint = f"{API}/tasks/{task_id}/send-dual"
+                for status, payload, reason in (
+                    (200, {"code": 0, "data": {"isLogin": False}}, "登录已失效"),
+                    (503, {}, "暂时无法验证"),
+                    (200, {"code": 0, "data": {"isLogin": True, "mid": int(SECONDARY)}}, "无法确认次账号等级"),
+                    (200, {"code": 0, "data": {"isLogin": True, "mid": int(SECONDARY),
+                                               "level_info": {"current_level": 0}}}, "答题转正"),
+                ):
+                    secondary_response = (status, payload)
+                    denied = client.post(restore_endpoint, headers=headers)
+                    assert denied.status_code == 409, denied.text
+                    assert reason in denied.json()["error"]["message"]
+                    current = client.get(f"{API}/tasks/{task_id}").json()
+                    assert current["version"] == state["version"]
+                    assert current["checkpoint"]["secondary_upgrade_id"] is None
+
+                secondary_response = (200, {"code": 0, "data": {"isLogin": True, "mid": int(SECONDARY),
+                                                                 "level_info": {"current_level": 3}}})
+                disabled = client.put(f"{API}/settings", headers=headers,
+                                      json={"sending": {"dual_account_enabled": False}})
+                assert disabled.status_code == 200
+                denied = client.post(restore_endpoint, headers=headers)
+                assert denied.status_code == 409 and denied.json()["error"]["code"] == "send_dual_disabled"
+                enable_dual(client, headers)
+                restored = client.post(restore_endpoint, headers=headers)
+                assert restored.status_code == 202, restored.text
+                waiting = restored.json()
+                assert waiting["checkpoint"]["primary_only"]
+                assert waiting["checkpoint"]["secondary_upgrade_id"] == SECONDARY
+                assert client.post(restore_endpoint, headers=headers).json()["version"] == waiting["version"]
+                assert secondary_checks == ["/x/web-interface/nav"] * 7
+                assert len(calls) == 2
+                assert deliveries(client, queued.json()["id"])["batch"]["secondary_account_id"] is None
         finally:
             release.set()
         wait_for_live_cooldown(client, task_id, live_clock.now)
         live_clock.advance(7)
-        wait_for_live_cooldown(client, task_id, live_clock.now)
-        live_clock.advance(7)
-        wait_task(client, task_id, "succeeded")
+        if not restore_dual:
+            wait_for_live_cooldown(client, task_id, live_clock.now)
+            live_clock.advance(7)
+        finished = wait_task(client, task_id, "succeeded")
+        assert finished["checkpoint"]["primary_only"] is not restore_dual
         rows = deliveries(client, task_id)["items"]
         assert [row["attempts"][-1]["account_role"] for row in rows] == [
-            "primary", "secondary", "primary", "primary",
+            "primary", "secondary", "primary", "secondary" if restore_dual else "primary",
         ]
 
 
@@ -1516,26 +1818,23 @@ def test_upgrade_v6_keeps_live_rate_limit_deadline(tmp_path):
         assert backup.execute("SELECT version FROM schema_version").fetchone() == (6,)
 
 
-def test_upgrade_v5_keeps_stage_five_delivery_records(tmp_path):
+def test_upgrade_v5_keeps_stage_five_delivery_records_in_backup(tmp_path):
     options = dict(live_source=FakeSource([sample(0)]))
     with open_client(tmp_path, **options) as client:
         headers = connect_session(client)
         project, run = make_run(client, headers)
         revision = choose(client, headers, project, run, [(0, True)])
-        task_id = seed_legacy_send(client, project, run, revision)
-        previous = deliveries(client, task_id)
+        task_id = seed_send(client, project, run, revision, receipt="mock:synthetic-receipt")
     path = tmp_path / "workbench.sqlite3"
     with sqlite3.connect(path) as connection:
         for table in ("live_send_cooldowns", "live_send_keys", "bilibili_accounts"):
             connection.execute(f"DROP TABLE {table}")
         connection.execute("UPDATE schema_version SET version=5")
-        row = connection.execute("SELECT id, data FROM send_batches").fetchone()
-        connection.execute("UPDATE send_batches SET data=json_remove(?, '$.account_id') WHERE id=?", (row[1], row[0]))
-        connection.execute("UPDATE tasks SET inputs=json_remove(inputs, '$.confirmation') WHERE id=?", (task_id,))
+        mark_simulated(connection, task_id, explicit=False)
 
     with open_client(tmp_path, **options) as client:
         headers = connect_session(client)
-        assert deliveries(client, task_id) == previous
+        assert client.get(f"{API}/tasks/{task_id}/deliveries").status_code == 404
         assert submit(client, headers, project, run, revision, mode="mock").status_code == 422
         assert not client.get(f"{API}/settings/bilibili").json()["configured"]
     with sqlite3.connect(path.with_name(path.name + ".v5.bak")) as backup:
@@ -1543,18 +1842,19 @@ def test_upgrade_v5_keeps_stage_five_delivery_records(tmp_path):
         assert backup.execute("SELECT count(*) FROM send_attempts").fetchone() == (1,)
 
 
-@pytest.mark.parametrize("status,payload,outcome,error", [
-    (429, None, "limited", None),
-    (200, {"code": -509}, "limited", None),
-    (200, {"code": -111}, "blocked", "bilibili_credential_rejected"),
-    (412, None, "blocked", "bilibili_access_denied"),
-    (200, {"code": 62002}, "rejected", "bilibili_video_unavailable"),
-    (200, {"code": 1000}, "rejected", "bilibili_delivery_rejected"),
-    (200, {"code": 0, "data": {}}, "unknown", None),
-    (500, None, "unknown", None),
-    (302, None, "unknown", None),
+@pytest.mark.parametrize("status,payload,outcome,error,scope", [
+    (429, None, "limited", None, "global"),
+    (200, {"code": -509}, "limited", None, "global"),
+    (200, {"code": 36703}, "limited", None, "account"),
+    (200, {"code": -111}, "blocked", "bilibili_credential_rejected", None),
+    (412, None, "blocked", "bilibili_access_denied", None),
+    (200, {"code": 62002}, "rejected", "bilibili_video_unavailable", None),
+    (200, {"code": 1000}, "rejected", "bilibili_delivery_rejected", None),
+    (200, {"code": 0, "data": {}}, "unknown", None, None),
+    (500, None, "unknown", None, None),
+    (302, None, "unknown", None, None),
 ])
-def test_platform_result_mapping_never_follows_redirects(status, payload, outcome, error, monkeypatch):
+def test_platform_result_mapping_never_follows_redirects(status, payload, outcome, error, scope, monkeypatch):
     calls = []
     monkeypatch.setattr(bilibili_sender, "_aid", lambda _: 9001)
 
@@ -1567,10 +1867,11 @@ def test_platform_result_mapping_never_follows_redirects(status, payload, outcom
             gateway = bilibili_sender.BilibiliGateway(client)
             return await gateway.post(BilibiliCredential.model_validate(CREDENTIAL), SendWork(
                 task_id="synthetic-task", delivery_id="synthetic-delivery", account_ref="synthetic-owner",
-                account_id=ACCOUNT, target_cid=CID, target_bvid=PROJECT["target_bvid"], attempt=1, mode="live",
+                account_id=ACCOUNT, target_cid=CID, target_bvid=PROJECT["target_bvid"], attempt=1,
                 item=SendItem(item_id="id:2000", time_ms=1137, text="合成条目", color_rgb=1, font_size=18, mode=5),
             ))
 
     result = asyncio.run(run())
     assert result.outcome == outcome and result.error_code == error and len(calls) == 1
     assert result.retry_after_seconds == (11 if outcome == "limited" else None)
+    assert result.rate_limit_scope == scope

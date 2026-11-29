@@ -2,11 +2,13 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, StringConstraints
+from starlette.concurrency import run_in_threadpool
 
 from danmaku.api.workbench import Cursor, Limit, ReadSession, WriteSession
 from danmaku.domain.sending import (
     LIVE_CAPABILITIES, BilibiliAccountRole, BilibiliCredentialStatus, BilibiliSettingsInput, BilibiliSettingsView,
-    Delivery, DeliveryFilter, DeliveryPage, ResolveDelivery, SendCapabilities, SendPreview, SendRate, SendTiming,
+    Delivery, DeliveryFilter, DeliveryPage, ResolveDelivery, SendBatch, SendCapabilities, SendPreview,
+    SendRate, SendTiming, SendTimingInput,
 )
 from danmaku.domain.workbench import ErrorResponse, NumericId, ResourceId, SendPriority, Task, TaskControl
 
@@ -14,12 +16,29 @@ router = APIRouter(responses={422: {"model": ErrorResponse}})
 DeliveryId = Annotated[str, StringConstraints(pattern=r"^[0-9]{12}$")]
 
 
+class SendPreviewResponse(SendPreview):
+    mode: Literal["live"] = "live"
+
+
+class SendBatchResponse(SendBatch):
+    mode: Literal["live"] = "live"
+
+
+class DeliveryPageResponse(DeliveryPage):
+    batch: SendBatchResponse
+
+
 @router.get("/projects/{project_id}/send-preview")
-def preview_send(
+async def preview_send(
     request: Request, session: ReadSession, project_id: ResourceId, run_id: ResourceId,
     cursor: Cursor = None, limit: Limit = 5, mode: Literal["live"] = "live",
-) -> SendPreview:
-    return request.app.state.tasks.sending.preview(session.principal, project_id, run_id, cursor, limit)
+) -> SendPreviewResponse:
+    if cursor is None:
+        await request.app.state.preload.resolve_uploader(session.principal, project_id, run_id)
+    preview = await run_in_threadpool(
+        request.app.state.tasks.sending.preview, session.principal, project_id, run_id, cursor, limit,
+    )
+    return SendPreviewResponse.model_validate(preview.model_dump())
 
 
 @router.get("/send-capabilities")
@@ -102,6 +121,13 @@ def use_primary_only(request: Request, session: WriteSession, task_id: ResourceI
     return request.app.state.tasks.sending.use_primary_only(session.principal, task_id)
 
 
+@router.post("/tasks/{task_id}/send-dual", status_code=202)
+async def use_dual_accounts(request: Request, session: WriteSession, task_id: ResourceId) -> Task:
+    actor = session.principal
+    login = await request.app.state.bilibili_login.status(actor.id, "secondary", force=True)
+    return await run_in_threadpool(request.app.state.tasks.sending.use_dual_accounts, actor, task_id, login)
+
+
 @router.post("/tasks/{task_id}/send-cancel", status_code=202)
 def cancel_send(request: Request, session: WriteSession, task_id: ResourceId, command: TaskControl) -> Task:
     return request.app.state.tasks.sending.cancel(session.principal, task_id, command)
@@ -118,7 +144,7 @@ def get_send_timing(request: Request, session: ReadSession) -> SendTiming:
 
 
 @router.put("/settings/sending")
-def put_send_timing(request: Request, session: WriteSession, command: SendTiming) -> SendTiming:
+def put_send_timing(request: Request, session: WriteSession, command: SendTimingInput) -> SendTiming:
     return request.app.state.tasks.sending.put_timing(session.principal, command)
 
 
@@ -140,9 +166,11 @@ def list_deliveries(
     cursor: Cursor = None, limit: Limit = 100, page: Annotated[int | None, Query(ge=1)] = None,
     track: Annotated[list[DeliveryId] | None, Query(max_length=10)] = None,
     account_role: BilibiliAccountRole | None = None,
-) -> DeliveryPage:
-    return request.app.state.tasks.sending.list(session.principal, task_id, status, cursor, limit, page, track,
-                                                account_role=account_role)
+) -> DeliveryPageResponse:
+    result = request.app.state.tasks.sending.list(
+        session.principal, task_id, status, cursor, limit, page, track, account_role=account_role,
+    )
+    return DeliveryPageResponse.model_validate(result.model_dump())
 
 
 @router.post("/tasks/{task_id}/deliveries/retry-failed")
@@ -170,7 +198,13 @@ def withdraw_delivery(
 
 
 @router.post("/tasks/{task_id}/deliveries/{delivery_id}/resend", status_code=202)
-def resend_delivery(
+async def resend_delivery(
     request: Request, session: WriteSession, task_id: ResourceId, delivery_id: DeliveryId, command: TaskControl,
 ) -> Task:
-    return request.app.state.tasks.sending.change_delivery(session.principal, task_id, delivery_id, command, resend=True)
+    recovery = await request.app.state.preload.recover_send_plan(
+        session.principal, resend=(task_id, delivery_id, command),
+    )
+    return await run_in_threadpool(
+        request.app.state.tasks.sending.change_delivery, session.principal, task_id, delivery_id, command,
+        resend=True, recovery=recovery,
+    )

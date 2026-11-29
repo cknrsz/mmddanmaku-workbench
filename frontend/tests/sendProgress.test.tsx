@@ -17,19 +17,56 @@ const resumedTask: Task = {
 };
 const limitError = { code: "send_rate_limited", message: "发送限流，等待重试", retryable: true };
 
+it("offers resume after the first publication receipt is handled even with another unknown receipt", () => {
+  const render = (publication_first_needs_review: boolean) => renderToStaticMarkup(<QuestionProvider>
+    <SendProgress task={{
+      ...resumedTask, state: "paused", progress: { ...resumedTask.progress, unknown: publication_first_needs_review ? 2 : 1 },
+      checkpoint: { started: true, publication_first_pending: true, publication_first_needs_review,
+        publication_first_delivery_id: "synthetic-first" },
+    }} csrf="synthetic-csrf" onProgress={() => {}} onTask={() => true} onTaskMissing={() => {}}
+      onControl={() => {}} onUnauthorized={() => {}} />
+  </QuestionProvider>);
+
+  expect(render(true)).not.toContain(">恢复</button>");
+  expect(render(false)).toContain(">恢复</button>");
+});
+
 it.each([
   ["waiting", "正在等待稿件公开"],
   ["checking", "核对计划公开时间"],
   ["blocked", "等待进一步操作"],
+  ["awaiting_decision", "稿件已公开，等待确认装填"],
+  [undefined, "正在等待稿件公开"],
 ] as const)("shows publication status %s for a scheduled batch", (status, label) => {
   const task: Task = {
     ...resumedTask, checkpoint: { publication: "pending" }, next_attempt_at: null,
   };
   const markup = renderToStaticMarkup(<QuestionProvider>
     <SendProgress task={task} csrf="synthetic-csrf" publicationStatus={status}
-      onTask={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
+      onProgress={() => {}} onTask={() => true} onTaskMissing={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
   </QuestionProvider>);
   expect(markup).toContain(`<h3 class="font-semibold">${label}</h3>`);
+  expect(markup.includes("确认装填弹幕</button>")).toBe(status === "awaiting_decision");
+});
+
+it("places the refresh action before the primary account switch while awaiting publication", () => {
+  const account = { state: "ready", next_attempt_at: null, error: null } as const;
+  const task: Task = {
+    ...resumedTask, next_attempt_at: null,
+    checkpoint: { publication: "pending", accounts: { primary: account, secondary: account } },
+  };
+  const render = (current: Task, publicationStatus: "waiting" | "checking" = "waiting") =>
+    renderToStaticMarkup(<QuestionProvider>
+      <SendProgress task={current} csrf="synthetic-csrf" publicationStatus={publicationStatus}
+        publishAt={Date.now() / 1000 + 60} onProgress={() => {}} onTask={() => true} onTaskMissing={() => {}}
+        onControl={() => {}} onUnauthorized={() => {}} />
+    </QuestionProvider>);
+  expect(render(task)).toMatch(/刷新预计公开时间.*改为主账号发送.*取消该投递.*暂停/);
+  expect(render(task, "checking")).not.toContain("刷新预计公开时间");
+  const paused = render({ ...task, state: "paused", checkpoint: { publication: null } });
+  expect(paused).toContain("已暂停");
+  expect(paused).toContain(">恢复</button>");
+  expect(paused).not.toContain("刷新预计公开时间");
 });
 
 it("shows the countdown until publication time and waits for dispatch", () => {
@@ -39,7 +76,7 @@ it("shows the countdown until publication time and waits for dispatch", () => {
     const task: Task = { ...resumedTask, checkpoint: { publication: "pending" }, next_attempt_at: null };
     const render = (status: "waiting" | "checking", publishAt: number) => renderToStaticMarkup(<QuestionProvider>
       <SendProgress task={task} csrf="synthetic-csrf" publicationStatus={status} publishAt={publishAt}
-        onTask={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
+        onProgress={() => {}} onTask={() => true} onTaskMissing={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
     </QuestionProvider>);
     const future = Date.now() / 1000 + 90061;
     expect(render("waiting", future)).toContain("预计公开时间：");
@@ -67,7 +104,7 @@ it.each([
   }, "投递排队中"],
 ] as const)("shows the status for a batch %s", (_scenario, task, label) => {
   const markup = renderToStaticMarkup(<QuestionProvider>
-    <SendProgress task={task} csrf="synthetic-csrf" onTask={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
+    <SendProgress task={task} csrf="synthetic-csrf" onProgress={() => {}} onTask={() => true} onTaskMissing={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
   </QuestionProvider>);
   expect(markup).toContain(`<h3 class="font-semibold">${label}</h3>`);
   if (task.next_attempt_at) expect(markup).toContain("下次尝试");
@@ -83,7 +120,7 @@ it("stacks account countdowns next to the send status and uses two delivery colu
     } },
   };
   const markup = renderToStaticMarkup(<QuestionProvider>
-    <SendProgress task={task} csrf="synthetic-csrf" onTask={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
+    <SendProgress task={task} csrf="synthetic-csrf" onProgress={() => {}} onTask={() => true} onTaskMissing={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
   </QuestionProvider>);
   expect(markup.match(/下次尝试/g)).toHaveLength(2);
   expect(markup).toMatch(/弹幕发送中<\/h3><div class="flex flex-col">.*主账号.*下次尝试.*发送限流，等待重试.*次账号.*下次尝试/);
@@ -91,7 +128,7 @@ it("stacks account countdowns next to the send status and uses two delivery colu
   expect(markup).toContain('data-dual="true"');
 });
 
-it("returns to one delivery column immediately when primary-only is selected", () => {
+it("returns to one delivery column and offers to switch back to dual sending", () => {
   const task: Task = {
     ...resumedTask, state: "running",
     checkpoint: { primary_only: true, accounts: {
@@ -100,9 +137,11 @@ it("returns to one delivery column immediately when primary-only is selected", (
     } },
   };
   const markup = renderToStaticMarkup(<QuestionProvider>
-    <SendProgress task={task} csrf="synthetic-csrf" onTask={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
+    <SendProgress task={task} csrf="synthetic-csrf" onProgress={() => {}} onTask={() => true} onTaskMissing={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
   </QuestionProvider>);
   expect(markup).toContain('data-dual="false"');
+  expect(markup).toContain("改为双账号发送");
+  expect(markup).not.toContain("改为主账号发送");
 });
 
 it.each([

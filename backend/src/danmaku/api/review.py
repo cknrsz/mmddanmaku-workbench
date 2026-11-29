@@ -3,7 +3,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 
 from danmaku.api.workbench import Cursor, Limit, ReadSession, WriteSession
-from danmaku.domain.review import ReviewChange, ReviewCommit, ReviewFilter, ReviewOffset, ReviewPage, ReviewRevision, ReviewText
+from danmaku.domain.review import (
+    ReviewBulkChange, ReviewChange, ReviewCommit, ReviewFilter, ReviewOffset, ReviewPage, ReviewRevision, ReviewText,
+)
 from danmaku.domain.workbench import ErrorResponse, ResourceId
 
 router = APIRouter(responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse},
@@ -23,6 +25,13 @@ def update_review(
     request: Request, session: WriteSession, project_id: ResourceId, command: ReviewChange,
 ) -> ReviewCommit:
     return request.app.state.review.apply(session.principal, project_id, command)
+
+
+@router.patch("/projects/{project_id}/review/selection")
+def update_review_selection(
+    request: Request, session: WriteSession, project_id: ResourceId, command: ReviewBulkChange,
+) -> ReviewCommit:
+    return request.app.state.review.apply_bulk(session.principal, project_id, command)
 
 
 @router.patch("/projects/{project_id}/review/offset")

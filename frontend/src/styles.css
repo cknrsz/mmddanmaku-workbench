@@ -365,6 +365,23 @@
 .workbench[data-backend="disconnected"] :is([role="alert"].text-danger, [data-backend-notice]) {
   display: none;
 }
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  @supports (background-clip: text) {
+    .analysis-summary-shimmer {
+      background: linear-gradient(105deg, var(--color-ink-muted) 35%, var(--color-ink) 50%, var(--color-ink-muted) 65%);
+      background-size: 240% 100%;
+      background-clip: text;
+      color: transparent;
+      animation: analysis-summary-shimmer 1.8s linear infinite;
+    }
+  }
+}
+
+@keyframes analysis-summary-shimmer {
+  from { background-position: 100% 50%; }
+  to { background-position: 0% 50%; }
+}
+
 .help-button { display: inline-grid; place-items: center; width: 1.2em; height: 1.2em; border: 1px solid var(--color-line-strong); border-radius: 0.25rem; font-size: inherit; line-height: 1; }
 .help-button:hover { background: var(--color-panel-muted); }
 .input-type-menu { position: relative; min-width: 5rem; }

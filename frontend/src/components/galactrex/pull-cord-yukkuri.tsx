@@ -13,16 +13,18 @@
  * onPull retains its original meaning: only a click / qualifying pull
  * invokes it. Every completed drag (including short ones) and click
  * generates a new random portrait. A theme change chooses the other character.
- * Pass theme="light" | "dark" from the parent for reliable synchronization.
- * If omitted, common html/body dark-mode attributes are observed.
  */
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { animate, motion, useMotionTemplate, useMotionValue, useTransform } from "motion/react";
+import { useId, useState, type ReactNode } from "react";
+import { motion } from "motion/react";
 import { cx } from "./motion/cx";
-import { useReducedMotion } from "./motion/use-reduced-motion";
+import { usePullCord } from "./motion/use-pull-cord";
 
 type ThemeMode = "light" | "dark";
 type AssetGroup = "back" | "body" | "brows" | "eyes" | "mouths" | "tints" | "hair" | "extras";
+const REQUIRED_GROUPS = ["body", "brows", "eyes", "mouths", "hair"] as const;
+type AssetLists = Record<AssetGroup, readonly string[]>;
+type PortraitAssets = AssetLists & Record<(typeof REQUIRED_GROUPS)[number], readonly [string, ...string[]]>;
+export type YukkuriAssets = Record<ThemeMode, PortraitAssets | null>;
 
 export type PullCordProps = {
   /** As before: called once per successful pull / click. */
@@ -34,10 +36,8 @@ export type PullCordProps = {
   /** Keep optional custom-handle support. When omitted, show the Yukkuri face. */
   handle?: ReactNode;
   className?: string;
-  /** Recommended: bind this to the theme state already used by your page. */
-  theme?: ThemeMode;
-  /** Alternative for projects that keep theme as a boolean. */
-  isDark?: boolean;
+  theme: ThemeMode;
+  assets: PortraitAssets;
   /** Yukkuri image width (default 58.8px, 30% below the previous 84px). */
   avatarWidth?: number;
 };
@@ -45,7 +45,7 @@ export type PullCordProps = {
 // Exact filenames from the uploaded 191-PNG metadata inventory.
 // All source PNGs are 1500x1300 transparent canvases, so overlay them
 // at identical coordinates. Do NOT crop each PNG separately.
-const YUKKURI_FILES: Record<ThemeMode, Record<AssetGroup, readonly string[]>> = {
+const YUKKURI_FILES: Record<ThemeMode, AssetLists> = {
   light: {
     back: ["001_後ろ姿.png", "002_リボン.png"],
     body: ["001_00.png"],
@@ -126,21 +126,33 @@ function pngUrl(mode: ThemeMode, group: AssetGroup, filename: string): string {
     .join("/");
 }
 
-export async function yukkuriAssetsReady(): Promise<boolean> {
-  const urls = (Object.keys(YUKKURI_FILES) as ThemeMode[]).flatMap((mode) =>
-    (Object.keys(YUKKURI_FILES[mode]) as AssetGroup[]).flatMap((group) =>
-      YUKKURI_FILES[mode][group].map((file) => pngUrl(mode, group, file))));
-  try {
-    const results = await Promise.all(urls.map(async (url) => {
-      const response = await fetch(url, { cache: "no-store" });
-      return response.ok && (response.headers.get("content-type") ?? "").startsWith("image/png");
+function hasRequiredLayers(assets: AssetLists): assets is PortraitAssets {
+  return REQUIRED_GROUPS.every((group) => assets[group].length > 0);
+}
+
+export async function loadYukkuriAssets(signal?: AbortSignal): Promise<YukkuriAssets | null> {
+  async function scan(mode: ThemeMode): Promise<PortraitAssets | null> {
+    const files = YUKKURI_FILES[mode];
+    const available: Record<AssetGroup, string[]> = {
+      back: [], body: [], brows: [], eyes: [], mouths: [], tints: [], hair: [], extras: [],
+    };
+    await Promise.all((Object.keys(files) as AssetGroup[]).map(async (group) => {
+      const results = await Promise.all(files[group].map(async (file) => {
+        try {
+          const response = await fetch(pngUrl(mode, group, file), { method: "HEAD", cache: "no-store", signal });
+          return response.ok && response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() === "image/png";
+        } catch { return false; }
+      }));
+      available[group] = files[group].filter((_, index) => results[index]);
     }));
-    return results.every(Boolean);
-  } catch { return false; }
+    return hasRequiredLayers(available) ? available : null;
+  }
+
+  const [light, dark] = await Promise.all([scan("light"), scan("dark")]);
+  return light || dark ? { light, dark } : null;
 }
 
 type Portrait = {
-  mode: ThemeMode;
   brow: string;
   eye: string;
   mouth: string;
@@ -148,57 +160,45 @@ type Portrait = {
   extra: string | null;
 };
 
-function oneOf<T,>(items: readonly T[]): T {
-  return items[Math.floor(Math.random() * items.length)]!;
+function oneOf(items: readonly string[]): string | null {
+  return items[Math.floor(Math.random() * items.length)] ?? null;
 }
 
-function nextPortrait(mode: ThemeMode, previous?: Portrait): Portrait {
-  const list = YUKKURI_FILES[mode];
+function requiredChoice(items: readonly [string, ...string[]]): string {
+  return oneOf(items) ?? items[0];
+}
+
+export function nextPortrait(list: PortraitAssets, previous?: Portrait): Portrait {
   const generate = (): Portrait => ({
-    mode,
-    brow: oneOf(list.brows),
-    eye: oneOf(list.eyes),
-    mouth: oneOf(list.mouths),
+    brow: requiredChoice(list.brows),
+    eye: requiredChoice(list.eyes),
+    mouth: requiredChoice(list.mouths),
     // Effects/props are optional; other facial features are always randomized.
     tint: Math.random() < 0.30 ? oneOf(list.tints) : null,
     extra: Math.random() < 0.22 ? oneOf(list.extras) : null,
   });
   let result = generate();
-  if (!previous || previous.mode !== mode) return result;
+  if (!previous) return result;
 
   // A click must actually change something, even on a rare identical draw.
   for (let attempt = 0; attempt < 10 && isSamePortrait(result, previous); attempt++) {
     result = generate();
   }
-  if (isSamePortrait(result, previous)) {
-    const index = list.eyes.indexOf(previous.eye);
-    result = { ...result, eye: list.eyes[(index + 1) % list.eyes.length]! };
+  if (!isSamePortrait(result, previous)) return result;
+
+  for (const [layer, choices] of [
+    ["eye", list.eyes], ["brow", list.brows], ["mouth", list.mouths],
+    ["tint", [null, ...list.tints]], ["extra", [null, ...list.extras]],
+  ] as const) {
+    const alternative = choices.find((choice) => choice !== previous[layer]);
+    if (alternative !== undefined) return { ...previous, [layer]: alternative };
   }
-  return result;
+  return previous;
 }
 
 function isSamePortrait(a: Portrait, b: Portrait): boolean {
-  return a.mode === b.mode && a.brow === b.brow &&
-    a.eye === b.eye && a.mouth === b.mouth &&
+  return a.brow === b.brow && a.eye === b.eye && a.mouth === b.mouth &&
     a.tint === b.tint && a.extra === b.extra;
-}
-
-function readDomTheme(): ThemeMode {
-  if (typeof document === "undefined") return "light";
-  const root = document.documentElement;
-  const body = document.body;
-  for (const element of [root, body]) {
-    if (!element) continue;
-    const declared = element.getAttribute("data-theme") ??
-      element.getAttribute("data-mode") ?? element.getAttribute("data-color-scheme");
-    if (declared === "dark" || declared === "night") return "dark";
-    if (declared === "light" || declared === "day") return "light";
-    if (element.classList.contains("dark")) return "dark";
-    if (element.classList.contains("light")) return "light";
-  }
-  if (typeof window !== "undefined" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
-  return "light";
 }
 
 function PortraitLayer({
@@ -220,23 +220,22 @@ function PortraitLayer({
   );
 }
 
-function YukkuriPortrait({ portrait }: { portrait: Portrait }) {
-  const { mode } = portrait;
-  const list = YUKKURI_FILES[mode];
+function YukkuriPortrait({ mode, assets, portrait }: { mode: ThemeMode; assets: PortraitAssets; portrait: Portrait }) {
+  const bow = "002_リボン.png";
   return (
     <span aria-hidden="true" className="pointer-events-none absolute inset-0 block">
       {/* Never combine PNGs from different characters. */}
       {/* Cirno's bow sits behind the front face; the rear-facing head
           is deliberately not combined with front-facing expressions. */}
-      {mode === "light" && (
-        <PortraitLayer mode={mode} group="back" filename={list.back[1]!} />
+      {mode === "light" && assets.back.includes(bow) && (
+        <PortraitLayer mode={mode} group="back" filename={bow} />
       )}
-      <PortraitLayer mode={mode} group="body" filename={list.body[0]!} />
+      <PortraitLayer mode={mode} group="body" filename={assets.body[0]} />
       {portrait.tint && <PortraitLayer mode={mode} group="tints" filename={portrait.tint} />}
       <PortraitLayer mode={mode} group="brows" filename={portrait.brow} />
       <PortraitLayer mode={mode} group="eyes" filename={portrait.eye} />
       <PortraitLayer mode={mode} group="mouths" filename={portrait.mouth} />
-      <PortraitLayer mode={mode} group="hair" filename={list.hair[0]!} />
+      <PortraitLayer mode={mode} group="hair" filename={assets.hair[0]} />
       {portrait.extra && <PortraitLayer mode={mode} group="extras" filename={portrait.extra} />}
     </span>
   );
@@ -256,97 +255,39 @@ export function PullCord({
   handle,
   className,
   theme,
-  isDark,
+  assets,
   avatarWidth = 58.8,
 }: PullCordProps) {
-  const reduced = useReducedMotion();
-  const x = useMotionValue(0);
-  const y = useMotionValue(0);
-  const pulled = useRef(false);
-  const dragged = useRef(false);
   const patternId = useId().replace(/:/g, "");
-  const [domTheme, setDomTheme] = useState<ThemeMode>("light");
-  const activeMode: ThemeMode = theme ?? (isDark == null ? domTheme : isDark ? "dark" : "light");
-  const [portrait, setPortrait] = useState<Portrait>(() => nextPortrait(theme ?? (isDark ? "dark" : "light")));
-
-  useEffect(() => {
-    if (theme != null || isDark != null) return;
-    const sync = () => setDomTheme(readDomTheme());
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(document.documentElement, {
-      attributes: true, attributeFilter: ["class", "style", "data-theme", "data-mode", "data-color-scheme"],
-    });
-    if (document.body) {
-      observer.observe(document.body, {
-        attributes: true, attributeFilter: ["class", "style", "data-theme", "data-mode", "data-color-scheme"],
-      });
-    }
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    media.addEventListener?.("change", sync);
-    return () => {
-      observer.disconnect();
-      media.removeEventListener?.("change", sync);
-    };
-  }, [theme, isDark]);
-
-  useEffect(() => {
-    // Covers real theme changes from onPull and from outside this component.
-    setPortrait((previous) =>
-      previous.mode === activeMode ? previous : nextPortrait(activeMode, previous)
-    );
-  }, [activeMode]);
+  const [selection, setSelection] = useState(() => ({ assets, portrait: nextPortrait(assets) }));
+  if (selection.assets !== assets) {
+    setSelection({ assets, portrait: nextPortrait(assets) });
+  }
 
   const shufflePortrait = () => {
-    setPortrait((previous) => nextPortrait(activeMode, previous));
+    setSelection((previous) => ({
+      assets,
+      portrait: nextPortrait(assets, previous.assets === assets ? previous.portrait : undefined),
+    }));
   };
 
-  // The MotionValues, constraints and animation constants below are original.
-  // Only cosmetic rope endpoint is shifted up to meet the portrait's hair.
-  const restingLength = length;
   const faceHeight = avatarWidth * 1300 / 1500;
+  // Shift the visible rope endpoint up to meet the portrait's hair.
   const attachOffset = faceHeight / 2 - faceHeight * 0.09;
-  const tipX = useTransform(x, (v) => 24 + v);
-  const tipY = useTransform(y, (v) => restingLength + v - attachOffset);
-  const bendX = useTransform(x, (v) => 24 + v * 0.35);
-  const bendY = useTransform(y, (v) => (restingLength + v - attachOffset) * 0.55);
-  const path = useMotionTemplate`M 24 0 Q ${bendX} ${bendY} ${tipX} ${tipY}`;
-
-  const release = () => {
-    const spring = { type: "spring" as const, stiffness: 260, damping: reduced ? 40 : 9, mass: 0.8 };
-    animate(x, 0, spring);
-    animate(y, 0, spring);
-  };
-  const check = () => {
-    if (!pulled.current && y.get() > threshold) {
-      pulled.current = true;
-      onPull();
-    }
-  };
-  const tug = () => {
-    pulled.current = false;
-    shufflePortrait(); // Every click counts, before theme switching.
-    if (reduced) {
-      onPull();
-      return;
-    }
-    animate(y, threshold + 12, {
-      duration: 0.12,
-      ease: "easeIn",
-      onComplete: () => { check(); release(); },
-    });
-  };
+  const { path, x, y, handleInteraction } = usePullCord({
+    onPull, length, threshold, attachOffset, onGesture: shufflePortrait,
+  });
 
   return (
     <div
       className={cx("relative inline-block w-12 select-none", className)}
-      style={{ height: restingLength + 64 }}
+      style={{ height: length + 64 }}
     >
       <svg
         aria-hidden="true"
         className="pointer-events-none absolute left-0 top-0 overflow-visible"
         width={48}
-        height={restingLength + 64}
+        height={length + 64}
       >
         <defs>
           <pattern
@@ -371,19 +312,8 @@ export function PullCord({
       <motion.button
         type="button"
         aria-label={label}
-        drag
-        dragMomentum={false}
-        dragConstraints={{ left: -28, right: 28, top: 0, bottom: threshold + 40 }}
-        dragElastic={0.12}
-        onPointerDown={() => { dragged.current = false; }}
-        onDragStart={() => { pulled.current = false; dragged.current = true; }}
-        onDragEnd={() => {
-          shufflePortrait(); // Includes sub-threshold drag: portrait changes, theme does not.
-          check();
-          release();
-        }}
-        onClick={(event) => { if (event.detail === 0 || !dragged.current) tug(); }}
-        style={{ x, y, top: restingLength - 10, left: 14 }}
+        {...handleInteraction}
+        style={{ x, y, top: length - 10, left: 14 }}
         className="pointer-events-auto absolute grid size-5 cursor-grab touch-none place-items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent-focus focus-visible:ring-offset-2 focus-visible:ring-offset-canvas active:cursor-grabbing"
       >
         {handle ?? (
@@ -396,7 +326,7 @@ export function PullCord({
               touchAction: "none",
             }}
           >
-            <YukkuriPortrait portrait={portrait} />
+            <YukkuriPortrait mode={theme} assets={assets} portrait={selection.portrait} />
           </span>
         )}
       </motion.button>

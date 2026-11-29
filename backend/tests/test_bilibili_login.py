@@ -1,3 +1,4 @@
+import asyncio
 from base64 import b64decode
 import logging
 from urllib.parse import parse_qs
@@ -85,6 +86,21 @@ class Platform:
         if path == "/login/exit/v2":
             return ok(None)
         pytest.fail(f"Unexpected upstream path {path}")
+
+
+class PausedPlatform(Platform):
+    def __init__(self, path):
+        super().__init__()
+        self.qr_status = 0
+        self.path = path
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __call__(self, request):
+        if request.url.path.endswith(self.path) and not self.started.is_set():
+            self.started.set()
+            await self.release.wait()
+        return super().__call__(request)
 
 
 @pytest.fixture
@@ -280,6 +296,91 @@ def test_qr_expiry_cancellation_and_profile_failure_recovery(tmp_path, clock):
         platform.fail_profile = False
         assert client.post(path, headers=headers).json()["status"] == "authenticated"
         assert platform.calls.count("/x/passport-login/web/qrcode/poll") == 1
+
+
+@pytest.mark.parametrize(("change", "blocked_path"), [
+    ("cancel", "/qrcode/poll"),
+    ("cancel", "/x/web-interface/nav"),
+    ("cancel_with_profile_error", "/x/web-interface/nav"),
+    ("expire", "/qrcode/poll"),
+    ("expire", "/x/web-interface/nav"),
+    ("replace", "/x/web-interface/nav"),
+    ("logout", "/x/web-interface/nav"),
+])
+def test_invalidated_in_flight_scan_cannot_bind(tmp_path, clock, change, blocked_path):
+    platform = PausedPlatform(blocked_path)
+    platform.fail_profile = change == "cancel_with_profile_error"
+    store = MemoryCredentialStore()
+    with open_client(tmp_path, bilibili_transport=httpx.MockTransport(platform), credential_store=store) as client:
+        now = clock(client)
+        login = client.app.state.bilibili_login
+        owner, role = LOCAL_OWNER_ID, "primary"
+
+        async def exercise():
+            original = await login.start(owner, role)
+            replacement = None
+            pending = asyncio.create_task(login.poll(owner, original.id, role))
+            try:
+                await asyncio.wait_for(platform.started.wait(), timeout=5)
+                async with asyncio.timeout(5):
+                    if change in ("cancel", "cancel_with_profile_error"):
+                        await login.cancel(owner, original.id, role)
+                    elif change == "expire":
+                        now[0] += 180
+                    elif change == "replace":
+                        replacement = await login.start(owner, role)
+                        await login.cancel(owner, original.id, role)
+                    else:
+                        await login.logout(owner, role)
+            finally:
+                platform.release.set()
+                result = await pending
+
+            assert result.status == "expired" and result.login is None
+            assert (await login.status(owner, role)).status == "unconfigured"
+            assert not store._secrets
+            assert (await login.poll(owner, original.id, role)).status == "expired"
+            if blocked_path == "/qrcode/poll":
+                assert "/x/web-interface/nav" not in platform.calls
+            if replacement is not None:
+                assert (await login.poll(owner, replacement.id, role)).status == "authenticated"
+
+        client.portal.call(exercise)
+
+
+@pytest.mark.parametrize(("blocked_path", "status"), [
+    ("/qrcode/poll", "waiting"),
+    ("/x/web-interface/nav", "scanned"),
+])
+def test_duplicate_scan_poll_does_not_repeat_in_flight_work(tmp_path, clock, blocked_path, status):
+    platform = PausedPlatform(blocked_path)
+    store = MemoryCredentialStore()
+    with open_client(tmp_path, bilibili_transport=httpx.MockTransport(platform), credential_store=store) as client:
+        now = clock(client)
+        login = client.app.state.bilibili_login
+        owner, role = LOCAL_OWNER_ID, "primary"
+
+        async def exercise():
+            attempt = await login.start(owner, role)
+            pending = asyncio.create_task(login.poll(owner, attempt.id, role))
+            try:
+                await asyncio.wait_for(platform.started.wait(), timeout=5)
+                now[0] += 2
+                duplicate = await asyncio.wait_for(login.poll(owner, attempt.id, role), timeout=5)
+                assert duplicate.status == status and duplicate.login is None
+                assert not store._secrets
+            finally:
+                platform.release.set()
+                result = await pending
+
+            assert result.status == "authenticated" and result.login.profile.account_id == UID
+            assert (await login.poll(owner, attempt.id, role)) == result
+
+        client.portal.call(exercise)
+        assert platform.calls.count("/x/passport-login/web/qrcode/poll") == 1
+        assert platform.calls.count("/x/web-interface/nav") == 1
+        account, _ = client.app.state.bilibili_settings.saved_login(owner, role)
+        assert account.version == 1
 
 
 def test_optional_qr_and_rsa_implementations():

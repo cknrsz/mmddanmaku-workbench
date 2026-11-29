@@ -1,31 +1,88 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import {
-  AnalysisInput, analysisStopped, ApiError, clearSubtitleLanguage, getModelSettings, ModelSettings, ProjectInputs, ReasoningEffort, selectSnapshot, SourceSnapshot,
+  AnalysisInput, AnalysisRun, analysisStopped, ApiError, CHATGPT_USAGE_URL, clearSubtitleLanguage,
+  getAnalysisRun, getModelSettings, ModelSettings,
+  ProjectInputs, selectSnapshot, SourceSnapshot,
   SubtitleLanguage, Task, taskActive, uploadSubtitle, Workflow,
 } from "../api/workbench";
 import { useQuestion } from "../components/QuestionDialog";
 import { Spinner } from "./InputPanel";
 import { AnalysisTerminal } from "./AnalysisTerminal";
+import { taskStateLabel } from "./projectTasks";
 
 const subtitleFields = [
   { language: "japanese", label: "日语字幕" },
   { language: "chinese", label: "中文字幕" },
 ] as const;
 
+function SavedAnalysis({ task, inputs, resume, disabled, resuming, onTask, onTaskMissing, onUnauthorized }: {
+  task: Task; inputs: ProjectInputs; resume?: () => void; disabled?: boolean; resuming?: boolean;
+  onTask: (task: Task, reset?: true) => void; onTaskMissing: (taskId: string) => void; onUnauthorized: () => void;
+}) {
+  const [run, setRun] = useState<AnalysisRun>();
+  const [error, setError] = useState("");
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const paused = task.state === "paused";
+  const runId = task.checkpoint.run_id ?? task.id;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getAnalysisRun(task.project_id, runId, controller.signal).then((result) => {
+      if (!controller.signal.aborted) setRun(result);
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      if (error instanceof ApiError && error.status === 401) onUnauthorized();
+      else setError(error instanceof Error ? error.message : "读取原分析输入失败");
+    });
+    return () => controller.abort();
+  }, [task.project_id, runId, onUnauthorized]);
+
+  function subtitle(id: string | null) {
+    return id ? inputs.subtitles.find((entry) => entry.subtitle_version_id === id)?.filename ?? id : "未选择";
+  }
+
+  return <article className="space-y-2 rounded-md border border-line p-3 text-sm">
+    <h4 className="break-words font-medium">{run?.name ?? `分析任务 #${task.creation_order}`} · {taskStateLabel(task)}</h4>
+    {run && <dl className="grid gap-1 break-words text-ink-muted sm:grid-cols-[auto_1fr]">
+      <dt>弹幕快照</dt><dd>{inputs.snapshots.find(({ id }) => id === run.snapshot_id)?.name ?? run.snapshot_id}</dd>
+      <dt>日语字幕</dt><dd>{subtitle(run.japanese_subtitle_version_id)}</dd>
+      <dt>中文字幕</dt><dd>{subtitle(run.subtitle_version_id)}</dd>
+      {run.config && <><dt>模型</dt><dd>{run.config.model}</dd></>}
+    </dl>}
+    {(error || task.error) && <p className="whitespace-pre-wrap break-words text-danger">
+      {error || (task.error && `${task.error.message} · 本地错误码 ${task.error.code}`)}
+    </p>}
+    {paused && task.error?.code === "chatgpt_usage_limit" && <a className="primary inline-block w-fit"
+      target="_blank" rel="noreferrer" href={CHATGPT_USAGE_URL}>管理 ChatGPT 用量</a>}
+    {resume && <button type="button" className="secondary" disabled={disabled}
+      onClick={resume}>{resuming ? "正在恢复…" : "继续分析"}</button>}
+    {run?.strategy !== "skipped" && <details onToggle={(event) => setTerminalOpen(event.currentTarget.open)}>
+      <summary className="w-fit cursor-pointer">查看分析终端</summary>
+      {terminalOpen && <AnalysisTerminal task={task} onTask={onTask} onTaskMissing={onTaskMissing} onUnauthorized={onUnauthorized} />}
+    </details>}
+  </article>;
+}
+
 export function AnalysisPanel({
-  projectId, csrf, inputs, snapshots, task, modelVersion, onSubmit, onResume, onStop, onInputsChanged, onWorkflow, onUnauthorized,
+  projectId, csrf, inputs, snapshots, task, pausedTasks, history, moreAttention, moreHistory, modelSettingsRevision, onSubmit,
+  onResume, onStop, onTask, onTaskMissing, onInputsChanged, onWorkflow, onUnauthorized,
 }: {
   projectId: string; csrf: string; inputs: ProjectInputs; snapshots: SourceSnapshot[]; task?: Task;
-  modelVersion: number; onSubmit: (input: AnalysisInput) => Promise<void>; onResume: (task: Task) => Promise<void>;
+  modelSettingsRevision: number; pausedTasks: Task[]; history: Task[]; moreAttention: ReactNode; moreHistory: ReactNode;
+  onSubmit: (input: AnalysisInput, rerunFrom?: string) => Promise<void>;
+  onResume: (task: Task) => Promise<void>;
   onStop: (task: Task) => Promise<void>;
+  onTask: (task: Task, reset?: true) => void;
+  onTaskMissing: (taskId: string) => void;
   onInputsChanged: () => Promise<void>; onWorkflow: (workflow: Workflow) => void; onUnauthorized: () => void;
 }) {
   const { confirm } = useQuestion();
   const [settings, setSettings] = useState<ModelSettings>();
   const [refresh, setRefresh] = useState(0);
   const [encoding, setEncoding] = useState("utf-8");
-  const [effortDraft, setEffortDraft] = useState<ReasoningEffort | null>();
   const [action, setAction] = useState<"analyse" | "stop" | "skip" | "upload" | "select">();
+  const [resuming, setResuming] = useState<string>();
+  const [historyId, setHistoryId] = useState("");
   const [error, setError] = useState("");
   const [dismissedFailure, setDismissedFailure] = useState<string>();
   const [settingsError, setSettingsError] = useState("");
@@ -40,12 +97,13 @@ export function AnalysisPanel({
   const skipped = succeeded && task.checkpoint.analysis_skipped;
   const complete = succeeded && !skipped;
   const running = action === "analyse" || active;
-  const disabled = !!action || active;
+  const disabled = !!action || !!resuming || active;
   const chinese = subtitles.chinese?.cue_count ? subtitles.chinese.subtitle_version_id : null;
   const japanese = subtitles.japanese?.cue_count ? subtitles.japanese.subtitle_version_id : null;
   const duplicate = !!chinese && chinese === japanese;
-  const current = settings && settings.version >= modelVersion ? settings : undefined;
-  const effort = effortDraft === undefined ? workflow?.reasoning_effort ?? null : effortDraft;
+  const current = settings;
+  const canSubmit = snapshot && current?.configured && (chinese || japanese) && !duplicate;
+  const reused = succeeded && task.checkpoint.analysis_reused;
   const failureKey = task?.error ? `${task.id}:${task.version}` : undefined;
   const taskError = !running && !analysisStopped(task) && failureKey !== dismissedFailure ? task?.error : undefined;
 
@@ -56,6 +114,7 @@ export function AnalysisPanel({
 
   useEffect(() => {
     const controller = new AbortController();
+    setSettings(undefined);
     setSettingsError("");
     getModelSettings(controller.signal).then((next) => {
       if (!controller.signal.aborted) setSettings(next);
@@ -65,7 +124,7 @@ export function AnalysisPanel({
       else setSettingsError(error instanceof Error ? error.message : "读取模型设置失败");
     });
     return () => controller.abort();
-  }, [modelVersion, refresh, onUnauthorized]);
+  }, [modelSettingsRevision, refresh, onUnauthorized]);
 
   async function upload(language: SubtitleLanguage, file: File) {
     setError("");
@@ -109,25 +168,33 @@ export function AnalysisPanel({
     }
   }
 
-  async function analyse(resume?: Task) {
-    if (disabled) return;
+  async function analyse(mode: "start" | "rerun" = "start") {
+    if (disabled || !canSubmit || complete !== (mode === "rerun")) return;
     setError("");
     setDismissedFailure(failureKey);
     setAction("analyse");
     try {
-      if (resume) await onResume(resume);
-      else if (snapshot && current?.configured && (chinese || japanese) && !duplicate && !complete) {
-        await onSubmit({
-          snapshot_id: snapshot.id, subtitle_version_id: chinese,
-          japanese_subtitle_version_id: japanese, llm_config_version: current.version,
-          ...(current.can_set_reasoning_effort ? { reasoning_effort: effort } : {}),
-        });
-        setEffortDraft(undefined);
-      }
+      await onSubmit({
+        snapshot_id: snapshot.id, subtitle_version_id: chinese,
+        japanese_subtitle_version_id: japanese, llm_config_version: current.version,
+      }, mode === "rerun" ? task?.id : undefined);
     } catch (error) {
       report(error);
     } finally {
       setAction(undefined);
+    }
+  }
+
+  async function resume(paused: Task) {
+    if (disabled) return;
+    setError("");
+    setResuming(paused.id);
+    try {
+      await onResume(paused);
+    } catch (error) {
+      report(error);
+    } finally {
+      setResuming(undefined);
     }
   }
 
@@ -167,7 +234,8 @@ export function AnalysisPanel({
     }
   }
 
-  const terminalTask = (action === "analyse" && !active) || skipped ? undefined : task;
+  const historyTask = history.find((entry) => entry.id === historyId);
+  const terminalTask = (action === "analyse" && !active) || skipped || reused ? undefined : task;
 
   return <><section aria-label="弹幕智能分析" className="workflow-panel">
     <form className="grid items-end gap-3 md:grid-cols-[minmax(9rem,1.3fr)_minmax(7rem,1fr)_minmax(7rem,1fr)]"
@@ -203,25 +271,22 @@ export function AnalysisPanel({
         </div>;
       })}
       <div className="flex flex-wrap items-end justify-end gap-2 md:col-span-3">
-        {current?.can_set_reasoning_effort && <label className="field mr-auto">思考强度（当前项目）
-          <select value={effort ?? ""} disabled={disabled || complete}
-            onChange={(event) => setEffortDraft((event.currentTarget.value || null) as ReasoningEffort | null)}>
-            <option value="">跟随全局设置</option>
-            <option value="low">低</option><option value="high">高</option><option value="max">最高</option>
-          </select>
-        </label>}
         {!complete && !skipped && !active && <button type="button" className="secondary"
           disabled={disabled || !snapshot} onClick={() => void skip()}>
           {action === "skip" ? "正在跳过…" : "跳过分析"}
+        </button>}
+        {complete && <button type="button" className="secondary whitespace-nowrap"
+          disabled={disabled || !canSubmit} onClick={() => void analyse("rerun")}>
+          重新分析
         </button>}
         {active || action === "stop" ? <button type="button"
           className="secondary whitespace-nowrap border-danger-line text-danger hover:bg-danger-tint"
           disabled={!!action} onClick={() => void stop()}>
           {action === "stop" ? "正在停止…" : "停止分析"}
-        </button> : <button className={complete ? "workflow-done" : "primary whitespace-nowrap"}
-          disabled={disabled || complete || !current?.configured || !snapshot || (!chinese && !japanese) || duplicate}>
+        </button> : <button type="submit" className={complete ? "workflow-done" : "primary whitespace-nowrap"}
+          disabled={disabled || complete || !canSubmit}>
           {running && <Spinner />}
-          {running ? "正在提交…" : complete ? "分析已完成" : task?.state === "failed" ? "重新分析" : "开始分析"}
+          {complete ? "分析已完成" : running ? "正在提交…" : task?.state === "failed" ? "重新分析" : "开始分析"}
         </button>}
       </div>
     </form>
@@ -229,11 +294,14 @@ export function AnalysisPanel({
       {error || (taskError && `${taskError.message}\n本地错误码 ${taskError.code}`) || settingsError}
     </p>}
     {settingsError && <button className="secondary" onClick={() => setRefresh((value) => value + 1)}>重新读取模型配置</button>}
-    {current && !current.configured && <p className="text-sm text-ink-muted">请在设置中保存模型 API 密钥。</p>}
-    {task?.state === "paused" && <button className="secondary" disabled={disabled}
-      onClick={() => void analyse(task)}>继续分析</button>}
+    {current && !current.configured && <p className="text-sm text-ink-muted">
+      {current.provider === "chatgpt_subscription" ? "请在设置中登录此模型使用的 ChatGPT 账户。"
+        : "请在设置中保存模型 API 密钥。"}
+    </p>}
+    {taskError?.code === "chatgpt_usage_limit" && <a className="primary inline-block w-fit"
+      target="_blank" rel="noreferrer" href={CHATGPT_USAGE_URL}>管理 ChatGPT 用量</a>}
     {duplicate && <p className="text-sm text-warning">请选择不同的日语和中文字幕。</p>}
-    {complete && <p className="text-sm text-ink-muted">{snapshot?.name}分析</p>}
+    {complete && <p className="text-sm text-ink-muted">{snapshot?.name}{reused ? " · 已复用分析结果" : "分析"}</p>}
     {skipped && <p className="text-sm text-ink-muted">已跳过智能分析</p>}
     <details className="text-sm text-ink-muted">
       <summary className="w-fit cursor-pointer">字幕编码</summary>
@@ -245,6 +313,28 @@ export function AnalysisPanel({
       </select>
     </details>
   </section>
-    {(running || terminalTask) && <AnalysisTerminal key={terminalTask?.id ?? "submitting"} task={terminalTask} />}
+    {(running || terminalTask) && <AnalysisTerminal key={terminalTask?.id ?? "submitting"} task={terminalTask}
+      onTask={onTask} onTaskMissing={onTaskMissing} onUnauthorized={onUnauthorized} />}
+    {(pausedTasks.length > 0 || moreAttention) && <section aria-label="可继续的分析" className="workflow-panel mt-4">
+      <h3 className="font-semibold">可继续的分析</h3>
+      {pausedTasks.map((entry) => <SavedAnalysis key={entry.id} task={entry} inputs={inputs}
+        resume={() => void resume(entry)} disabled={disabled} resuming={resuming === entry.id}
+        onTask={onTask} onTaskMissing={onTaskMissing} onUnauthorized={onUnauthorized} />)}
+      {moreAttention}
+    </section>}
+    {(history.length > 0 || moreHistory) && <details className="workflow-panel mt-4">
+      <summary className="w-fit cursor-pointer font-medium">分析记录</summary>
+      <label className="field">选择分析记录
+        <select value={historyTask?.id ?? ""} onChange={(event) => setHistoryId(event.currentTarget.value)}>
+          <option value="">请选择</option>
+          {history.map((entry) => <option key={entry.id} value={entry.id}>
+            第 {entry.creation_order} 个任务 · {taskStateLabel(entry)}
+          </option>)}
+        </select>
+      </label>
+      {historyTask && <SavedAnalysis key={historyTask.id} task={historyTask} inputs={inputs}
+        onTask={onTask} onTaskMissing={onTaskMissing} onUnauthorized={onUnauthorized} />}
+      {moreHistory}
+    </details>}
   </>;
 }

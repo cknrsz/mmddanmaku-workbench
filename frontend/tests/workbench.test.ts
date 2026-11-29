@@ -1,16 +1,25 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { watchAnalysisConsole, watchTask } from "../src/api/taskEvents";
+import { watchTask } from "../src/api/taskEvents";
 import {
   cancelBilibiliLogin, cancelSendTask, changeDelivery, clearSubtitleLanguage, continueDeliveryQueue, controlTask, createAnalysis, createProject,
-  createPreloadProject, createSend, createTask, decideOverduePublication,
+  createPreloadProject, createSend, createTask, decideOverduePublication, decidePublicationRefresh, refreshPublication,
   deleteProject, getActiveSendTaskId, getAnalysisRun, getBilibiliLogin, getModelSettings, getPendingSendDecision, getSendPreview, getSendTiming, getSettings,
-  getInterruptedSendCount, getOverduePublication, getSendConnection, resumeInterruptedSends,
-  listClassifications, listDeliveries, listPreloadParts, listProjects, listReview, listSnapshotItems, listTasks, loadReviewResults,
+  getInterruptedSendCount, getOverduePublication, getOverduePublicationDetails, getBilibiliLogoutImpact,
+  getSendConnection, reconfirmSend, resumeInterruptedSends,
+  listDeliveries, listPreloadParts, listProjects, listReview, listReviewableRuns, listSnapshotItems, listTasks, loadReviewResults,
   logoutBilibili, markReviewReady, mergeSnapshots, openLocalSession, pollBilibiliLogin, prioritizeSendTask, resolveDelivery,
   retryFailedDeliveries, saveSettings, selectSnapshot, startBilibiliLogin,
-  analysisStopped, saveModelSettings, saveSendTiming, setProjectCompletion, stopAnalysis, Task, taskActive,
-  deleteSubtitle, updateReview, updateReviewOffset, updateReviewText, uploadSubtitle,
+  analysisReviewable, analysisStopped, saveModelSettings, saveSendTiming, setProjectCompletion, stopAnalysis, Task, taskActive,
+  deleteSubtitle, updateReview, updateReviewOffset, updateReviewSelection, updateReviewText, uploadSubtitle,
 } from "../src/api/workbench";
+
+it("allows review only for successful tasks, including skipped and reused analyses", () => {
+  expect(analysisReviewable("succeeded")).toBe(true);
+  const ineligible: Task["state"][] = [
+    "queued", "running", "backoff", "pausing", "paused", "cancelling", "cancelled", "failed", "needs_review",
+  ];
+  expect(ineligible.filter(analysisReviewable)).toEqual([]);
+});
 
 const initial: Task = {
   id: "synthetic-task", project_id: "synthetic-project", kind: "download", state: "running",
@@ -37,6 +46,25 @@ class FakeSource extends EventTarget {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("refreshes and decides publication with CSRF and the matching task versions", async () => {
+  const latest: Task = { ...initial, kind: "send", version: 3 };
+  const result = { task: latest, publish_at: 1_795_000_000, outcome: "published" };
+  const paused = { ...latest, version: 4, state: "paused" };
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json(result)).mockResolvedValueOnce(Response.json(paused));
+  vi.stubGlobal("fetch", fetch);
+  await expect(refreshPublication(initial, "csrf")).resolves.toEqual(result);
+  await expect(decidePublicationRefresh(latest, false, "csrf")).resolves.toEqual(paused);
+  const [refresh, decide] = fetch.mock.calls;
+  expect(refresh[0]).toBe("/api/v1/tasks/synthetic-task/publication-refresh");
+  expect(JSON.parse(refresh[1].body)).toEqual({ expected_version: 2 });
+  expect(decide[0]).toBe("/api/v1/tasks/synthetic-task/publication-decision");
+  expect(JSON.parse(decide[1].body)).toEqual({ expected_version: 3, send: false });
+  for (const [, init] of fetch.mock.calls) {
+    expect(init.method).toBe("POST");
+    expect(init.headers.get("X-CSRF-Token")).toBe("csrf");
+  }
 });
 
 it("submits the edited review text with its item and expected revision", async () => {
@@ -101,12 +129,15 @@ it("uses scoped snapshot reads and writes, including the reviewed revision and m
   const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({})));
   vi.stubGlobal("fetch", fetch);
   await listSnapshotItems("project", "first", "opaque=cursor");
+  const { signal } = new AbortController();
+  await listSnapshotItems("project", "first", 3, signal);
   await mergeSnapshots("project", ["first", "second"], "csrf", true);
   await selectSnapshot("project", "merged", "csrf");
   await markReviewReady("project", { run_id: "analysis", revision: 3 }, "csrf");
   await clearSubtitleLanguage("project", "chinese", "csrf");
-  const [read, merge, select, review, clear] = fetch.mock.calls;
+  const [read, numbered, merge, select, review, clear] = fetch.mock.calls;
   expect(read[0]).toBe("/api/v1/projects/project/snapshots/first/items?cursor=opaque%3Dcursor");
+  expect(numbered).toEqual(["/api/v1/projects/project/snapshots/first/items?page=3", expect.objectContaining({ signal })]);
   expect(merge[0]).toBe("/api/v1/projects/project/snapshots/merge");
   expect(select[0]).toBe("/api/v1/projects/project/workflow/snapshot");
   expect(review[0]).toBe("/api/v1/projects/project/workflow/review");
@@ -243,7 +274,7 @@ it("sends live account and target confirmation and saves model and timing settin
     sending: { item_min_seconds: 5, item_max_seconds: 7, rate_limit_seconds: 180 },
   }, "synthetic-csrf");
   await getSendPreview(initial.project_id, "synthetic-run");
-  await createSend(initial.project_id, "synthetic-run", 3, "synthetic-key", "synthetic-csrf",
+  await createSend(initial.project_id, "synthetic-run", 3, "review-token", "synthetic-key", "synthetic-csrf",
     { target_cid: "72002", account_id: "17001" });
   const [[read, get], [settings, put], [preview], [, send]] = fetch.mock.calls;
   expect(read).toBe("/api/v1/settings");
@@ -257,7 +288,7 @@ it("sends live account and target confirmation and saves model and timing settin
   expect(preview).toContain("limit=500");
   expect(send.headers.get("Idempotency-Key")).toBe("synthetic-key");
   expect(JSON.parse(send.body)).toEqual({
-    kind: "send", run_id: "synthetic-run", expected_review_revision: 3,
+    kind: "send", run_id: "synthetic-run", expected_review_revision: 3, review_confirmation: "review-token",
     confirmation: { target_cid: "72002", account_id: "17001" },
   });
 });
@@ -278,12 +309,45 @@ it("forwards the idempotency key, CSRF token and expected version", async () => 
   expect(JSON.parse(pause[1].body)).toEqual({ expected_version: 2 });
 });
 
+it("forwards the confirmed logout and versioned preload replacement", async () => {
+  const task = { task_id: "overdue-batch", expected_version: 5 };
+  const review = { run_id: "original-run", revision: 7, token: "review-token" };
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ preload_confirmation: "logout-token" }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(Response.json({ task, project_id: "project", account_id: "17001" }))
+    .mockResolvedValueOnce(Response.json({ task, project_id: "project", workflow: { review } }))
+    .mockResolvedValueOnce(Response.json(initial));
+  vi.stubGlobal("fetch", fetch);
+  const csrf = "synthetic-csrf";
+  await logoutBilibili(csrf, "primary", {
+    preload_confirmation: (await getBilibiliLogoutImpact("primary")).preload_confirmation!,
+  });
+  const overdue = (await getOverduePublicationDetails())!;
+  const renewed = await reconfirmSend(overdue.task, csrf);
+  const confirmation = {
+    target_cid: "101", account_id: "17002", allow_saved_publication_time: true, skip_uploader_comments: true,
+  };
+  await createSend(renewed.project_id, review.run_id, review.revision, review.token, "replacement-key",
+    csrf, confirmation, renewed.task);
+  const [[tokenPath, tokenOptions], [logoutPath, logout], [overduePath], [confirmPath, confirm], [sendPath, send]] =
+    fetch.mock.calls;
+  expect([tokenPath, logoutPath, overduePath, confirmPath, sendPath]).toEqual([
+    "/api/v1/bilibili/login/logout-impact", "/api/v1/bilibili/login/", "/api/v1/preload/overdue-details",
+    "/api/v1/tasks/overdue-batch/send-reconfirmation", "/api/v1/projects/project/tasks",
+  ]);
+  expect(tokenOptions.cache).toBe("no-store");
+  expect(JSON.parse(logout.body)).toEqual({ preload_confirmation: "logout-token" });
+  expect(JSON.parse(confirm.body)).toEqual({ expected_version: 5 });
+  expect(JSON.parse(send.body)).toMatchObject({ review_confirmation: review.token, confirmation, replaces: task });
+});
+
 it("requests the frozen Bilibili batch and uses scoped delivery filters and versioned resolution", async () => {
   const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json(initial)));
   vi.stubGlobal("fetch", fetch);
   await getSendPreview("synthetic-project", "synthetic-run", "page=2");
   const confirmation = { target_cid: "72002", account_id: "17001" };
-  await createSend("synthetic-project", "synthetic-run", 7, "send-key", "synthetic-csrf", confirmation);
+  await createSend("synthetic-project", "synthetic-run", 7, "review-token", "send-key", "synthetic-csrf", confirmation);
   await listDeliveries("synthetic-task", "unknown", 2, 10);
   await resolveDelivery("synthetic-task", "synthetic-delivery", 13, "retry", "synthetic-csrf");
 
@@ -292,7 +356,9 @@ it("requests the frozen Bilibili batch and uses scoped delivery filters and vers
   expect(create[0]).toBe("/api/v1/projects/synthetic-project/tasks");
   expect(create[1].headers.get("Idempotency-Key")).toBe("send-key");
   expect(create[1].headers.get("X-CSRF-Token")).toBe("synthetic-csrf");
-  expect(JSON.parse(create[1].body)).toEqual({ kind: "send", run_id: "synthetic-run", expected_review_revision: 7, confirmation });
+  expect(JSON.parse(create[1].body)).toEqual({
+    kind: "send", run_id: "synthetic-run", expected_review_revision: 7, review_confirmation: "review-token", confirmation,
+  });
   expect(ledger[0]).toBe("/api/v1/tasks/synthetic-task/deliveries?page=2&limit=10&status=unknown");
   expect(resolve[0]).toBe("/api/v1/tasks/synthetic-task/deliveries/synthetic-delivery/resolve");
   expect(resolve[1].headers.get("X-CSRF-Token")).toBe("synthetic-csrf");
@@ -420,7 +486,7 @@ it("replays from the provided version, ignores stale events and closes at the te
   source.send("task.updated", initial);
   const final = { ...initial, state: "succeeded", version: 14 } satisfies Task;
   source.send("reset", final);
-  expect(onTask.mock.calls).toEqual([[paused], [final]]);
+  expect(onTask.mock.calls).toEqual([[paused], [final, true]]);
   expect(onConnection.mock.calls).toEqual([["connecting"], ["live"], ["finished"]]);
   expect(source.close).toHaveBeenCalledOnce();
 });
@@ -429,22 +495,53 @@ it("receives analysis text and reconnect snapshots through the task event stream
   vi.stubGlobal("EventSource", FakeSource);
   const onUpdate = vi.fn();
   const onConnection = vi.fn();
-  watchAnalysisConsole(initial.id, onUpdate, onConnection);
+  const onTask = vi.fn();
+  const close = watchTask(initial, onTask, onConnection, vi.fn(), { onConsole: onUpdate });
   const source = FakeSource.current;
-  expect(source.url).toBe("/api/v1/tasks/synthetic-task/events?analysis_console=true");
+  expect(source.url).toBe("/api/v1/tasks/synthetic-task/events?after=2&analysis_console=true");
   const first = { replace: true, reasoning: "合成", output: "" };
   const delta = { replace: false, reasoning: "思考", output: '{"items":[]}' };
+  const parts = [{ item_id: "synthetic-item", summary_index: 0, title: "合成标题", body: "合成正文", done: true }];
+  const summary = { replace: false, reasoning: "", output: "", summaries: {
+    parts, active: ["synthetic-item", 0],
+  } };
   source.onopen?.();
   source.send("analysis.console", first);
+  source.send("analysis.console", summary);
   source.send("analysis.console", delta);
+  const final = { ...initial, state: "succeeded", version: 3 } satisfies Task;
+  source.send("task.updated", final);
+  expect(onTask).toHaveBeenCalledWith(final);
+  expect(source.close).not.toHaveBeenCalled();
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(final)));
   source.onerror?.();
   source.onopen?.();
-  const replay = { replace: true, reasoning: "合成思考", output: delta.output };
+  const replay = { replace: true, reasoning: "合成思考", output: delta.output, summaries: { parts, active: null } };
   source.send("analysis.console", replay);
   source.send("analysis.console.end", {});
-  expect(onUpdate.mock.calls).toEqual([[first], [delta], [replay]]);
-  expect(onConnection.mock.calls).toEqual([["live"], ["disconnected"], ["live"], ["finished"]]);
+  expect(onUpdate.mock.calls).toEqual([[first], [summary], [delta], [replay]]);
+  expect(onConnection.mock.calls).toEqual([["connecting"], ["live"], ["polling"], ["live"], ["finished"]]);
   expect(source.close).toHaveBeenCalledOnce();
+  close();
+  source.send("analysis.console", delta);
+  expect(onUpdate).toHaveBeenCalledTimes(4);
+});
+
+it("restores the full console of the selected finished task and ignores the previous task", () => {
+  vi.stubGlobal("EventSource", FakeSource);
+  const onUpdate = vi.fn();
+  const finished = { ...initial, kind: "classify", state: "failed" } satisfies Task;
+  const close = watchTask(finished, vi.fn(), vi.fn(), vi.fn(), { onConsole: onUpdate });
+  const previous = FakeSource.current;
+  close();
+  const selected = { ...finished, id: "other-analysis" };
+  watchTask(selected, vi.fn(), vi.fn(), vi.fn(), { onConsole: onUpdate });
+  expect(FakeSource.current.url).toBe("/api/v1/tasks/other-analysis/events?after=2&analysis_console=true");
+  previous.send("analysis.console", { replace: true, reasoning: "previous", output: "" });
+  const history = { replace: true, reasoning: "", output: "字".repeat(2 * 1024 * 1024 + 1) };
+  FakeSource.current.send("analysis.console", history);
+  FakeSource.current.send("analysis.console.end", {});
+  expect(onUpdate.mock.calls).toEqual([[history]]);
 });
 
 it("requests stop for the current analysis and recognizes its stopped state", async () => {
@@ -486,6 +583,69 @@ it("polls on a disconnected stream and stops polling after EventSource reconnect
   close();
   expect(source.close).toHaveBeenCalledOnce();
 });
+
+it.each([200, 404])("discards a delayed %s poll from before a backward reset", async (status) => {
+  vi.useFakeTimers();
+  vi.stubGlobal("EventSource", FakeSource);
+  const previous = { ...initial, version: 10 };
+  const reset = { ...initial, version: 1, state: "queued" } satisfies Task;
+  const update = { ...initial, version: 2 };
+  let respond!: (response: Response) => void;
+  const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>((resolve) => { respond = resolve; }))
+    .mockResolvedValueOnce(Response.json({ ...update, version: 3 }));
+  vi.stubGlobal("fetch", fetch);
+  const onTask = vi.fn();
+  const onMissing = vi.fn();
+  const close = watchTask(previous, onTask, vi.fn(), vi.fn(), { onMissing });
+  const source = FakeSource.current;
+
+  source.onerror?.();
+  source.onopen?.();
+  source.send("reset", { ...reset, id: "other-task" });
+  source.send("reset", reset);
+  source.send("task.updated", update);
+  source.send("task.updated", reset);
+  respond(Response.json(previous, { status }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onMissing).not.toHaveBeenCalled();
+  expect(source.close).not.toHaveBeenCalled();
+  expect(onTask.mock.calls).toEqual([[reset, true], [update]]);
+
+  source.onerror?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onTask).toHaveBeenLastCalledWith({ ...update, version: 3 });
+  close();
+});
+
+it.each([initial, { ...initial, kind: "classify", state: "succeeded" } satisfies Task])(
+  "closes a missing $kind subscription and stops polling", async (task) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", FakeSource);
+    const fetch = vi.fn().mockResolvedValue(Response.json({}, { status: 404 }));
+    vi.stubGlobal("fetch", fetch);
+    const onConnection = vi.fn();
+    const onUnauthorized = vi.fn();
+    const onMissing = vi.fn();
+    const onTask = vi.fn();
+    watchTask(task, onTask, onConnection, onUnauthorized, {
+      onConsole: task.kind === "classify" ? vi.fn() : undefined, onMissing,
+    });
+    const source = FakeSource.current;
+    source.onerror?.();
+    await vi.advanceTimersByTimeAsync(4000);
+    source.onerror?.();
+    source.onopen?.();
+    source.send("reset", { ...task, version: 1 });
+    await vi.advanceTimersByTimeAsync(4000);
+
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(source.close).toHaveBeenCalledOnce();
+    expect(onConnection.mock.calls).toEqual([["connecting"], ["polling"], ["finished"]]);
+    expect(onMissing.mock.calls).toEqual([[task.id]]);
+    expect(onTask).not.toHaveBeenCalled();
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  },
+);
 
 it("stops polling and requests reconnection on an expired session", async () => {
   vi.useFakeTimers();
@@ -533,9 +693,8 @@ it("sends model credentials only on settings writes and pins analysis inputs", a
     snapshot_id: "s1", subtitle_version_id: "u1", japanese_subtitle_version_id: "u2", llm_config_version: 4,
   });
   await getAnalysisRun("p1", "r1");
-  await listClassifications("p1", "r1", "next=page");
   await listTasks("p1", "next=page", "classify");
-  const [read, save, submit, run, rows, tasks] = mockedFetch.mock.calls;
+  const [read, save, submit, run, tasks] = mockedFetch.mock.calls;
   expect(read[0]).toBe("/api/v1/settings/llm");
   expect(read[1]?.body).toBeUndefined();
   expect(save[0]).toBe("/api/v1/settings/llm");
@@ -552,8 +711,21 @@ it("sends model credentials only on settings writes and pins analysis inputs", a
     japanese_subtitle_version_id: "u2", llm_config_version: 4,
   });
   expect(run[0]).toBe("/api/v1/projects/p1/runs/r1");
-  expect(rows[0]).toBe("/api/v1/projects/p1/runs/r1/classifications?cursor=next%3Dpage");
   expect(tasks[0]).toBe("/api/v1/projects/p1/tasks?cursor=next%3Dpage&kind=classify");
+});
+
+it("requests independent attention, history and reviewable run pages", async () => {
+  const mockedFetch = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ items: [], next_cursor: null }));
+  vi.stubGlobal("fetch", mockedFetch);
+  await listTasks("p1", undefined, "download", undefined, "attention");
+  await listTasks("p1", "older=sends", "send", undefined, "history");
+  await listReviewableRuns("p1", "older=runs", undefined, 1);
+
+  expect(mockedFetch.mock.calls.map(([path]) => path)).toEqual([
+    "/api/v1/projects/p1/tasks?kind=download&view=attention",
+    "/api/v1/projects/p1/tasks?cursor=older%3Dsends&kind=send&view=history",
+    "/api/v1/projects/p1/runs?reviewable=true&cursor=older%3Druns&limit=1",
+  ]);
 });
 
 it("updates send timing and explicitly removes a saved model key", async () => {
@@ -599,10 +771,10 @@ it("skips analysis without a model or subtitles", async () => {
   expect(JSON.parse(String(init?.body))).toEqual({ kind: "classify", snapshot_id: "s1", skip_analysis: true });
 });
 
-it.each(["max", null] as const)("submits the project's thinking effort (%s)", async (reasoning_effort) => {
+it("submits analysis using the saved model configuration version", async () => {
   const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => Response.json({}));
   vi.stubGlobal("fetch", fetch);
-  const input = { snapshot_id: "s1", subtitle_version_id: "zh1", llm_config_version: 1, reasoning_effort };
+  const input = { snapshot_id: "s1", subtitle_version_id: "zh1", llm_config_version: 1 };
   await createAnalysis("p1", "analysis-key", "synthetic-csrf", input);
   expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({ kind: "classify", ...input });
 });
@@ -633,6 +805,34 @@ it("sends review filters, an explicit page and an atomic revisioned update", asy
   });
 });
 
+it("sends all active filters in a single bulk review request", async () => {
+  const commit = { revision: 8, changed_count: 599, selected_count: 0 };
+  const fetch = vi.fn().mockResolvedValue(Response.json(commit));
+  vi.stubGlobal("fetch", fetch);
+
+  await expect(updateReviewSelection("project", "run", 7, { category: "needs_review", selected: true, q: "合成" },
+    false, "synthetic-csrf")).resolves.toEqual(commit);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const [path, init] = fetch.mock.calls[0];
+  expect(path).toBe("/api/v1/projects/project/review/selection");
+  expect(init.method).toBe("PATCH");
+  expect(init.headers.get("X-CSRF-Token")).toBe("synthetic-csrf");
+  expect(JSON.parse(init.body)).toEqual({
+    run_id: "run", expected_revision: 7, filters: { category: "needs_review", selected: true, q: "合成" }, selected: false,
+  });
+});
+
+it("surfaces review revision conflicts without retrying the write", async () => {
+  const fetch = vi.fn().mockResolvedValue(Response.json({
+    error: { code: "revision_conflict", message: "审核版本已更新" },
+  }, { status: 409 }));
+  vi.stubGlobal("fetch", fetch);
+
+  await expect(updateReview("project", "run", 7, ["visible-page-item"], true, "synthetic-csrf"))
+    .rejects.toMatchObject({ status: 409, code: "revision_conflict", message: "审核版本已更新" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it("sends a signed millisecond offset and range choice with the review revision", async () => {
   const commit = { revision: 8, changed_count: 3, selected_count: 2 };
   const fetch = vi.fn().mockResolvedValue(Response.json(commit));
@@ -657,14 +857,14 @@ it("loads all matching review rows in cursor order for one scrollable list", asy
     const end = offset + 500;
     return Response.json({
       items: items.slice(offset, end), next_cursor: end < items.length ? String(end) : null,
-      revision: 8, selected_count: 2,
+      revision: 8, selected_count: 2, has_needs_review: true,
     });
   });
   vi.stubGlobal("fetch", fetch);
   const signal = new AbortController().signal;
 
   await expect(loadReviewResults("project", "run", { q: "合成" }, signal))
-    .resolves.toEqual({ items, revision: 8, selected_count: 2 });
+    .resolves.toEqual({ items, revision: 8, selected_count: 2, has_needs_review: true });
   expect(fetch).toHaveBeenCalledTimes(21);
   expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("cursor=10000"), { signal });
 });

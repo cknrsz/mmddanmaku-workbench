@@ -2,7 +2,9 @@ import asyncio
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+import logging
 from random import uniform
 from typing import Literal, Protocol
 
@@ -10,13 +12,20 @@ from danmaku.application.pagination import decode_cursor, encode_cursor
 from danmaku.application.ports import Repository, UnitOfWork
 from danmaku.application.projects import duration_mismatch_message, require_project
 from danmaku.application.review.service import review_run
+from danmaku.application.sending.publication_plan import (
+    UPLOADER_RECONFIRMATION_REQUIRED, PublicationRecovery, may_reattach_publication, publication_for_send,
+)
 from danmaku.application.tasks.state import advance, require_task
+from danmaku.diagnostics import event, protect
+from danmaku.domain.bilibili_login import BilibiliLoginStatus
 from danmaku.domain.inputs import NormalizedItem, REPOST_NOTICE, VideoPart
+from danmaku.domain.publication import Publication
 from danmaku.domain.sending import (
     Attempt, BilibiliAccount, BilibiliAccountRole, BilibiliSendDiagnostic, Delivery, DeliveryFilter, DeliveryPage,
-    EffectDifference, LiveSendCooldown,
+    DeliveryView, EffectDifference, LiveSendCooldown, RateLimitScope,
     ResolveDelivery,
-    LIVE_CAPABILITIES, SendBatch, SendItem, SendPreview, SendRate, SendResult, SendTiming, SendWork,
+    DANMAKU_FREQUENCY_LIMIT_CODE, LIVE_CAPABILITIES, SendBatch, SendItem, SendPreview, SendRate, SendResult,
+    SendTiming, SendWork,
 )
 from danmaku.domain.workbench import (
     TERMINAL_STATES, ErrorInfo, Principal, SendAccountProgress, SendCheckpoint, SendCreate, SendPriority, Task, TaskControl,
@@ -25,10 +34,18 @@ from danmaku.domain.workbench import (
 
 SEND_TIMEOUT_SECONDS = 10
 SEND_MAX_ATTEMPTS = 4
+SEND_MAX_ROUND_REQUESTS = 8
+SEND_MAX_CONNECTION_RETRIES = 3
 PUBLICATION_FIRST_MAX_RETRIES = 2
 LIVE_FAILURE_THRESHOLD = 3
 LIVE_FAILURE_COOLDOWN_SECONDS = 60
 UNKNOWN = ErrorInfo(code="delivery_unknown", message="有弹幕需要人工核对")
+NOT_STARTED = "bilibili_send_not_started"
+CONNECTION_RETRIES_EXHAUSTED = ErrorInfo(
+    code="bilibili_send_connection_retries_exhausted",
+    message="多次未能建立发送连接，弹幕尚未发出。网络恢复后可继续投递。",
+    retryable=True,
+)
 RATE_LIMIT = ErrorInfo(code="send_rate_limited", message="发送限流，等待重试", retryable=True)
 REPEATED_FAILURES = ErrorInfo(code="send_repeated_failures", message="连续发送失败，正在延长冷却", retryable=True)
 FAILED_REVIEW = ErrorInfo(code="send_failed_review", message="本批次有失败弹幕，请选择重试或继续下一批")
@@ -43,11 +60,45 @@ BLOCKED_MESSAGES = {
 }
 
 
+@dataclass(frozen=True)
+class RetryBudget:
+    account_limits: int
+    shared_limits: int
+    requests: int
+
+    @property
+    def exhausted(self) -> bool:
+        return (max(self.account_limits, self.shared_limits) >= SEND_MAX_ATTEMPTS
+                or self.requests >= SEND_MAX_ROUND_REQUESTS)
+
+
+def rate_limit_scope(attempt: Attempt) -> RateLimitScope:
+    if attempt.rate_limit_scope is not None:
+        return attempt.rate_limit_scope
+    diagnostic = attempt.bilibili_error
+    if diagnostic is not None and diagnostic.http_status == 200 and diagnostic.code == DANMAKU_FREQUENCY_LIMIT_CODE:
+        return "account"
+    return "global"
+
+
+def retry_budget(delivery: Delivery, account_id: str) -> RetryBudget:
+    account_limits = shared_limits = requests = 0
+    for attempt in reversed(delivery.attempts):
+        if attempt.resolution == "retry":
+            break
+        requests += attempt.post_attempted
+        if attempt.outcome == "limited":
+            account_limits += attempt.account_id == account_id
+            shared_limits += rate_limit_scope(attempt) != "account"
+    return RetryBudget(account_limits, shared_limits, requests)
+
+
 class Sender(Protocol):
     """Send one frozen item to a fixed CID with the supplied account reference.
 
     Return a confirmed opaque receipt, rejected, limited (definitely not delivered), or unknown.
-    A deferred result means the request was never sent. Timeout and unexpected exceptions are ambiguous.
+    A deferred result means the connection gate held the request. A not_sent result means the transport
+    could not start it. Unexpected exceptions or timeouts without a known transport stage are ambiguous.
     """
 
     async def send(self, work: SendWork) -> SendResult: ...
@@ -57,7 +108,9 @@ async def execute_send(sender: Sender, work: SendWork) -> SendResult:
     try:
         async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
             return await sender.send(work)
-    except TimeoutError:
+    except TimeoutError as exc:
+        protect(exc, secrets=[work.item.text])
+        event("sending", "delivery_timeout", logging.WARNING, error=exc, repeat=True, outcome="unknown")
         return SendResult(outcome="unknown")
 
 
@@ -105,14 +158,38 @@ def delivery_preflight_error(item: SendItem, confirmed: set[str]) -> str | None:
     return None
 
 
+def resend_preflight_error(delivery: Delivery) -> str | None:
+    confirmed = {delivery.item.stable_key} if delivery.error_code == "duplicate_live_delivery" else set()
+    return delivery_preflight_error(normalize_send_effects(delivery.item), confirmed)
+
+
+def uploader_delivery_error(item: SendItem, batch: SendBatch) -> str | None:
+    if not item.checkbox_type:
+        return None
+    if batch.target.owner_id is None:
+        return "send_uploader_owner_unknown"
+    return "send_uploader_not_owner" if batch.target.owner_id != batch.account_id else None
+
+
+def delivery_view(row: Delivery, batch: SendBatch) -> DeliveryView:
+    eligible_status = row.status in {"withdrawn", "skipped", "failed"}
+    preflight_error = (uploader_delivery_error(row.item, batch) or resend_preflight_error(row)
+                       if eligible_status else None)
+    return DeliveryView(**(row.model_dump() | {"error_code": row.error_code or preflight_error}),
+                        can_resend=eligible_status and preflight_error is None)
+
+
 def can_share_item(item: SendItem, level: int) -> bool:
     return not item.checkbox_type and (
         level >= 3 or (level >= 1 and item.mode == 1 and (level == 2 or item.color_rgb == 0xFFFFFF))
     )
 
 
-def assign_accounts(items: list[SendItem], confirmed: set[str], level: int) -> list[SendItem]:
-    sendable = [item for item in items if delivery_preflight_error(item, confirmed) is None]
+def assign_accounts(
+    items: list[SendItem], confirmed: set[str], level: int, *, skip_uploader: bool = False,
+) -> list[SendItem]:
+    sendable = [item for item in items
+                if not (skip_uploader and item.checkbox_type) and delivery_preflight_error(item, confirmed) is None]
     eligible = [item for item in sendable if can_share_item(item, level)]
     if level >= 3:
         secondary = {item.item_id for item in eligible[1::2]}
@@ -129,8 +206,9 @@ def assign_accounts(items: list[SendItem], confirmed: set[str], level: int) -> l
                     secondary.add(item.item_id)
                     quota -= 1
                 remaining -= 1
+    sendable_ids = {item.item_id for item in sendable}
     return [item.model_copy(update={"account_role": "secondary" if item.item_id in secondary else "primary"})
-            if delivery_preflight_error(item, confirmed) is None else item for item in items]
+            if item.item_id in sendable_ids else item for item in items]
 
 
 def delivery_progress(progress: TaskProgress, *, done=0, failed=0, skipped=0, unknown=0, withdrawn=0) -> TaskProgress:
@@ -282,19 +360,32 @@ class Sending:
             run, revision, snapshot, target, selected, outside, live_target = self._selection(
                 repository, actor, project_id, run_id,
             )
+            confirmation = self.review_confirmation(repository, project_id, run_id, revision)
             source = snapshot.part
             source_parts = [source]
             if snapshot.members:
-                parts_by_id = {entry.id: entry.part for entry in repository.snapshots(project_id)}
+                parts_by_id = snapshot.member_parts
+                if len(parts_by_id) < len(snapshot.members):
+                    parts_by_id = {entry.id: entry.part for entry in repository.snapshots(project_id)} | parts_by_id
                 source_parts = [parts_by_id[member] for member in snapshot.members if member in parts_by_id] or [source]
             keys = repository.live_send_keys(project_id, target.cid)
-            secondary = self._secondary(repository, actor.id) if repository.bilibili_account(actor.id) else None
+            account = repository.bilibili_account(actor.id)
+            account_id = account.account_id if account else None
+            plan = repository.publication(project_id)
+            owner_id = plan.account_id if plan else target.owner_id
+            uses_saved_time = plan is not None and account_id is not None and account_id != plan.account_id
+            uploader_count = sum(bool(item.checkbox_type) for item in selected) if live_target else 0
+            uploader_skip = uploader_count if owner_id and account_id and owner_id != account_id else 0
+            secondary = self._secondary(repository, actor.id) if account else None
             level = secondary.level if secondary else None
-            items = assign_accounts(selected, keys, level or 0) if live_target and not outside else selected
+            items = (assign_accounts(selected, keys, level or 0, skip_uploader=bool(uploader_skip))
+                     if live_target and not outside else selected)
             secondary_id = secondary.account_id if secondary else None
             for record in repository.send_queue_records(actor.id, project_id):
                 batch = repository.send_batch(record.task.id)
                 if batch.run_id != run_id or batch.review_revision != revision or outside:
+                    continue
+                if record.task.error and record.task.error.code == UPLOADER_RECONFIRMATION_REQUIRED:
                     continue
                 checkpoint = record.task.checkpoint
                 assert isinstance(checkpoint, SendCheckpoint)
@@ -311,9 +402,13 @@ class Sending:
                 items = [item.model_copy(update={"account_role": roles.get(item.item_id, item.account_role)})
                          for item in items]
                 break
+            if uploader_skip:
+                items = [item.model_copy(update={"account_role": None}) if item.checkbox_type else item for item in items]
             samples = outside or items
-            preflight = Counter(delivery_preflight_error(item, keys) for item in items)
-            scope = ["send-preview", project_id, run_id, str(revision), "live", secondary_id or "", str(level)]
+            preflight = Counter(delivery_preflight_error(item, keys) for item in items
+                                if not (uploader_skip and item.checkbox_type))
+            scope = ["send-preview", project_id, run_id, str(revision), confirmation or "",
+                     "live", secondary_id or "", str(level), owner_id or "", account_id or "", str(uses_saved_time)]
             after = decode_cursor(scope, cursor, valid_id=lambda value: value.isascii() and value.isdecimal()
                                   and len(value) <= 12 and 0 < int(value) < len(samples))
             start = int(after) if after else 0
@@ -328,30 +423,44 @@ class Sending:
                         if cue.start_ms <= timestamp + 5000 and cue.end_ms >= timestamp - 5000)
                 cues = sorted(near, key=lambda cue: (cue.start_ms, cue.order))[:5]
             mismatch = duration_mismatch_message(source, target)
-            return SendPreview(revision=revision, source=source, source_parts=source_parts, target=target,
+            return SendPreview(revision=revision, review_confirmation=confirmation,
+                               source=source, source_parts=source_parts, target=target,
                                selected_count=len(items),
                                outside_count=len(outside), unsupported_count=preflight["unsupported_effect"],
                                live_target=live_target, duration_mismatch_message=mismatch,
                                duplicate_count=preflight["duplicate_live_delivery"],
                                unstable_count=preflight["unstable_source"],
+                               uploader_skip_count=uploader_skip, uploader_owner_unknown=bool(uploader_count and not owner_id),
+                               preload_uses_saved_time=uses_saved_time,
                                secondary_account_id=secondary_id, secondary_level=level,
                                items=shown, next_cursor=next_cursor, cues=cues)
 
+    @staticmethod
+    def review_confirmation(repository: Repository, project_id: str, run_id: str, revision: int) -> str | None:
+        workflow = repository.workflow(project_id)
+        review = workflow.review if workflow else None
+        if review is None or (review.run_id, review.revision) != (run_id, revision):
+            return None
+        return review.token
+
     def prepare(
         self, repository: Repository, actor: Principal, project_id: str, task_id: str, command: SendCreate,
+        publication: Publication | None,
     ) -> tuple[SendBatch, list[Delivery]]:
         if repository.has_project_send_in_queue(project_id):
             raise WorkbenchError(409, "send_active", "投递任务正在进行，请先取消该投递")
         run, revision, _, target, selected, outside, live_target = self._selection(
             repository, actor, project_id, command.run_id, command.expected_review_revision,
         )
+        if (command.review_confirmation is None
+                or command.review_confirmation != self.review_confirmation(repository, project_id, run.id, revision)):
+            raise WorkbenchError(409, "review_confirmation_changed", "审核确认已过期，请重新确认投递预览")
         if not selected:
             raise WorkbenchError(409, "empty_selection", "此运行没有已勾选的弹幕")
         if outside:
             raise WorkbenchError(409, "outside_video", f"有 {len(outside)} 条已选弹幕超出视频时间轴，请检查预览")
         if not live_target:
             raise WorkbenchError(409, "bilibili_target_required", "真实投递需要已解析的 B 站目标分 P")
-        assert command.confirmation is not None
         if command.confirmation.target_cid != target.cid:
             raise WorkbenchError(409, "target_confirmation_mismatch", "确认的目标 CID 与冻结分 P 不符")
         account = repository.bilibili_account(actor.id)
@@ -360,19 +469,33 @@ class Sending:
         if command.confirmation.account_id != account.account_id:
             raise WorkbenchError(409, "bilibili_account_changed", BLOCKED_MESSAGES["bilibili_account_changed"])
         confirmation = command.confirmation
+        owner_id = publication.account_id if publication else target.owner_id
+        uses_saved_time = publication is not None and account.account_id != publication.account_id
+        if confirmation.allow_saved_publication_time != uses_saved_time:
+            raise WorkbenchError(409, "send_publication_confirmation_changed",
+                                 "预装计划或主账号已更新，请重新读取预览并确认投递")
+        has_uploader_comments = any(item.checkbox_type for item in selected)
+        if has_uploader_comments and owner_id is None:
+            raise WorkbenchError(409, "send_uploader_owner_unknown", "无法核实稿件所有者，请重新核对或取消勾选 UP 主弹幕", True)
+        skip_uploader = has_uploader_comments and owner_id != account.account_id
+        if confirmation.skip_uploader_comments != skip_uploader:
+            raise WorkbenchError(409, "send_uploader_confirmation_changed", "UP 主弹幕发送规则已更新，请重新读取预览并确认")
+        target = target.model_copy(update={"owner_id": owner_id})
         secondary = None if confirmation.primary_only else self._secondary(repository, actor.id)
         secondary_id = secondary.account_id if secondary else None
         level = secondary.level if secondary else None
-        if ({"secondary_account_id", "secondary_level"} & confirmation.model_fields_set
+        if (confirmation.explicit_secondary
                 and (confirmation.secondary_account_id, confirmation.secondary_level) != (secondary_id, level)):
             raise WorkbenchError(409, "send_accounts_changed", "次账号或等级已更新，请重新确认投递预览")
         keys = repository.live_send_keys(project_id, target.cid)
         batch = SendBatch(id=task_id, run_id=run.id, review_revision=revision, target=target,
-                          mode="live", account_id=account.account_id, secondary_account_id=secondary_id)
+                          account_id=account.account_id, secondary_account_id=secondary_id)
         deliveries = []
-        for position, frozen in enumerate(assign_accounts(selected, keys, level or 0), 1):
-            error = delivery_preflight_error(frozen, keys)
-            status = "skipped" if error == "duplicate_live_delivery" else "failed" if error else "pending"
+        for position, frozen in enumerate(assign_accounts(selected, keys, level or 0, skip_uploader=skip_uploader), 1):
+            error = uploader_delivery_error(frozen, batch) or delivery_preflight_error(frozen, keys)
+            status = "skipped" if error in {"duplicate_live_delivery", "send_uploader_not_owner"} else "failed" if error else "pending"
+            if error == "send_uploader_not_owner":
+                frozen = frozen.model_copy(update={"account_role": None})
             deliveries.append(Delivery(id=f"{position:012d}", item=frozen, status=status, error_code=error))
         return batch, deliveries
 
@@ -384,12 +507,13 @@ class Sending:
             batch = repository.send_batch(task_id)
             checkpoint = task.checkpoint
             assert isinstance(checkpoint, SendCheckpoint)
-            if batch.mode != "live" or task.state in TERMINAL_STATES | {"cancelling"}:
+            if task.state in TERMINAL_STATES | {"cancelling"}:
                 raise WorkbenchError(409, "send_primary_only_unavailable", "当前投递无法切换发送账号")
             if checkpoint.secondary_upgrade_id is None and (checkpoint.primary_only or batch.secondary_account_id is None):
                 return task
             in_flight = self._in_flight(repository, task_id)
-            states, _ = self._account_schedule(repository, batch, in_flight, self.clock(), primary_only=True)
+            states, _ = self._account_schedule(repository, batch, in_flight, self.clock(),
+                                               primary_only=True, publication=checkpoint)
             checkpoint = checkpoint.model_copy(update={
                 "primary_only": True, "secondary_upgrade_id": None,
                 "accounts": states if batch.secondary_account_id is not None else {},
@@ -402,6 +526,44 @@ class Sending:
             return self._advance_schedule(repository, record, batch, states, task.progress,
                                           ready_state="running" if in_flight else "queued")
 
+    def use_dual_accounts(self, actor: Principal, task_id: str, login: BilibiliLoginStatus) -> Task:
+        with self.database(write=True) as repository:
+            record = self._record(repository, actor, task_id)
+            task = record.task
+            batch = repository.send_batch(task_id)
+            checkpoint = task.checkpoint
+            assert isinstance(checkpoint, SendCheckpoint)
+            if (task.state in TERMINAL_STATES | {"pausing", "cancelling"}
+                    or task.progress.done + task.progress.unknown == task.progress.total):
+                raise WorkbenchError(409, "send_dual_unavailable", "当前投递无法切换发送账号")
+            if batch.secondary_account_id is not None and not checkpoint.primary_only:
+                return task
+            if not repository.sending_settings(actor.id).dual_account_enabled:
+                raise WorkbenchError(409, "send_dual_disabled", "设置中尚未启用双账号投递")
+            login_errors = {
+                "unconfigured": "请先在设置中登录次账号",
+                "renewal_required": "次账号登录已失效，请重新扫码登录",
+                "unavailable": "暂时无法验证次账号登录，请稍后重试",
+            }
+            if login.status != "valid":
+                raise WorkbenchError(409, "send_secondary_unavailable", login_errors[login.status],
+                                     login.status == "unavailable")
+            if login.profile is None or login.profile.level is None:
+                raise WorkbenchError(409, "send_secondary_unavailable", "暂时无法确认次账号等级，请稍后重试", True)
+            if login.profile.level == 0:
+                raise WorkbenchError(409, "send_secondary_unavailable", "次账号为 Lv0，请先答题转正")
+            primary = repository.bilibili_account(actor.id)
+            if primary is None or primary.account_id != batch.account_id:
+                raise WorkbenchError(409, "send_accounts_changed", "请切回此批次原来的主账号")
+            secondary = self._secondary(repository, actor.id)
+            if secondary is None or secondary.account_id != login.profile.account_id:
+                raise WorkbenchError(409, "send_accounts_changed", "次账号登录或等级已变更，请重试")
+            if checkpoint.secondary_upgrade_id != secondary.account_id:
+                advance(repository, record, checkpoint=checkpoint.model_copy(
+                    update={"secondary_upgrade_id": secondary.account_id},
+                ))
+            return self._apply_dual_upgrade(repository, record)
+
     def _upgrade_candidates(self, repository: Repository, owner_id: str, primary_id: str):
         for record in repository.send_queue_records(owner_id):
             task = record.task
@@ -410,7 +572,7 @@ class Sending:
             if task.state in {"pausing", "cancelling"} or task.progress.done + task.progress.unknown == task.progress.total:
                 continue
             batch = repository.send_batch(task.id)
-            if (batch.mode == "live" and batch.account_id == primary_id
+            if (batch.account_id == primary_id
                     and (batch.secondary_account_id is None or checkpoint.primary_only)):
                 yield record
 
@@ -482,7 +644,8 @@ class Sending:
             self._reassign_pending(repository, task.id, row, item)
         batch = batch.model_copy(update={"secondary_account_id": secondary.account_id})
         repository.save_send_batch(batch)
-        states, _ = self._account_schedule(repository, batch, {}, self.clock(), primary_only=False)
+        states, _ = self._account_schedule(repository, batch, {}, self.clock(),
+                                           primary_only=False, publication=checkpoint)
         checkpoint = checkpoint.model_copy(update={"primary_only": False, "accounts": states})
         if task.state == "paused":
             return advance(repository, record, checkpoint=checkpoint)
@@ -524,7 +687,7 @@ class Sending:
         checkpoint = record.task.checkpoint
         assert isinstance(checkpoint, SendCheckpoint)
         if (batch.secondary_account_id is None or checkpoint.primary_only or checkpoint.secondary_upgrade_id
-                or checkpoint.next_send_task_id):
+                or checkpoint.next_send_task_id or checkpoint.publication_first_pending):
             return None
         if repository.next_priority_resend(batch.id) is not None:
             return None
@@ -538,6 +701,9 @@ class Sending:
         task = record.task
         account = repository.bilibili_account(record.created_by, idle)
         if account is None or account.account_id != batch.accounts()[idle] or not account.level:
+            return []
+        shared_wait = repository.shared_send_cooldown(batch.target.cid)
+        if shared_wait is not None and shared_wait.deadline > self.clock():
             return []
         donor = "secondary" if idle == "primary" else "primary"
         if repository.next_pending_delivery(task.id, donor) is None:
@@ -579,6 +745,18 @@ class Sending:
                                ready_state="running" if task.state == "running" else "queued")
         return True
 
+    @staticmethod
+    def pause_unverified_uploader_batch(repository: Repository, record: TaskRecord, batch: SendBatch) -> bool:
+        checkpoint = record.task.checkpoint
+        assert isinstance(checkpoint, SendCheckpoint)
+        if (checkpoint.publication is not None or batch.target.owner_id == batch.account_id
+                or not repository.has_pending_uploader_comments(batch.id) or repository.has_send_attempts(batch.id)):
+            return False
+        advance(repository, record, state="paused", next_attempt_at=None, error=ErrorInfo(
+            code=UPLOADER_RECONFIRMATION_REQUIRED, message="此批次需重新核对稿件归属和 UP 主弹幕后再投递",
+        ))
+        return True
+
     def start(
         self, repository: Repository, record: TaskRecord, *, only_role: BilibiliAccountRole | None = None,
         active: tuple[SendWork, ...] = (),
@@ -586,6 +764,8 @@ class Sending:
         task = record.task
         checkpoint = task.checkpoint
         assert isinstance(checkpoint, SendCheckpoint)
+        if self.waiting_for_publication_receipt(task):
+            return None
         if checkpoint.secondary_upgrade_id is not None:
             if self._in_flight(repository, task.id):
                 return None
@@ -596,7 +776,6 @@ class Sending:
             checkpoint = task.checkpoint
             assert isinstance(checkpoint, SendCheckpoint)
         batch = repository.send_batch(task.id)
-        assert batch.mode == "live" and batch.account_id is not None
         if self.needs_primary_fallback(repository, record):
             checkpoint = checkpoint.model_copy(update={"primary_only": True})
             task = advance(repository, record, checkpoint=checkpoint)
@@ -615,28 +794,24 @@ class Sending:
                     active_keys.add(work.item.stable_key)
         progress = task.progress
         now = self.clock()
-        if checkpoint.publication_first_pending and checkpoint.publication_retry_at is not None:
-            if checkpoint.publication_retry_at > now:
-                advance(repository, record, state="backoff", next_attempt_at=checkpoint.publication_retry_at)
-                return None
         while True:
-            states, pending = self._account_schedule(repository, batch, in_flight, now, primary_only=checkpoint.primary_only)
+            states, pending = self._account_schedule(
+                repository, batch, in_flight, now, primary_only=checkpoint.primary_only, publication=checkpoint,
+            )
             if not pending and not in_flight:
                 assert progress.done + progress.unknown == progress.total
                 self._finish(repository, record, progress, allow_auto_retry=True)
                 return None
             if only_role is not None:
                 pending = {role: row for role, row in pending.items() if role == only_role}
-            if checkpoint.publication_first_pending and pending:
-                first_role = min(pending, key=lambda role: pending[role].id)
-                pending = {first_role: pending[first_role]}
-                states = {first_role: states[first_role]}
             blocked = None
-            for row in pending.values():
+            for role, row in pending.items():
                 row.item = normalize_send_effects(row.item)
                 reason = delivery_preflight_error(row.item, set())
                 if repository.has_live_send_key(task.project_id, batch.target.cid, row.item.stable_key):
                     reason = "duplicate_live_delivery"
+                if reason is None and retry_budget(row, accounts[role]).exhausted:
+                    reason = RATE_LIMIT.code
                 if reason:
                     blocked = row
                     break
@@ -644,7 +819,11 @@ class Sending:
                 duplicate = reason == "duplicate_live_delivery"
                 blocked.status = "skipped" if duplicate else "failed"
                 blocked.error_code = reason
-                blocked.bilibili_error = None
+                if reason != RATE_LIMIT.code:
+                    blocked.bilibili_error = None
+                elif checkpoint.publication_first_pending:
+                    checkpoint = self._clear_publication_first(checkpoint)
+                    task = record.task = task.model_copy(update={"checkpoint": checkpoint})
                 blocked.clear_resend()
                 repository.save_delivery(task.id, blocked)
                 progress = delivery_progress(progress, done=1, skipped=int(duplicate), failed=int(not duplicate))
@@ -683,11 +862,16 @@ class Sending:
 
     def _account_schedule(
         self, repository: Repository, batch: SendBatch, in_flight: dict[BilibiliAccountRole, Delivery], now: datetime,
-        *, primary_only: bool,
+        *, primary_only: bool, publication: SendCheckpoint | None = None,
     ) -> tuple[dict[BilibiliAccountRole, SendAccountProgress], dict[BilibiliAccountRole, Delivery]]:
+        first_pending = publication is not None and publication.publication_first_pending
+        if first_pending and in_flight:
+            return {role: SendAccountProgress(state="sending") for role in in_flight}, {}
         states = {}
         pending = {}
-        priority = repository.next_priority_resend(batch.id)
+        publication_id = publication.publication_first_delivery_id if first_pending else None
+        first = repository.delivery(batch.id, publication_id) if publication_id else None
+        priority = first if first is not None and first.status == "pending" else repository.next_priority_resend(batch.id)
         priority_rows: dict[BilibiliAccountRole, Delivery] = {}
         if priority is not None and not in_flight:
             # A limited or deferred request can return to pending before its final receipt.
@@ -696,6 +880,7 @@ class Sending:
             for row in waiting or [priority]:
                 role = "primary" if primary_only else row.item.account_role or "primary"
                 priority_rows.setdefault(role, row)
+        shared_wait = repository.shared_send_cooldown(batch.target.cid)
         for role, account_id in batch.accounts().items():
             if role in in_flight:
                 states[role] = SendAccountProgress(state="sending")
@@ -710,10 +895,17 @@ class Sending:
                 states[role] = SendAccountProgress(state="finished")
                 continue
             pending[role] = row
-            cooldown = repository.live_cooldown(account_id)
+            cooldown = self._effective_cooldown(repository.live_cooldown(account_id), shared_wait)
             states[role] = (SendAccountProgress(state="waiting", next_attempt_at=cooldown.deadline,
                                                error=self._cooldown_error(cooldown))
                             if cooldown and cooldown.deadline > now else SendAccountProgress(state="ready"))
+        if first_pending and pending:
+            role = min(pending, key=lambda role: pending[role].id)
+            state = states[role]
+            retry_at = publication.publication_retry_at
+            if retry_at is not None and retry_at > (state.next_attempt_at or now):
+                state = SendAccountProgress(state="waiting", next_attempt_at=retry_at, error=state.error)
+            return {role: state}, {role: pending[role]}
         return states, pending
 
     @staticmethod
@@ -740,25 +932,62 @@ class Sending:
     def resume(self, repository: Repository, record: TaskRecord) -> Task:
         """Resume a paused batch in place, restoring any active cooldown for the started head."""
         task = record.task
+        if task.error is not None and task.error.code == UPLOADER_RECONFIRMATION_REQUIRED:
+            raise WorkbenchError(409, task.error.code, task.error.message)
         checkpoint = task.checkpoint
         assert isinstance(checkpoint, SendCheckpoint)
+        if self.waiting_for_publication_receipt(task):
+            raise WorkbenchError(409, UNKNOWN.code, UNKNOWN.message)
+        if checkpoint.publication_first_delivery_id is not None and not checkpoint.publication_first_pending:
+            checkpoint = self._clear_publication_first(checkpoint)
+            record.task = task = task.model_copy(update={"checkpoint": checkpoint})
         if checkpoint.started:
             head = repository.send_queue_head(record.created_by)
             if head is not None and head.id == task.id:
                 batch = repository.send_batch(task.id)
-                if batch.secondary_account_id is not None:
-                    states, _ = self._account_schedule(repository, batch, {}, self.clock(), primary_only=checkpoint.primary_only)
+                if batch.secondary_account_id is not None or checkpoint.publication_first_pending:
+                    states, _ = self._account_schedule(
+                        repository, batch, {}, self.clock(), primary_only=checkpoint.primary_only, publication=checkpoint,
+                    )
                     record.task = task.model_copy(update={"checkpoint": checkpoint.model_copy(
                         update={"waiting_after_priority": False},
                     )})
                     return self._advance_schedule(repository, record, batch, states, task.progress, ready_state="queued")
                 account_id = batch.account_id
-                cooldown = repository.live_cooldown(account_id) if account_id is not None else None
+                account_wait = repository.live_cooldown(account_id) if account_id is not None else None
+                cooldown = self._effective_cooldown(account_wait, repository.shared_send_cooldown(batch.target.cid))
                 if cooldown is not None and cooldown.deadline > self.clock():
                     return advance(repository, record, state="backoff", next_attempt_at=cooldown.deadline,
                                    error=self._cooldown_error(cooldown),
                                    checkpoint=checkpoint.model_copy(update={"waiting_after_priority": False}))
         return advance(repository, record, state="queued", error=None)
+
+    @staticmethod
+    def waiting_for_publication_receipt(task: Task) -> bool:
+        checkpoint = task.checkpoint
+        return isinstance(checkpoint, SendCheckpoint) and checkpoint.publication_first_needs_review
+
+    @staticmethod
+    def _clear_publication_first(checkpoint: SendCheckpoint) -> SendCheckpoint:
+        return checkpoint.model_copy(update={
+            "publication_first_pending": False, "publication_first_delivery_id": None,
+            "publication_first_needs_review": False, "publication_retry_at": None,
+        })
+
+    @staticmethod
+    def _publication_review_checkpoint(checkpoint: SendCheckpoint, delivery_id: str) -> SendCheckpoint:
+        return checkpoint.model_copy(update={
+            "publication_first_pending": True, "publication_first_delivery_id": delivery_id,
+            "publication_first_needs_review": True, "publication_retry_at": None,
+        })
+
+    @staticmethod
+    def _effective_cooldown(
+        account_wait: LiveSendCooldown | None, shared_wait: LiveSendCooldown | None,
+    ) -> LiveSendCooldown | None:
+        if account_wait is None or (shared_wait is not None and shared_wait.deadline > account_wait.deadline):
+            return shared_wait
+        return account_wait
 
     @staticmethod
     def _cooldown_error(cooldown: LiveSendCooldown) -> ErrorInfo | None:
@@ -797,11 +1026,49 @@ class Sending:
         repository.save_live_cooldown(account_id, cooldown)
         return cooldown
 
+    def _save_rate_limit_wait(
+        self, repository: Repository, work: SendWork, timing: SendTiming, attempt: Attempt,
+        budget: RetryBudget, retry_after_seconds: int | None,
+    ) -> LiveSendCooldown:
+        delay = max(timing.rate_limit_seconds, retry_after_seconds or 0)
+        cooldown = self._save_live_wait(repository, work.account_id, timing, attempt, delay, budget.account_limits)
+        if attempt.rate_limit_scope == "account":
+            return cooldown
+        deadline = cooldown.deadline
+        if budget.shared_limits >= LIVE_FAILURE_THRESHOLD:
+            assert attempt.finished_at is not None
+            deadline = max(deadline, attempt.finished_at + timedelta(seconds=LIVE_FAILURE_COOLDOWN_SECONDS))
+        target_cid = work.target_cid if attempt.rate_limit_scope == "target" else None
+        shared_wait = repository.save_shared_send_cooldown(target_cid, deadline)
+        return shared_wait if shared_wait.deadline > cooldown.deadline else cooldown
+
+    def preserve_rate_limit_wait(
+        self, repository: Repository, owner_id: str, work: SendWork, delivery: Delivery, result: SendResult,
+    ) -> None:
+        # Settlement recovery can withhold the delivery receipt while honoring an explicit upstream wait.
+        attempt = delivery.attempts[-1]
+        attempt.finished_at = self.clock()
+        attempt.outcome = "limited"
+        attempt.bilibili_error = result.bilibili_error
+        attempt.rate_limit_scope = result.rate_limit_scope or rate_limit_scope(attempt)
+        self._save_rate_limit_wait(repository, work, repository.send_timing(owner_id), attempt,
+                                   retry_budget(delivery, work.account_id), result.retry_after_seconds)
+
     def recover(self, repository: Repository, record: TaskRecord) -> bool:
         in_flight = self._in_flight(repository, record.task.id)
         for delivery in in_flight.values():
             self._unknown(repository, record, delivery, recovering=True)
         return bool(in_flight)
+
+    def restore_legacy_publication_checkpoint(
+        self, repository: Repository, record: TaskRecord, delivery_id: str | None, *, error: ErrorInfo | None,
+    ) -> Task:
+        checkpoint = record.task.checkpoint
+        assert isinstance(checkpoint, SendCheckpoint)
+        if delivery_id is None:
+            return advance(repository, record, checkpoint=self._clear_publication_first(checkpoint))
+        return advance(repository, record, state="paused", error=error,
+                       checkpoint=self._publication_review_checkpoint(checkpoint, delivery_id))
 
     def cancel(self, actor: Principal, task_id: str, command: TaskControl) -> Task:
         """Withdraw pending items atomically and let any in-flight receipt settle."""
@@ -812,7 +1079,7 @@ class Sending:
                 return task
             if task.version != command.expected_version:
                 raise WorkbenchError(409, "version_conflict", "任务版本已更新")
-            if task.state in TERMINAL_STATES or repository.send_batch(task_id).mode != "live":
+            if task.state in TERMINAL_STATES:
                 raise WorkbenchError(409, "send_cancel_unavailable", "当前批次无法取消投递")
             head = repository.send_queue_head(actor.id)
             if head and head.id != task_id and head.checkpoint.next_send_task_id == task_id:
@@ -822,16 +1089,17 @@ class Sending:
             self._settle_priority(repository, record, swap=False)
             return self.withdraw(repository, record)
 
-    def withdraw(self, repository: Repository, record: TaskRecord, *, return_to_manual: bool = False) -> Task:
+    @classmethod
+    def withdraw(cls, repository: Repository, record: TaskRecord, *, return_to_manual: bool = False) -> Task:
         task = record.task
         withdrawn = repository.withdraw_pending_deliveries(task.id)
         progress = delivery_progress(task.progress, done=withdrawn, withdrawn=withdrawn)
         state = "cancelling" if repository.count_deliveries(task.id, "in_flight") else "cancelled"
-        checkpoint = self._finished_accounts_checkpoint(record.task) if state == "cancelled" else record.task.checkpoint
+        checkpoint = cls._finished_accounts_checkpoint(record.task) if state == "cancelled" else record.task.checkpoint
+        if state == "cancelled":
+            checkpoint = cls._clear_publication_first(checkpoint)
         if return_to_manual:
-            checkpoint = checkpoint.model_copy(update={
-                "publication": "returned", "publication_first_pending": False, "publication_retry_at": None,
-            })
+            checkpoint = checkpoint.model_copy(update={"publication": "returned"})
         elif checkpoint.publication == "pending":
             checkpoint = checkpoint.model_copy(update={"publication": None})
         return advance(repository, record, state=state, progress=progress, next_attempt_at=None,
@@ -850,7 +1118,8 @@ class Sending:
         repository.save_delivery(task.id, delivery)
         repository.save_attempt(task.id, delivery.id, attempt)
         state = "cancelling" if self._in_flight(repository, task.id) else "cancelled"
-        checkpoint = self._finished_accounts_checkpoint(task) if state == "cancelled" else task.checkpoint
+        checkpoint = (self._clear_publication_first(self._finished_accounts_checkpoint(task))
+                      if state == "cancelled" else task.checkpoint)
         return advance(repository, record, state=state, checkpoint=checkpoint,
                        progress=delivery_progress(task.progress, done=1, withdrawn=withdrawn))
 
@@ -862,6 +1131,7 @@ class Sending:
         assert attempt.number == work.attempt and attempt.outcome == "in_flight"
         checkpoint = task.checkpoint
         assert isinstance(checkpoint, SendCheckpoint)
+        attempt.post_attempted = result.post_attempted and result.outcome not in {"deferred", "not_sent"}
         if result.outcome == "deferred":
             if task.state == "cancelling":
                 attempt.outcome = "blocked"
@@ -872,31 +1142,16 @@ class Sending:
             repository.save_delivery(task.id, delivery)
             cooldown = repository.live_cooldown(work.account_id) or LiveSendCooldown(self.clock())
             return self._settle_next(repository, record, task.progress, cooldown)
+        if result.outcome == "not_sent":
+            return self._settle_not_sent(repository, record, delivery, attempt, work.account_id)
         if checkpoint.publication_first_pending and result.outcome in {"blocked", "rejected"} and (
             task.state != "cancelling"
         ):
-            previous_failures = sum(entry.outcome in {"blocked", "rejected"} for entry in delivery.attempts[:-1])
-            now = self.clock()
-            attempt.finished_at = now
-            attempt.outcome = result.outcome
-            attempt.error_code = delivery.error_code = result.error_code or "delivery_rejected"
-            attempt.bilibili_error = delivery.bilibili_error = result.bilibili_error
-            delivery.status = "pending"
-            retry_at = now + timedelta(minutes=1)
-            repository.save_delivery(task.id, delivery)
-            repository.save_attempt(task.id, delivery.id, attempt)
-            if previous_failures >= PUBLICATION_FIRST_MAX_RETRIES:
-                self._settle_priority(repository, record, swap=False)
-                return self.withdraw(repository, record, return_to_manual=True)
-            return advance(
-                repository, record, state="paused" if task.state == "pausing" else "backoff",
-                next_attempt_at=retry_at,
-                checkpoint=checkpoint.model_copy(update={"publication_retry_at": retry_at}),
+            return self._settle_publication_first_failure(
+                repository, record, delivery, attempt, checkpoint, result,
             )
-        if checkpoint.publication_first_pending and result.outcome != "limited":
-            checkpoint = checkpoint.model_copy(update={
-                "publication_first_pending": False, "publication_retry_at": None,
-            })
+        if checkpoint.publication_first_pending and result.outcome == "confirmed":
+            checkpoint = self._clear_publication_first(checkpoint)
             task = record.task = task.model_copy(update={"checkpoint": checkpoint})
         if result.outcome == "unknown":
             return self._unknown(repository, record, delivery, result.bilibili_error)
@@ -906,33 +1161,10 @@ class Sending:
         attempt.outcome = result.outcome
         attempt.bilibili_error = delivery.bilibili_error = result.bilibili_error
         if result.outcome == "blocked":
-            code = result.error_code
-            assert code is not None
-            attempt.error_code = delivery.error_code = code
-            delivery.status = "pending"
-            cooldown = self._save_live_wait(repository, work.account_id, timing, attempt)
-            if task.state == "cancelling":
-                return self._settle_cancelled_delivery(repository, record, delivery, attempt)
-            repository.save_delivery(task.id, delivery)
-            repository.save_attempt(task.id, delivery.id, attempt)
-            self._settle_priority(repository, record, swap=False)
-            checkpoint = record.task.checkpoint
-            assert isinstance(checkpoint, SendCheckpoint)
-            if work.account_role == "secondary" and (
-                checkpoint.primary_only
-                or code in {"bilibili_credential_missing", "bilibili_credential_rejected", "bilibili_account_changed"}
-                or self.needs_primary_fallback(repository, record)
-            ):
-                record.task = record.task.model_copy(update={
-                    "checkpoint": checkpoint.model_copy(update={"primary_only": True}),
-                })
-                return self._settle_next(repository, record, task.progress, cooldown)
-            state = "pausing" if self._in_flight(repository, task.id) else "paused"
-            return advance(repository, record, state=state, error=ErrorInfo(
-                code=code, message=BLOCKED_MESSAGES.get(code, "真实投递暂不可用"),
-            ))
-        rate_limit_delay = None
-        limited_attempts = 0
+            return self._settle_blocked_delivery(
+                repository, record, work, delivery, attempt, timing, result.error_code,
+            )
+        budget = None
         terminal_count = 1
         failed = 0
         if result.outcome == "confirmed":
@@ -947,28 +1179,22 @@ class Sending:
             delivery.status = "failed"
             failed = 1
         else:
-            attempt.error_code = "send_rate_limited"
-            # Requeueing a failed or unknown attempt starts a new rate-limit budget.
-            since_retry = next((entry.number for entry in reversed(delivery.attempts) if entry.resolution == "retry"), 0)
-            limited_attempts = sum(
-                entry.outcome == "limited"
-                and (entry.account_role or delivery.item.account_role or "primary") == work.account_role
-                for entry in delivery.attempts[since_retry:]
-            )
-            rate_limit_delay = max(timing.rate_limit_seconds, result.retry_after_seconds or 0)
-            if limited_attempts < SEND_MAX_ATTEMPTS:
+            attempt.error_code = RATE_LIMIT.code
+            attempt.rate_limit_scope = result.rate_limit_scope or rate_limit_scope(attempt)
+            budget = retry_budget(delivery, work.account_id)
+            if not budget.exhausted:
                 delivery.status = "pending"
                 terminal_count = 0
             else:
                 delivery.status = "failed"
                 failed = 1
                 if checkpoint.publication_first_pending:
-                    checkpoint = checkpoint.model_copy(update={
-                        "publication_first_pending": False, "publication_retry_at": None,
-                    })
+                    checkpoint = self._clear_publication_first(checkpoint)
                     task = record.task = task.model_copy(update={"checkpoint": checkpoint})
-        cooldown = self._save_live_wait(repository, work.account_id, timing, attempt,
-                                        rate_limit_delay, limited_attempts)
+        if budget is None:
+            cooldown = self._save_live_wait(repository, work.account_id, timing, attempt)
+        else:
+            cooldown = self._save_rate_limit_wait(repository, work, timing, attempt, budget, result.retry_after_seconds)
         if task.state == "cancelling":
             return self._settle_cancelled_delivery(repository, record, delivery, attempt)
         delivery.error_code = attempt.error_code
@@ -979,30 +1205,118 @@ class Sending:
         progress = delivery_progress(task.progress, done=terminal_count, failed=failed)
         return self._settle_next(repository, record, progress, cooldown, priority_ready=bool(terminal_count))
 
+    def _settle_not_sent(
+        self, repository: Repository, record: TaskRecord, delivery: Delivery, attempt: Attempt, account_id: str,
+    ) -> Task:
+        task = record.task
+        attempt.outcome = "blocked"
+        attempt.finished_at = self.clock()
+        attempt.error_code = NOT_STARTED
+        if task.state == "cancelling":
+            return self._settle_cancelled_delivery(repository, record, delivery, attempt)
+        # The exhausted attempt ends the retry sequence. After an explicit resume a new sequence can start.
+        recent = delivery.attempts[-(SEND_MAX_CONNECTION_RETRIES + 1):-1]
+        exhausted = len(recent) == SEND_MAX_CONNECTION_RETRIES and all(
+            previous.error_code == NOT_STARTED for previous in recent
+        )
+        if exhausted:
+            attempt.error_code = CONNECTION_RETRIES_EXHAUSTED.code
+        delivery.status = "pending"
+        delivery.error_code = attempt.error_code
+        delivery.bilibili_error = None
+        repository.save_delivery(task.id, delivery)
+        repository.save_attempt(task.id, delivery.id, attempt)
+        if exhausted:
+            self._settle_priority(repository, record, swap=False)
+            state = "pausing" if self._in_flight(repository, task.id) else "paused"
+            return advance(repository, record, state=state, error=CONNECTION_RETRIES_EXHAUSTED, next_attempt_at=None)
+        cooldown = repository.live_cooldown(account_id) or LiveSendCooldown(attempt.finished_at)
+        return self._settle_next(repository, record, task.progress, cooldown)
+
+    def _settle_publication_first_failure(
+        self, repository: Repository, record: TaskRecord, delivery: Delivery, attempt: Attempt,
+        checkpoint: SendCheckpoint, result: SendResult,
+    ) -> Task:
+        task = record.task
+        previous_failures = sum(
+            entry.outcome in {"blocked", "rejected"}
+            and entry.error_code not in {NOT_STARTED, CONNECTION_RETRIES_EXHAUSTED.code}
+            for entry in delivery.attempts[:-1]
+        )
+        now = self.clock()
+        attempt.finished_at = now
+        attempt.outcome = result.outcome
+        attempt.error_code = delivery.error_code = result.error_code or "delivery_rejected"
+        attempt.bilibili_error = delivery.bilibili_error = result.bilibili_error
+        delivery.status = "pending"
+        assert attempt.account_id is not None
+        cooldown = self._save_live_wait(repository, attempt.account_id, repository.send_timing(record.created_by), attempt)
+        retry_at = now + timedelta(minutes=1)
+        repository.save_delivery(task.id, delivery)
+        repository.save_attempt(task.id, delivery.id, attempt)
+        if previous_failures >= PUBLICATION_FIRST_MAX_RETRIES:
+            self._settle_priority(repository, record, swap=False)
+            return self.withdraw(repository, record, return_to_manual=True)
+        return advance(
+            repository, record, state="paused" if task.state == "pausing" else "backoff",
+            next_attempt_at=max(retry_at, cooldown.deadline), error=self._cooldown_error(cooldown),
+            checkpoint=checkpoint.model_copy(update={"publication_retry_at": retry_at}),
+        )
+
+    def _settle_blocked_delivery(
+        self, repository: Repository, record: TaskRecord, work: SendWork, delivery: Delivery,
+        attempt: Attempt, timing: SendTiming, error_code: str | None,
+    ) -> Task:
+        task = record.task
+        code = error_code
+        assert code is not None
+        attempt.error_code = delivery.error_code = code
+        delivery.status = "pending"
+        cooldown = self._save_live_wait(repository, work.account_id, timing, attempt)
+        if task.state == "cancelling":
+            return self._settle_cancelled_delivery(repository, record, delivery, attempt)
+        repository.save_delivery(task.id, delivery)
+        repository.save_attempt(task.id, delivery.id, attempt)
+        if task.checkpoint.priority_source == "publication":
+            self._priority_at_boundary(repository, record, self._in_flight(repository, task.id), ready=True)
+        else:
+            self._settle_priority(repository, record, swap=False)
+        checkpoint = record.task.checkpoint
+        assert isinstance(checkpoint, SendCheckpoint)
+        if work.account_role == "secondary" and (
+            checkpoint.primary_only
+            or code in {"bilibili_credential_missing", "bilibili_credential_rejected", "bilibili_account_changed"}
+            or self.needs_primary_fallback(repository, record)
+        ):
+            record.task = record.task.model_copy(update={
+                "checkpoint": checkpoint.model_copy(update={"primary_only": True}),
+            })
+            return self._settle_next(repository, record, task.progress, cooldown)
+        state = "pausing" if self._in_flight(repository, task.id) else "paused"
+        return advance(repository, record, state=state, error=ErrorInfo(
+            code=code, message=BLOCKED_MESSAGES.get(code, "真实投递暂不可用"),
+        ))
+
     def _settle_next(
         self, repository: Repository, record: TaskRecord, progress: TaskProgress, cooldown: LiveSendCooldown,
         *, priority_ready: bool = False,
     ) -> Task:
         task = record.task
         batch = repository.send_batch(task.id)
+        cooldown = self._effective_cooldown(cooldown, repository.shared_send_cooldown(batch.target.cid)) or cooldown
         in_flight = self._in_flight(repository, task.id)
         checkpoint = task.checkpoint
         assert isinstance(checkpoint, SendCheckpoint)
         finished = progress.done + progress.unknown == progress.total and (
             task.state != "pausing" or progress.failed or progress.unknown
         )
-        if checkpoint.next_send_task_id and (priority_ready or checkpoint.priority_ready):
-            if in_flight:
-                record.task = task.model_copy(update={
-                    "checkpoint": checkpoint.model_copy(update={"priority_ready": True}),
-                })
-            else:
-                swapped = self._settle_priority(repository, record, swap=True)
-                if swapped and not finished and task.state != "pausing":
-                    single = batch.secondary_account_id is None
-                    return advance(repository, record, state="queued", progress=progress,
-                                   next_attempt_at=cooldown.deadline if single else None,
-                                   error=self._cooldown_error(cooldown) if single else None)
+        swapped = self._priority_at_boundary(repository, record, in_flight, ready=priority_ready)
+        checkpoint = record.task.checkpoint
+        if swapped and not finished and task.state != "pausing":
+            single = batch.secondary_account_id is None
+            return advance(repository, record, state="queued", progress=progress,
+                           next_attempt_at=cooldown.deadline if single else None,
+                           error=self._cooldown_error(cooldown) if single else None)
         if finished:
             return self._finish(repository, record, progress, allow_auto_retry=True)
         wait_error = self._cooldown_error(cooldown)
@@ -1018,10 +1332,11 @@ class Sending:
             return advance(repository, record, state="queued", progress=progress, error=None,
                            next_attempt_at=None, checkpoint=checkpoint)
         if batch.secondary_account_id is None:
+            publication_retry = checkpoint.publication_retry_at if checkpoint.publication_first_pending else None
             return advance(repository, record, state="backoff", progress=progress,
-                           next_attempt_at=cooldown.deadline, error=wait_error)
+                           next_attempt_at=max(publication_retry or cooldown.deadline, cooldown.deadline), error=wait_error)
         states, _ = self._account_schedule(repository, batch, in_flight, self.clock(),
-                                           primary_only=checkpoint.primary_only)
+                                           primary_only=checkpoint.primary_only, publication=checkpoint)
         return self._advance_schedule(repository, record, batch, states, progress)
 
     def _finish(
@@ -1034,10 +1349,12 @@ class Sending:
             progress = self._requeue_failed(repository, record.task, batch, progress)
             checkpoint = checkpoint.model_copy(update={"automatic_retry_started": True})
             if progress.done + progress.unknown < progress.total:
-                return advance(repository, record, state="paused" if record.task.state == "pausing" else "queued",
+                state = "paused" if record.task.state in {"pausing", "paused"} else "queued"
+                return advance(repository, record, state=state,
                                error=None, next_attempt_at=None, progress=progress, checkpoint=checkpoint)
         if checkpoint.publication == "pending":
             checkpoint = checkpoint.model_copy(update={"publication": None})
+        checkpoint = self._clear_publication_first(checkpoint)
         if progress.unknown:
             return advance(repository, record, state="needs_review", error=UNKNOWN,
                            next_attempt_at=None, progress=progress, checkpoint=checkpoint)
@@ -1061,7 +1378,9 @@ class Sending:
         attempt = delivery.attempts[-1]
         assert attempt.outcome == "in_flight"
         attempt.finished_at = self.clock()
-        account_id = repository.send_batch(task.id).accounts()[attempt.account_role or delivery.item.account_role or "primary"]
+        account_id = attempt.account_id
+        if account_id is None:
+            account_id = repository.send_batch(task.id).accounts()[attempt.account_role or delivery.item.account_role or "primary"]
         timing = repository.send_timing(record.created_by)
         attempt.outcome = "unknown"
         cooldown = self._save_live_wait(repository, account_id, timing, attempt)
@@ -1072,21 +1391,36 @@ class Sending:
         attempt.bilibili_error = delivery.bilibili_error = bilibili_error
         repository.save_delivery(task.id, delivery)
         repository.save_attempt(task.id, delivery.id, attempt)
-        self._settle_priority(repository, record, swap=False)
+        publication_priority = task.checkpoint.priority_source == "publication"
+        if not publication_priority:
+            self._settle_priority(repository, record, swap=False)
         progress = delivery_progress(task.progress, unknown=1)
         if task.state == "cancelling":
             state = "cancelling" if self._in_flight(repository, task.id) else "cancelled"
-            checkpoint = self._finished_accounts_checkpoint(record.task) if state == "cancelled" else record.task.checkpoint
+            checkpoint = (self._clear_publication_first(self._finished_accounts_checkpoint(record.task))
+                          if state == "cancelled" else record.task.checkpoint)
             return advance(repository, record, state=state, error=UNKNOWN, next_attempt_at=None,
                            progress=progress, checkpoint=checkpoint)
-        if progress.done + progress.unknown == progress.total:
-            return self._finish(repository, record, progress, allow_auto_retry=True)
-        if recovering or task.state == "pausing":
+        checkpoint = record.task.checkpoint
+        assert isinstance(checkpoint, SendCheckpoint)
+        if checkpoint.publication_first_pending and (
+            task.progress.unknown == 0 or checkpoint.publication_first_delivery_id == delivery.id
+        ):
+            checkpoint = self._publication_review_checkpoint(checkpoint, delivery.id)
+            error = task.error if task.state in {"pausing", "paused"} else UNKNOWN
+            return advance(repository, record, state="paused", error=error, next_attempt_at=cooldown.deadline,
+                           progress=progress, checkpoint=checkpoint)
+        if recovering:
             in_flight = self._in_flight(repository, task.id)
-            state = "pausing" if in_flight and not recovering else "paused"
-            return advance(repository, record, state=state, error=task.error or UNKNOWN,
+            if publication_priority:
+                self._priority_at_boundary(repository, record, in_flight, ready=True)
+            if progress.done + progress.unknown == progress.total:
+                return self._finish(repository, record, progress, allow_auto_retry=True)
+            return advance(repository, record, state="paused", error=task.error or UNKNOWN,
                            next_attempt_at=cooldown.deadline, progress=progress)
-        return self._settle_next(repository, record, progress, cooldown)
+        if task.state == "pausing" and task.error is None:
+            record.task = record.task.model_copy(update={"error": UNKNOWN})
+        return self._settle_next(repository, record, progress, cooldown, priority_ready=publication_priority)
 
     def _record(self, repository: Repository, actor: Principal, task_id: str) -> TaskRecord:
         record = require_task(repository, actor, task_id)
@@ -1112,24 +1446,27 @@ class Sending:
             checkpoint = record.task.checkpoint
             assert isinstance(checkpoint, SendCheckpoint)
             total_count = repository.count_deliveries(task_id, status, role=account_role,
-                                                       primary_only=checkpoint.primary_only, include_resending=True)
+                                                       primary_only=checkpoint.primary_only)
             last_page = max(1, (total_count + limit - 1) // limit)
             offset = (min(page_number or 1, last_page) - 1) * limit
             rows = repository.deliveries(task_id, status, after, limit + 1, offset=offset,
-                                         role=account_role, primary_only=checkpoint.primary_only, include_resending=True)
+                                         role=account_role, primary_only=checkpoint.primary_only)
             rows, has_more = rows[:limit], len(rows) > limit
             next_cursor = None
             if has_more:
                 last = rows[-1]
                 next_cursor = encode_cursor(scope, f"{last.active_rank}{last.id}" if status == "active" else last.id)
             missing = set(track or ()) - {row.id for row in rows}
-            return DeliveryPage(items=rows, next_cursor=next_cursor,
-                                batch=repository.send_batch(task_id), task_version=record.task.version,
+            tracked = repository.deliveries_by_id(task_id, missing) if missing else []
+            batch = repository.send_batch(task_id)
+            return DeliveryPage(items=[delivery_view(row, batch) for row in rows], next_cursor=next_cursor,
+                                batch=batch, task_version=record.task.version,
                                 total_count=total_count,
-                                tracked_items=repository.deliveries_by_id(task_id, missing) if missing else [])
+                                tracked_items=[delivery_view(row, batch) for row in tracked])
 
     def change_delivery(
         self, actor: Principal, task_id: str, delivery_id: str, command: TaskControl, *, resend: bool,
+        recovery: PublicationRecovery | None = None,
     ) -> Task:
         """Withdraw pending work or requeue a withdrawn, skipped, or failed item in its original batch.
 
@@ -1146,47 +1483,81 @@ class Sending:
                 raise WorkbenchError(404, "delivery_not_found", "找不到投递条目")
             batch = repository.send_batch(task_id)
             if resend:
-                origin = delivery.status
-                if (batch.mode != "live" or origin not in {"withdrawn", "skipped", "failed"}
-                        or task.state in {"pausing", "cancelling"}):
-                    raise WorkbenchError(409, "delivery_resend_unavailable", "当前条目无法重新发送")
-                if task.progress.unknown:
-                    raise WorkbenchError(409, "delivery_unknown", "请先核对未知投递")
-                if origin == "failed":
-                    self._record_failed_retry(repository, task_id, delivery, actor)
-                delivery.status = "pending"
-                delivery.resending = True
-                delivery.resend_from = origin
-                delivery.resend_priority = repository.has_later_send_attempt(task_id, delivery.id)
-                if delivery.resend_priority:
-                    delivery.resend_wait_for = tuple(row.id for row in self._in_flight(repository, task_id).values())
-                delivery.item = normalize_send_effects(delivery.item)
-                delivery.error_code = None
-                delivery.bilibili_error = None
-                repository.save_delivery(task_id, delivery)
-                progress = delivery_progress(task.progress, done=-1, withdrawn=-int(origin == "withdrawn"),
-                                             skipped=-int(origin == "skipped"), failed=-int(origin == "failed"))
-                if task.state in TERMINAL_STATES or task.state == "paused":
-                    checkpoint = task.checkpoint
-                    if task.state in TERMINAL_STATES and checkpoint.publication in {"returned", "dispatch"}:
-                        checkpoint = checkpoint.model_copy(update={"publication": None})
-                    return advance(repository, record, state="queued", progress=progress, error=None,
-                                   next_attempt_at=task.next_attempt_at if batch.secondary_account_id is None else None,
-                                   checkpoint=checkpoint)
-                return self._after_delivery_edit(repository, record, batch, progress)
+                return self._resend_delivery(repository, actor, record, batch, delivery, recovery)
+            return self._withdraw_delivery(repository, record, batch, delivery)
 
-            if (batch.mode != "live" or delivery.status != "pending"
-                    or task.state in TERMINAL_STATES | {"cancelling"}):
-                raise WorkbenchError(409, "delivery_withdraw_unavailable", "仅可撤销待投递的弹幕")
-            delivery.status = "withdrawn"
-            delivery.clear_resend()
-            delivery.error_code = None
-            delivery.bilibili_error = None
-            repository.save_delivery(task_id, delivery)
-            progress = delivery_progress(task.progress, done=1, withdrawn=1)
-            if progress.done + progress.unknown == progress.total:
-                return self._finish(repository, record, progress, allow_auto_retry=True)
-            return self._after_delivery_edit(repository, record, batch, progress)
+    def _resend_delivery(
+        self, repository: Repository, actor: Principal, record: TaskRecord, batch: SendBatch, delivery: Delivery,
+        recovery: PublicationRecovery | None,
+    ) -> Task:
+        task = record.task
+        task_id = task.id
+        origin = delivery.status
+        if (origin not in {"withdrawn", "skipped", "failed"}
+                or task.state in {"pausing", "cancelling"}):
+            raise WorkbenchError(409, "delivery_resend_unavailable", "当前条目无法重新发送")
+        if task.progress.unknown:
+            raise WorkbenchError(409, "delivery_unknown", "请先核对未知投递")
+        if uploader_delivery_error(delivery.item, batch) is not None or resend_preflight_error(delivery) is not None:
+            raise WorkbenchError(409, "delivery_resend_unavailable", "该弹幕未通过发送前检查，请查看详细信息")
+        plan = None
+        if may_reattach_publication(repository, task):
+            if (repository.has_project_send_in_queue(task.project_id)
+                    and (repository.publication(task.project_id) is not None
+                         or repository.unpublished_batch(task.project_id) is not None)):
+                raise WorkbenchError(409, "send_active", "投递任务正在进行，请先取消该投递")
+            plan = publication_for_send(repository, task.project_id, recovery)
+            if plan is not None:
+                account = repository.bilibili_account(actor.id)
+                if account is None or account.account_id != batch.account_id:
+                    raise WorkbenchError(409, "bilibili_account_changed", "请切回确认原批次时使用的主账号")
+        if origin == "failed":
+            self._record_failed_retry(repository, task_id, delivery, actor)
+        delivery.status = "pending"
+        delivery.resending = True
+        delivery.resend_priority = repository.has_later_send_attempt(task_id, delivery.id)
+        if delivery.resend_priority:
+            delivery.resend_wait_for = tuple(row.id for row in self._in_flight(repository, task_id).values())
+        delivery.item = normalize_send_effects(delivery.item)
+        delivery.error_code = None
+        delivery.bilibili_error = None
+        repository.save_delivery(task_id, delivery)
+        progress = delivery_progress(task.progress, done=-1, withdrawn=-int(origin == "withdrawn"),
+                                     skipped=-int(origin == "skipped"), failed=-int(origin == "failed"))
+        if task.state == "paused" and task.checkpoint.publication_first_delivery_id is not None:
+            return advance(repository, record, progress=progress)
+        if task.state in TERMINAL_STATES or task.state == "paused":
+            checkpoint = task.checkpoint
+            next_attempt_at = task.next_attempt_at if batch.secondary_account_id is None else None
+            if task.state in TERMINAL_STATES and checkpoint.publication in {"returned", "dispatch"}:
+                checkpoint = self._clear_publication_first(checkpoint).model_copy(update={"publication": None})
+            if plan is not None:
+                # A single-item resend must leave earlier failures in the ledger.
+                checkpoint = checkpoint.model_copy(update={
+                    "publication": "pending",
+                    "automatic_retry_started": checkpoint.automatic_retry_started or progress.failed > 0,
+                })
+                repository.save_publication(replace(plan, task_id=task_id))
+                next_attempt_at = None
+            return advance(repository, record, state="queued", progress=progress, error=None,
+                           next_attempt_at=next_attempt_at, checkpoint=checkpoint)
+        return self._after_delivery_edit(repository, record, batch, progress)
+
+    def _withdraw_delivery(
+        self, repository: Repository, record: TaskRecord, batch: SendBatch, delivery: Delivery,
+    ) -> Task:
+        task = record.task
+        if delivery.status != "pending" or task.state in TERMINAL_STATES | {"cancelling"}:
+            raise WorkbenchError(409, "delivery_withdraw_unavailable", "仅可撤销待投递的弹幕")
+        delivery.status = "withdrawn"
+        delivery.clear_resend()
+        delivery.error_code = None
+        delivery.bilibili_error = None
+        repository.save_delivery(task.id, delivery)
+        progress = delivery_progress(task.progress, done=1, withdrawn=1)
+        if progress.done + progress.unknown == progress.total and not self.waiting_for_publication_receipt(task):
+            return self._finish(repository, record, progress, allow_auto_retry=True)
+        return self._after_delivery_edit(repository, record, batch, progress)
 
     def _after_delivery_edit(
         self, repository: Repository, record: TaskRecord, batch: SendBatch, progress: TaskProgress,
@@ -1197,7 +1568,7 @@ class Sending:
             checkpoint = task.checkpoint
             assert isinstance(checkpoint, SendCheckpoint)
             states, _ = self._account_schedule(repository, batch, in_flight, self.clock(),
-                                               primary_only=checkpoint.primary_only)
+                                               primary_only=checkpoint.primary_only, publication=checkpoint)
             return self._advance_schedule(repository, record, batch, states, progress,
                                           ready_state="queued" if task.state == "backoff" else "running")
         return advance(repository, record, progress=progress)
@@ -1239,7 +1610,7 @@ class Sending:
             if task.version != command.expected_version:
                 raise WorkbenchError(409, "version_conflict", "任务版本已更新")
             can_retry = task.state == "failed" or awaiting_failure_decision(task)
-            if batch.mode != "live" or not can_retry or not task.progress.failed:
+            if not can_retry or not task.progress.failed:
                 raise WorkbenchError(409, "send_retry_unavailable", "当前批次没有可重试的真实投递")
             progress = self._requeue_failed(repository, task, batch, task.progress, actor)
             if progress.done + progress.unknown == progress.total:
@@ -1274,16 +1645,33 @@ class Sending:
         swapped = False
         if swap:
             target = repository.task(checkpoint.next_send_task_id, record.created_by)
-            if target is not None and target.task.state == "queued":
+            if (target is not None and target.task.state == "queued"
+                    and (checkpoint.priority_source is None or target.task.checkpoint.publication == "dispatch")):
                 repository.swap_send_queue_positions(task.id, target.task.id)
                 swapped = True
         # The caller persists this with the attempt outcome and the next task state.
         record.task = task.model_copy(update={
             "checkpoint": checkpoint.model_copy(update={
-                "next_send_task_id": None, "waiting_after_priority": swapped, "priority_ready": False,
+                "next_send_task_id": None, "priority_source": None,
+                "waiting_after_priority": swapped, "priority_ready": False,
             }),
         })
         return swapped
+
+    def _priority_at_boundary(
+        self, repository: Repository, record: TaskRecord, in_flight: dict[BilibiliAccountRole, Delivery],
+        *, ready: bool,
+    ) -> bool:
+        checkpoint = record.task.checkpoint
+        assert isinstance(checkpoint, SendCheckpoint)
+        if not checkpoint.next_send_task_id or not (ready or checkpoint.priority_ready):
+            return False
+        if not in_flight:
+            return self._settle_priority(repository, record, swap=True)
+        record.task = record.task.model_copy(update={
+            "checkpoint": checkpoint.model_copy(update={"priority_ready": True}),
+        })
+        return False
 
     def active_queue_task_id(self, actor: Principal) -> str | None:
         with self.database() as repository:
@@ -1306,18 +1694,22 @@ class Sending:
                 raise WorkbenchError(409, "send_priority_unavailable", "当前队首状态不允许此批次插队")
             return advance(repository, record)
 
-    def _request_priority(self, repository: Repository, actor: Principal, task: Task) -> bool:
+    def _request_priority(self, repository: Repository, actor: Principal, task: Task,
+                          *, scheduled_publication: bool = False) -> bool:
         head = self._priority_queue_head(repository, actor)
         if task.state != "queued" or task.checkpoint.publication == "pending" or head is None or task.id == head.id:
             return False
         active = require_task(repository, actor, head.id)
         if repository.deliveries(head.id, "in_flight", "", 1):
-            checkpoint = head.checkpoint.model_copy(update={"next_send_task_id": task.id})
+            checkpoint = head.checkpoint.model_copy(update={
+                "next_send_task_id": task.id,
+                "priority_source": "publication" if scheduled_publication else None,
+            })
             advance(repository, active, checkpoint=checkpoint)
         else:
             repository.swap_send_queue_positions(head.id, task.id)
             checkpoint = head.checkpoint.model_copy(update={
-                "next_send_task_id": None, "waiting_after_priority": True,
+                "next_send_task_id": None, "priority_source": None, "waiting_after_priority": True,
             })
             state = "paused" if head.state in {"paused", "pausing"} else "queued"
             advance(repository, active, state=state, checkpoint=checkpoint)
@@ -1336,7 +1728,7 @@ class Sending:
         if head is not None:
             repository.move_send_to_front(task.id, after_head=priority is not None)
             if priority is not None:
-                self._request_priority(repository, actor, task)
+                self._request_priority(repository, actor, task, scheduled_publication=True)
         repository.delete_publication(task.project_id)
         return True
 
@@ -1378,7 +1770,12 @@ class Sending:
             progress = delivery_progress(task.progress, done=int(command.outcome != "retry"),
                                          skipped=int(command.outcome == "skip"), unknown=-1)
             unknown_pause = task.state == "paused" and task.error and task.error.code == UNKNOWN.code
-            if task.state == "needs_review":
+            if self.waiting_for_publication_receipt(task):
+                if task.checkpoint.publication_first_delivery_id == delivery_id:
+                    self._resolve_publication_first(repository, record, delivery, command, progress)
+                else:
+                    advance(repository, record, progress=progress)
+            elif task.state == "needs_review":
                 if command.outcome == "retry":
                     advance(repository, record, state="queued", progress=progress, error=None, next_attempt_at=None)
                 else:
@@ -1395,3 +1792,29 @@ class Sending:
                 if queued:
                     self._request_priority(repository, actor, queued[0])
             return delivery
+
+    def _resolve_publication_first(
+        self, repository: Repository, record: TaskRecord, delivery: Delivery, command: ResolveDelivery,
+        progress: TaskProgress,
+    ) -> Task:
+        task = record.task
+        checkpoint = task.checkpoint
+        assert isinstance(checkpoint, SendCheckpoint)
+        assert checkpoint.publication_first_delivery_id in {None, delivery.id}
+        unknown_pause = task.error is not None and task.error.code == UNKNOWN.code
+        resume = command.outcome == "confirmed" and unknown_pause
+        checkpoint = checkpoint.model_copy(update={
+            "publication_first_pending": command.outcome == "retry",
+            "publication_first_delivery_id": None if resume else delivery.id,
+            "publication_first_needs_review": False,
+            "publication_retry_at": None,
+        })
+        error = None if unknown_pause else task.error
+        record.task = task.model_copy(update={"checkpoint": checkpoint, "progress": progress, "error": error})
+        if progress.done + progress.unknown == progress.total:
+            if resume:
+                record.task = record.task.model_copy(update={"state": "queued"})
+            return self._finish(repository, record, progress, allow_auto_retry=True)
+        if resume:
+            return self.resume(repository, record)
+        return advance(repository, record)

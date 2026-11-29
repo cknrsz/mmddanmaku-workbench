@@ -4,14 +4,14 @@ from sqlalchemy import ForeignKey, ForeignKeyConstraint, Index, and_, distinct, 
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, mapped_column
 
-from danmaku.domain.analysis import AnalysisRun, Classification
+from danmaku.domain.analysis import AnalysisRun, Classification, REVIEWABLE_RUN_STATES
 from danmaku.domain.inputs import NormalizedItem, REPOST_NOTICE
 from danmaku.domain.review import ReviewFilter
 from danmaku.domain.settings import ReviewSettings
 from danmaku.domain.workbench import WorkbenchError
-from danmaku.persistence.analysis_repository import AnalysisRepository, ClassificationRow
-from danmaku.persistence.input_rows import SourceItemRow, WorkflowRow
-from danmaku.persistence.repository import Base, ProjectRow
+from danmaku.persistence.analysis_repository import AnalysisRepository, AnalysisRunRow, ClassificationRow
+from danmaku.persistence.input_rows import SnapshotRow, SourceItemRow, WorkflowRow
+from danmaku.persistence.repository import Base, ProjectRow, TaskRow
 
 
 class ReviewDecisionRow(Base):
@@ -107,11 +107,19 @@ class ReviewRepository(AnalysisRepository):
 
     def projects_with_current_review(self, project_ids: list[str]) -> set[str]:
         review_revision = WorkflowRow.data["review"]["revision"].as_integer()
-        query = select(WorkflowRow.project_id).outerjoin(
+        run_id = WorkflowRow.data["review"]["run_id"].as_string()
+        query = select(WorkflowRow.project_id).join(
+            AnalysisRunRow, and_(AnalysisRunRow.id == run_id, AnalysisRunRow.project_id == WorkflowRow.project_id),
+        ).join(
+            TaskRow, TaskRow.id == AnalysisRunRow.id,
+        ).join(
+            SnapshotRow, SnapshotRow.id == AnalysisRunRow.snapshot_id,
+        ).outerjoin(
             ReviewRevisionRow, ReviewRevisionRow.project_id == WorkflowRow.project_id,
         ).where(
             WorkflowRow.project_id.in_(project_ids),
             review_revision == func.coalesce(ReviewRevisionRow.revision, 0),
+            TaskRow.state.in_(REVIEWABLE_RUN_STATES),
         )
         return set(self.session.scalars(query))
 
@@ -160,6 +168,27 @@ class ReviewRepository(AnalysisRepository):
 
     def review_selected_count(self, run: AnalysisRun) -> int:
         return self.session.scalar(self._review_query(run, func.count()).where(self._selected(run))) or 0
+
+    def review_has_needs_review(self, run: AnalysisRun) -> bool:
+        statement = self._review_query(run, SourceItemRow.source_key)
+        statement = self._filter_review(statement, run, ReviewFilter(category="needs_review"))
+        return self.session.scalar(statement.limit(1)) is not None
+
+    def _filter_review(self, statement, run: AnalysisRun, filters: ReviewFilter):
+        result = ClassificationRow.result
+        diagnostic = result["diagnostic"].as_string()
+        if filters.category == "needs_review":
+            statement = statement.where(diagnostic == "needs_review")
+        elif filters.category is not None:
+            statement = statement.where(
+                result["category"].as_string() == filters.category,
+                diagnostic.is_distinct_from("needs_review"),
+            )
+        if filters.selected is not None:
+            statement = statement.where(self._selected(run) == filters.selected)
+        if filters.q:
+            statement = statement.where(func.instr(func.lower(self._text(run)), func.lower(filters.q)) > 0)
+        return statement
 
     def _offset(self, run: AnalysisRun):
         value = select(ReviewOffsetRow.offset_ms).where(
@@ -230,14 +259,7 @@ class ReviewRepository(AnalysisRepository):
         text = self._text(run)
         statement = self._review_query(run, item.normalized, result, self._selected(run),
                                        self._manual_choice(run).is_not(None), self._offset(run), text)
-        if filters.category is not None:
-            statement = statement.where(result["category"].as_string() == filters.category)
-        if filters.selected is not None:
-            statement = statement.where(self._selected(run) == filters.selected)
-        if filters.q:
-            statement = statement.where(func.instr(
-                func.lower(text), func.lower(filters.q),
-            ) > 0)
+        statement = self._filter_review(statement, run, filters)
         if after is not None:
             time_ms, key = after
             statement = statement.where(or_(item.time_ms > time_ms,
@@ -277,6 +299,26 @@ class ReviewRepository(AnalysisRepository):
             for item_id in item_ids
         ])
         self.session.flush()
+
+    def append_bulk_review(
+        self, run: AnalysisRun, revision: int, filters: ReviewFilter, selected: bool,
+        actor_id: str, changed_at: datetime,
+    ) -> int:
+        query = self._review_query(
+            run, literal(run.project_id), literal(revision), SourceItemRow.source_key, literal(run.id),
+            literal(run.snapshot_id), literal(selected), literal(actor_id), literal(changed_at.isoformat()),
+        )
+        matching = self._filter_review(query, run, filters).where(
+            self._manual_choice(run).is_distinct_from(selected),
+        )
+        statement = insert(ReviewDecisionRow).from_select(
+            ["project_id", "revision", "item_id", "run_id", "snapshot_id", "selected", "actor_id", "changed_at"],
+            matching,
+        )
+        count = self.session.execute(statement).rowcount
+        if count:
+            self._save_review_revision(run.project_id, revision)
+        return count
 
     def review_manual_count(self, run: AnalysisRun) -> int:
         return self.session.scalar(select(func.count(distinct(ReviewDecisionRow.item_id))).where(

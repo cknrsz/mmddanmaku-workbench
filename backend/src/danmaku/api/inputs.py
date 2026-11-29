@@ -5,10 +5,10 @@ from starlette.concurrency import run_in_threadpool
 
 from danmaku.api.workbench import Cursor, Limit, ReadSession, WriteSession
 from danmaku.domain.inputs import (
-    MAX_SUBTITLE_BYTES, DownloadMode, ProjectInputs, ReviewReady, Snapshot, SnapshotItem, SnapshotMerge,
+    MAX_SUBTITLE_BYTES, DownloadMode, ProjectInputs, ReviewReady, Snapshot, SnapshotItemPage, SnapshotMerge,
     SnapshotSelection, SubtitleEncoding, SubtitleFormat, SubtitleLanguage, SubtitleVersion, VideoPart, Workflow,
 )
-from danmaku.domain.workbench import Bvid, ErrorResponse, Page, ResourceId, WorkbenchError
+from danmaku.domain.workbench import Bvid, ErrorResponse, ResourceId, WorkbenchError
 
 router = APIRouter(responses={422: {"model": ErrorResponse}})
 
@@ -28,9 +28,9 @@ def project_inputs(request: Request, session: ReadSession, project_id: ResourceI
 @router.get("/projects/{project_id}/snapshots/{snapshot_id}/items")
 def snapshot_items(
     request: Request, session: ReadSession, project_id: ResourceId, snapshot_id: ResourceId,
-    cursor: Cursor = None, limit: Limit = 100,
-) -> Page[SnapshotItem]:
-    return request.app.state.projects.snapshot_items(session.principal, project_id, snapshot_id, cursor, limit)
+    cursor: Cursor = None, limit: Limit = 100, page: Annotated[int | None, Query(ge=1)] = None,
+) -> SnapshotItemPage:
+    return request.app.state.projects.snapshot_items(session.principal, project_id, snapshot_id, cursor, limit, page)
 
 
 @router.post("/projects/{project_id}/snapshots/merge", responses={409: {"model": ErrorResponse}})

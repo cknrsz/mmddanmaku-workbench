@@ -1,30 +1,49 @@
-import { yukkuriAssetsReady } from "../components/galactrex/pull-cord-yukkuri";
 import { useQuestion } from "../components/QuestionDialog";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import {
   ApiError, BilibiliLoginStatus, DEEPSEEK_MODEL, DEEPSEEK_MODEL_LABEL, getSettings,
-  ModelSettings, ReasoningEffort, saveSettings, SettingsView,
+  ReasoningEffort, saveSettings, SettingsView,
 } from "../api/workbench";
+import { ChatGPTSettings } from "./ChatGPTSettings";
 import {
   deepSeekEndpoint, makeSettingsDraft, reviewSettingsDraft,
+  MIN_SEND_INTERVAL_SECONDS, REPOST_NOTICE_LENGTH_WARNING, REPOST_NOTICE_MAX_LENGTH, repostNoticeLength,
   SettingsDraft, SettingsSection, settingsSections,
 } from "./settingsDraft";
 
-function ModelFields({ saved, value, onChange }: {
+function ModelFields({ saved, value, onChange, csrf, onUnauthorized, onModelChanged }: {
   saved: SettingsView; value: SettingsDraft["llm"]; onChange: (value: SettingsDraft["llm"]) => void;
+  csrf: string; onUnauthorized: () => void; onModelChanged: () => void;
 }) {
-  const hasKey = saved.llm.base_url === deepSeekEndpoint(saved) && saved.llm.configured;
+  const compatible = value.provider === "openai_compatible" ? value.compatible : null;
+  const endpoint = compatible ? compatible.baseUrl : deepSeekEndpoint(saved);
+  const hasKey = saved.llm.base_url === endpoint ? saved.llm.configured
+    : value.provider === "deepseek" && saved.llm.deepseek_key_endpoint === endpoint;
+  const chatGPT = value.provider === "chatgpt_subscription";
   return <div className="space-y-4">
     <div className="grid gap-3 sm:grid-cols-2">
       <label className="field">供应商
-        <select defaultValue="deepseek"><option value="deepseek">DeepSeek</option></select>
-      </label>
-      <label className="field">模型
-        <select name="model" defaultValue={DEEPSEEK_MODEL}>
-          <option value={DEEPSEEK_MODEL}>{DEEPSEEK_MODEL_LABEL}</option>
+        <select value={value.provider} onChange={(event) => onChange({
+          ...value, provider: event.currentTarget.value as SettingsDraft["llm"]["provider"], key: "", removeKey: false,
+        })}>
+          <option value="deepseek">DeepSeek</option>
+          {value.compatible && <option value="openai_compatible">OpenAI 兼容服务</option>}
+          <option value="chatgpt_subscription">ChatGPT订阅</option>
         </select>
       </label>
+      {!chatGPT && <label className="field">模型
+          <select name="model" value={compatible?.model ?? DEEPSEEK_MODEL}>
+            <option value={compatible?.model ?? DEEPSEEK_MODEL}>{compatible?.model ?? DEEPSEEK_MODEL_LABEL}</option>
+          </select>
+        </label>}
     </div>
+    {compatible && <div className="text-sm">
+      <span>API 端点</span>
+      <p className="break-all">{compatible.baseUrl}</p>
+    </div>}
+    {chatGPT ? <ChatGPTSettings csrf={csrf} value={value.chatGPT}
+      onChange={(chatGPT) => onChange({ ...value, chatGPT })}
+      onUnauthorized={onUnauthorized} onConnectionChanged={onModelChanged} /> : <>
     {hasKey && <div className="flex flex-wrap items-center justify-between gap-2">
       <span className="select-none text-sm">{value.removeKey ? "保存后删除密钥" : "API 密钥　••••••••　已保存"}</span>
       <button type="button" className="secondary" onClick={() => onChange({ ...value, removeKey: !value.removeKey })}>
@@ -48,6 +67,7 @@ function ModelFields({ saved, value, onChange }: {
         <option value="low">低</option><option value="high">高</option><option value="max">最高</option>
       </select>
     </label>
+    </>}
     <label className="field">额外分析要求
       <textarea name="extra_requirements" rows={5} maxLength={4000} value={value.requirements}
         onChange={(event) => onChange({ ...value, requirements: event.currentTarget.value })} />
@@ -61,11 +81,11 @@ function TimingFields({ value, onChange }: {
   return <div className="space-y-4">
     <div className="grid grid-cols-2 gap-3">
       <label className="field">每条间隔下限（秒）
-        <input type="number" min={0} max={86400} name="item_min_seconds" value={value.itemMin}
+        <input type="number" min={MIN_SEND_INTERVAL_SECONDS} max={86400} name="item_min_seconds" value={value.itemMin}
           onChange={(event) => onChange({ ...value, itemMin: event.currentTarget.value })} />
       </label>
       <label className="field">每条间隔上限（秒）
-        <input type="number" min={0} max={86400} name="item_max_seconds" value={value.itemMax}
+        <input type="number" min={MIN_SEND_INTERVAL_SECONDS} max={86400} name="item_max_seconds" value={value.itemMax}
           onChange={(event) => onChange({ ...value, itemMax: event.currentTarget.value })} />
       </label>
     </div>
@@ -77,12 +97,12 @@ function TimingFields({ value, onChange }: {
 }
 
 export function SettingsDialog({
-  yukkuri, onYukkuriChange, csrf, onClose, onUnauthorized, onModelSaved, onReviewSaved, onDualAccountSaved, onDualAccountDraftChange,
+  yukkuri, yukkuriChecking, onYukkuriChange, csrf, onClose, onUnauthorized, onModelChanged, onReviewSaved, onDualAccountSaved, onDualAccountDraftChange,
   secondaryLogin, secondaryBusy, secondaryError, onSecondaryAction,
 }: {
-  yukkuri: boolean; onYukkuriChange: (enabled: boolean) => void;
+  yukkuri: boolean; yukkuriChecking: boolean; onYukkuriChange: (enabled: boolean) => Promise<boolean>;
   csrf: string; onClose: () => void; onUnauthorized: () => void;
-  onModelSaved: (settings: ModelSettings) => void;
+  onModelChanged: () => void;
   onReviewSaved: () => void;
   onDualAccountSaved: (enabled: boolean) => void; onDualAccountDraftChange: (enabled: boolean) => void;
   secondaryLogin?: BilibiliLoginStatus; secondaryBusy: boolean; secondaryError: string; onSecondaryAction: () => void;
@@ -90,15 +110,23 @@ export function SettingsDialog({
   const { confirm } = useQuestion();
   const dialog = useRef<HTMLDialogElement>(null);
   const confirmExit = useRef<HTMLDialogElement>(null);
+  const repostNoticeInput = useRef<HTMLTextAreaElement>(null);
   const [section, setSection] = useState<SettingsSection>("llm");
   const [saved, setSaved] = useState<SettingsView>();
   const [draft, setDraft] = useState<SettingsDraft>();
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{ message: string; section?: SettingsSection }>();
   const [message, setMessage] = useState("");
   const change = saved && draft ? reviewSettingsDraft(saved, draft) : undefined;
+  const noticeLength = repostNoticeLength(draft?.sending.repostNoticeText ?? "");
+  const noticeError = section === "sending" && error?.section === "sending" &&
+    error.message === REPOST_NOTICE_LENGTH_WARNING ? error : undefined;
 
   useEffect(() => { dialog.current?.showModal(); }, []);
+
+  useEffect(() => {
+    if (noticeError) repostNoticeInput.current?.focus();
+  }, [noticeError]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -109,14 +137,14 @@ export function SettingsDialog({
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && error.status === 401) onUnauthorized();
-      else setError(error instanceof Error ? error.message : "无法读取设置");
+      else setError({ message: error instanceof Error ? error.message : "无法读取设置" });
     });
     return () => controller.abort();
   }, [onUnauthorized]);
 
   function edit<K extends SettingsSection>(key: K, value: SettingsDraft[K]) {
     setDraft((current) => current && { ...current, [key]: value });
-    setError("");
+    setError((current) => current?.section && current.section !== key ? current : undefined);
     setMessage("");
   }
 
@@ -135,19 +163,20 @@ export function SettingsDialog({
   async function save(exit: boolean) {
     if (saving || !saved || !change?.dirty) return;
     const invalid = (Object.keys(change.errors) as SettingsSection[])[0];
-    if (invalid) {
+    const validationMessage = change.errors[invalid];
+    if (validationMessage) {
       confirmExit.current?.close();
       setSection(invalid);
-      setError(change.errors[invalid] ?? "");
+      setError({ message: validationMessage, section: invalid });
       return;
     }
     setSaving(true);
-    setError("");
+    setError(undefined);
     try {
       const result = await saveSettings(change.update, csrf);
       setSaved(result);
       setDraft(makeSettingsDraft(result));
-      if (result.llm.version !== saved.llm.version) onModelSaved(result.llm);
+      if (result.llm.version !== saved.llm.version) onModelChanged();
       if (result.review.uncheck_small_by_default !== saved.review.uncheck_small_by_default) onReviewSaved();
       onDualAccountSaved(result.sending.dual_account_enabled);
       if (exit) leave();
@@ -155,7 +184,7 @@ export function SettingsDialog({
     } catch (error) {
       confirmExit.current?.close();
       if (error instanceof ApiError && error.status === 401) onUnauthorized();
-      else setError(error instanceof Error ? error.message : "保存设置失败");
+      else setError({ message: error instanceof Error ? error.message : "保存设置失败" });
     } finally {
       setSaving(false);
     }
@@ -163,15 +192,15 @@ export function SettingsDialog({
 
   const yukkuriHelp = () => confirm({ title: "油库里拉绳", message: "将当前用于切换UI外观的拉绳组件切换为油库里琪露诺/大妖精。\n需自行下载相应素材：\n油库里琪露诺：https://booth.pm/downloadables/5221454?variation_id=10373165\n油库里大妖精：https://booth.pm/downloadables/5221490?variation_id=10373209\n将两份psd文件放入 frontend\\public\\yukkuri 文件夹下，双击 setup-yukkuri-assets.cmd 即可。", confirmLabel: "知道了", cancelLabel: null });
   async function toggleYukkuri(enabled: boolean) {
-    if (!enabled) { onYukkuriChange(false); return; }
-    if (await yukkuriAssetsReady()) onYukkuriChange(true);
-    else await yukkuriHelp();
+    if (!await onYukkuriChange(enabled)) await yukkuriHelp();
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     void save(false);
   }
+
+  const visibleError = !error?.section || error.section === section ? error?.message : undefined;
 
   return <>
     <dialog ref={dialog} onCancel={(event) => { event.preventDefault(); requestExit(); }}
@@ -194,9 +223,10 @@ export function SettingsDialog({
           </nav>
           <section id="settings-fields" aria-labelledby="settings-section-title" className="space-y-4 p-4 sm:p-6">
             <h3 id="settings-section-title" className="font-semibold">{settingsSections[section]}</h3>
-            {error && <p role="alert" className="text-sm text-danger">{error}</p>}
+            {visibleError && !noticeError && <p role="alert" className="text-sm text-danger">{visibleError}</p>}
             {saved && draft ? <fieldset disabled={saving}>
-              {section === "llm" && <ModelFields saved={saved} value={draft.llm}
+              {section === "llm" && <ModelFields saved={saved} value={draft.llm} csrf={csrf}
+                onUnauthorized={onUnauthorized} onModelChanged={onModelChanged}
                 onChange={(value) => edit("llm", value)} />}
               {section === "review" && <div className="flex items-center gap-2 text-sm"><label className="flex items-center gap-2">
                 <input type="checkbox" checked={draft.review.uncheck_small_by_default}
@@ -232,12 +262,35 @@ export function SettingsDialog({
                   </p>}
                   {secondaryError && <p role="alert" className="text-sm text-danger">{secondaryError}</p>}
                 </div>}
+                <div className="flex items-center gap-2 text-sm"><label className="flex items-center gap-2">
+                  <input type="checkbox" checked={draft.sending.repostNoticeEnabled}
+                    onChange={(event) => edit("sending", { ...draft.sending, repostNoticeEnabled: event.currentTarget.checked })} />
+                  UP主声明弹幕
+                </label><button type="button" aria-label="UP主声明弹幕说明" className="help-button" onClick={() => void confirm({
+                  title: "UP主声明弹幕说明",
+                  message: "选择后会默认在视频第0.5秒处发送一条顶部的UP主弹幕，内容可以自定义。默认内容见文本框（已创建的项目不会受此影响）",
+                  confirmLabel: "知道了", cancelLabel: null,
+                })}>?</button></div>
+                {draft.sending.repostNoticeEnabled && <div className="field">
+                  <div className="relative">
+                    <textarea ref={repostNoticeInput} name="repost_notice_text"
+                      className="block h-[calc(2.5lh_+_0.5rem_+_1px)] resize-none pt-0.5 pb-3.5"
+                      aria-label="UP主声明弹幕内容" aria-invalid={Boolean(noticeError)}
+                      aria-describedby={noticeError ? "repost-notice-length repost-notice-error" : "repost-notice-length"}
+                      value={draft.sending.repostNoticeText}
+                      onChange={(event) => edit("sending", { ...draft.sending, repostNoticeText: event.currentTarget.value })} />
+                    <span id="repost-notice-length" className={`pointer-events-none absolute right-4 bottom-0.5 bg-panel text-xs tabular-nums ${
+                      noticeLength > REPOST_NOTICE_MAX_LENGTH ? "text-danger" : "text-ink-muted"
+                    }`}>{noticeLength}/{REPOST_NOTICE_MAX_LENGTH}</span>
+                  </div>
+                  {noticeError && <p id="repost-notice-error" role="alert" className="text-sm text-danger">{noticeError.message}</p>}
+                </div>}
               </div>}
             </fieldset> : !error && <p className="text-sm">正在读取设置…</p>}
           </section>
         </div>
         <footer className="flex shrink-0 items-center justify-end gap-2 border-t bg-panel px-5 py-3">
-          <div className="mr-auto flex items-center gap-2 text-sm"><label className="flex items-center gap-2"><input type="checkbox" checked={yukkuri} onChange={(event) => void toggleYukkuri(event.currentTarget.checked)} />启用油库里拉绳</label><button type="button" className="help-button" aria-label="油库里拉绳说明" onClick={() => void yukkuriHelp()}>?</button></div>
+          <div className="mr-auto flex items-center gap-2 text-sm"><label className="flex items-center gap-2"><input type="checkbox" checked={yukkuri} disabled={yukkuriChecking} onChange={(event) => void toggleYukkuri(event.currentTarget.checked)} />启用油库里拉绳</label><button type="button" className="help-button" aria-label="油库里拉绳说明" onClick={() => void yukkuriHelp()}>?</button></div>
           {message && <p role="status" className="text-sm text-ink-muted">{message}</p>}
           <button type="button" className="secondary" disabled={saving} onClick={requestExit}>退出</button>
           <button type="submit" className="primary" disabled={!change?.dirty || saving}>{saving ? "正在保存…" : "保存"}</button>

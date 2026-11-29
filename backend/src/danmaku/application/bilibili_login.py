@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from secrets import token_urlsafe
@@ -8,8 +9,10 @@ from typing import Literal, Protocol
 from starlette.concurrency import run_in_threadpool
 
 from danmaku.application.sending.settings import BilibiliSettings
+from danmaku.diagnostics import event
 from danmaku.domain.bilibili_login import (
-    BilibiliLoginSecret, BilibiliLoginStatus, BilibiliProfile, BilibiliQrCode, BilibiliQrStatus, QrChallenge,
+    BilibiliLoginSecret, BilibiliLoginStatus, BilibiliLogout, BilibiliLogoutImpact, BilibiliProfile,
+    BilibiliQrCode, BilibiliQrStatus, QrChallenge,
 )
 from danmaku.domain.sending import BilibiliAccount, BilibiliAccountRole, BilibiliCredential
 from danmaku.domain.workbench import WorkbenchError
@@ -37,6 +40,7 @@ class LoginAttempt:
     status: Literal["waiting", "scanned", "expired"] = "waiting"
     credential: BilibiliLoginSecret | None = None
     completed: BilibiliLoginStatus | None = None
+    polling: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,45 +77,99 @@ class BilibiliLogin:
                 self.attempts.pop((owner_id, role))
 
     async def poll(self, owner_id: str, attempt_id: str, role: BilibiliAccountRole) -> BilibiliQrStatus:
+        slot = (owner_id, role)
         async with self.lock:
-            slot = (owner_id, role)
             attempt = self.attempts.get(slot)
-            if attempt is None or attempt.id != attempt_id:
-                return BilibiliQrStatus(status="expired")
-            if attempt.expires_at <= self.clock() or attempt.status == "expired":
-                self.attempts.pop(slot)
+            if attempt is None or attempt.id != attempt_id or not self._active_attempt(slot, attempt):
                 return BilibiliQrStatus(status="expired")
             if attempt.completed is not None:
                 return BilibiliQrStatus(status="authenticated", login=attempt.completed)
-            if attempt.next_poll > self.clock():
+            if attempt.polling or attempt.next_poll > self.clock():
                 return BilibiliQrStatus(status=attempt.status)
             attempt.next_poll = self.clock() + 2
-            if attempt.credential is None:
-                result = await self.passport.poll(attempt.key)
-                if isinstance(result, str):
-                    attempt.status = result
-                    return BilibiliQrStatus(status=attempt.status)
-                attempt.credential = result
-                attempt.status = "scanned"
+            attempt.polling = True
             credential = attempt.credential
-            profile = await self.profile(credential)
-            await run_in_threadpool(self.settings.save_scanned, owner_id, credential, profile, role)
-            attempt.credential = None
-            attempt.key = ""
-            attempt.completed = BilibiliLoginStatus(status="valid", profile=profile, auto_refresh=True)
-            self.checked.pop(slot, None)
-            return BilibiliQrStatus(status="authenticated", login=attempt.completed)
 
-    async def logout(self, owner_id: str, role: BilibiliAccountRole) -> None:
+        try:
+            try:
+                if credential is None:
+                    result = await self.passport.poll(attempt.key)
+                    async with self.lock:
+                        if not self._active_attempt(slot, attempt):
+                            return BilibiliQrStatus(status="expired")
+                        if isinstance(result, str):
+                            attempt.status = result
+                            return BilibiliQrStatus(status=attempt.status)
+                        credential = attempt.credential = result
+                        attempt.status = "scanned"
+                profile = await self.profile(credential)
+            except WorkbenchError:
+                async with self.lock:
+                    if not self._active_attempt(slot, attempt):
+                        return BilibiliQrStatus(status="expired")
+                raise
+
+            async with self.lock:
+                # Keep the validity check and credential write ordered with cancellation and logout.
+                if not self._active_attempt(slot, attempt):
+                    return BilibiliQrStatus(status="expired")
+                await run_in_threadpool(self.settings.save_scanned, owner_id, credential, profile, role)
+                attempt.credential = None
+                attempt.key = ""
+                attempt.completed = BilibiliLoginStatus(status="valid", profile=profile, auto_refresh=True)
+                self.checked.pop(slot, None)
+                return BilibiliQrStatus(status="authenticated", login=attempt.completed)
+        finally:
+            attempt.polling = False
+
+    def _active_attempt(self, slot: tuple[str, BilibiliAccountRole], attempt: LoginAttempt) -> bool:
+        if self.attempts.get(slot) is not attempt:
+            return False
+        if attempt.expires_at <= self.clock() or attempt.status == "expired":
+            self.attempts.pop(slot)
+            return False
+        return True
+
+    def _unavailable_primary_ref(self, owner_id: str) -> str | None:
+        checked = self.checked.get((owner_id, "primary"))
+        return checked.reference if checked and checked.status.status != "valid" else None
+
+    async def logout_impact(self, owner_id: str, role: BilibiliAccountRole) -> BilibiliLogoutImpact:
         async with self.lock:
+            return await run_in_threadpool(
+                self.settings.logout_impact, owner_id, role, self._unavailable_primary_ref(owner_id),
+            )
+
+    async def logout(
+        self, owner_id: str, role: BilibiliAccountRole, command: BilibiliLogout | None = None,
+    ) -> None:
+        if role == "secondary":
+            await self._try_logout(owner_id, role, command or BilibiliLogout())
+            return
+        self.settings.begin_primary_logout(owner_id)
+        try:
+            command = command or BilibiliLogout()
+            while not await self._try_logout(owner_id, role, command):
+                await asyncio.sleep(0.25)
+        finally:
+            self.settings.finish_primary_logout(owner_id)
+
+    async def _try_logout(self, owner_id: str, role: BilibiliAccountRole, command: BilibiliLogout) -> bool:
+        async with self.lock:
+            complete, credential = await run_in_threadpool(
+                self.settings.logout, owner_id, role, command,
+                self._unavailable_primary_ref(owner_id),
+            )
+            if not complete:
+                return False
             self.attempts.pop((owner_id, role), None)
             self.checked.pop((owner_id, role), None)
-            credential = await run_in_threadpool(self.settings.logout, owner_id, role)
             if credential is not None:
                 try:
                     await self.passport.logout(credential)
                 except WorkbenchError:
                     pass  # Removing the local binding succeeds even when B 站 is offline.
+            return True
 
     async def status(self, owner_id: str, role: BilibiliAccountRole, *, force: bool = False) -> BilibiliLoginStatus:
         async with self.lock:
@@ -146,6 +204,7 @@ class BilibiliLogin:
                 credential = await self._maintain(owner_id, role, account, credential)
             except WorkbenchError as exc:
                 # Rotation may already have been saved before confirmation failed.
+                event("bilibili_login", "renewal_failed", logging.WARNING, error=exc, repeat=True, code=exc.info.code)
                 current, saved = await run_in_threadpool(self.settings.saved_login, owner_id, role)
                 if current is not None and current.account_id == account.account_id and saved is not None:
                     credential = saved
@@ -156,6 +215,7 @@ class BilibiliLogin:
         try:
             profile = await self.profile(credential)
         except WorkbenchError as exc:
+            event("bilibili_login", "profile_failed", logging.WARNING, error=exc, repeat=True, code=exc.info.code)
             if exc.info.code == "bilibili_credential_rejected":
                 return BilibiliLoginStatus(status="renewal_required"), retry
             profile = BilibiliProfile(account_id=account.account_id, name=account.name,

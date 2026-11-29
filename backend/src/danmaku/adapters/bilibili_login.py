@@ -1,8 +1,6 @@
 import asyncio
 from base64 import b64encode
-from contextvars import ContextVar
 from io import BytesIO
-import logging
 import re
 from time import time
 from urllib.parse import unquote
@@ -11,6 +9,7 @@ import httpx
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from danmaku.diagnostics import private_http_request, upstream
 from danmaku.domain.bilibili_login import BilibiliLoginSecret, QrChallenge
 from danmaku.domain.workbench import WorkbenchError
 
@@ -32,17 +31,6 @@ Uc/prcajMKXvkCKFCWhJYJcLkcM2DKKcSeFpD/j6Boy538YXnR6VhcuUJOhH2x71
 nzPjfdTcqMz7djHum0qSZA0AyCBDABUqCrfNgCiJ00Ra7GmRj+YCK1NJEuewlb40
 JNrRuoEUXpabUzGB8QIDAQAB
 -----END PUBLIC KEY-----"""
-private_request = ContextVar("bilibili_private_request", default=False)
-
-
-class _PrivateRequestFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        return not private_request.get()
-
-
-_filter = _PrivateRequestFilter()
-for _logger in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy"):
-    logging.getLogger(_logger).addFilter(_filter)
 
 
 def _invalid() -> WorkbenchError:
@@ -128,13 +116,14 @@ class BilibiliPassport:
                                           if (value := getattr(credential, field)) is not None)
         if ticket:
             headers["Referer"] = f"{PASSPORT}/"
-        token = private_request.set(True)
+        token = private_http_request.set(True)
         try:
             request = httpx.Request(method, url, params=params, data=data, headers=headers)
             async with asyncio.timeout(10):
                 response = await self.client.send(request, stream=True, follow_redirects=False)
                 try:
                     if response.status_code >= 400:
+                        upstream("bilibili", "passport", response)
                         if response.status_code == 401:
                             raise WorkbenchError(409, "bilibili_credential_rejected", "B 站登录已失效，请重新扫码")
                         raise _unavailable()
@@ -142,28 +131,33 @@ class BilibiliPassport:
                     async for chunk in response.aiter_bytes(8192):
                         body.extend(chunk)
                         if len(body) > MAX_RESPONSE:
+                            upstream("bilibili", "passport", response, size=len(body))
                             raise _invalid()
                     headers = [(key, value) for key, value in response.headers.multi_items()
                                if key not in {"content-encoding", "content-length"}]
                     return httpx.Response(response.status_code, headers=headers, content=bytes(body))
                 finally:
                     await response.aclose()
-        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError):
+        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError) as exc:
+            upstream("bilibili", "passport", error=exc, private=True)
             raise _unavailable() from None
         finally:
-            private_request.reset(token)
+            private_http_request.reset(token)
 
     @staticmethod
     def _json(response: httpx.Response) -> dict:
         try:
             payload = response.json()
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError) as exc:
+            upstream("bilibili", "passport_decode", response, error=exc, private=True)
             raise _invalid() from None
         if not isinstance(payload, dict) or type(payload.get("code")) is not int:
+            upstream("bilibili", "passport_decode", response, size=len(response.content))
             raise _invalid()
         code = payload["code"]
         if code == 0:
             return payload
+        upstream("bilibili", "passport", response, code=code, size=len(response.content))
         if code == -101:
             raise WorkbenchError(409, "bilibili_credential_rejected", "B 站登录已失效，请重新扫码")
         if code == 86095:

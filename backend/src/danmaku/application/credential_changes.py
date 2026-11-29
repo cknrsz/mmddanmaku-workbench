@@ -4,10 +4,8 @@ import logging
 from pydantic import SecretStr
 
 from danmaku.application.ports import CredentialStore
+from danmaku.diagnostics import event
 from danmaku.domain.workbench import WorkbenchError
-
-logger = logging.getLogger(__name__)
-
 
 class CredentialChanges:
     def __init__(self):
@@ -29,8 +27,9 @@ class CredentialChanges:
         for store, reference in references:
             try:
                 store.delete(reference)
-            except WorkbenchError:
-                logger.warning("Could not clean up an unreferenced credential")
+            except WorkbenchError as exc:
+                event("credentials", "cleanup_failed", logging.WARNING, error=exc, private=True, repeat=True,
+                      code=exc.info.code)
 
 
 @contextmanager

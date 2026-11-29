@@ -5,9 +5,11 @@ from time import time
 import httpx
 from pydantic import ValidationError
 
-from danmaku.adapters.bilibili_login import COOKIE_FIELDS, HEADERS, private_request
+from danmaku.adapters.bilibili_login import COOKIE_FIELDS, HEADERS
+from danmaku.diagnostics import private_http_request, upstream
 from danmaku.domain.bilibili_login import BilibiliLoginSecret
 from danmaku.domain.inputs import VideoPart
+from danmaku.domain.publication import ArchivePublication
 from danmaku.domain.workbench import WorkbenchError
 
 MEMBER = "https://member.bilibili.com"
@@ -30,9 +32,30 @@ def _positive(value: object) -> int:
     return 0
 
 
+def video_owner_id(data: dict) -> str | None:
+    owner = data.get("owner")
+    mid = _positive(owner.get("mid")) if isinstance(owner, dict) else 0
+    return str(mid) if 0 < mid < 10**20 else None
+
+
 def _publish_at(archive: dict) -> int | None:
     timestamp = _positive(archive.get("dtime"))
     return timestamp if 0 < timestamp < 253402300800 else None
+
+
+def _publication(archive: object) -> ArchivePublication | None:
+    if not isinstance(archive, dict):
+        return None
+    scheduled = _publish_at(archive)
+    if scheduled is not None:
+        return ArchivePublication(scheduled)
+    dtime = archive.get("dtime")
+    is_zero = (type(dtime) is int and dtime == 0) or dtime == "0"
+    if archive.get("state") == 0 and is_zero:
+        actual = _positive(archive.get("ptime"))
+        if 0 < actual < 253402300800:
+            return ArchivePublication(actual, published=True)
+    return None
 
 
 class BilibiliPublication:
@@ -52,7 +75,9 @@ class BilibiliPublication:
             headers["Referer"] = f"{MEMBER}/platform/upload-manager/article"
         else:
             headers["Referer"] = HEADERS["Referer"]
-        token = private_request.set(True)
+        token = private_http_request.set(True)
+        response = None
+        operation = "publication_public" if credential is None else "publication_creator"
         try:
             # An explicit request keeps the client's cookie jar out of the public probe.
             request = httpx.Request("GET", url, params=params, headers=headers)
@@ -62,20 +87,22 @@ class BilibiliPublication:
                 body = bytearray()
                 async for chunk in response.aiter_bytes(8192):
                     if len(body) + len(chunk) > MAX_RESPONSE:
+                        upstream("bilibili", operation, response, size=len(body) + len(chunk))
                         raise _upstream_error()
                     body.extend(chunk)
                 payload = json.loads(body)
             finally:
                 await response.aclose()
         except (httpx.HTTPError, ValueError) as exc:
-            self.diagnostic(event="request_error", endpoint="public" if credential is None else "creator",
-                            error=type(exc).__name__,
-                            http_status=exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None)
+            upstream("bilibili", operation, response, error=exc, private=True)
             raise _upstream_error() from None
         finally:
-            private_request.reset(token)
+            private_http_request.reset(token)
         if not isinstance(payload, dict) or type(payload.get("code")) is not int:
+            upstream("bilibili", operation, response, size=len(body))
             raise _upstream_error()
+        if payload["code"] != 0:
+            upstream("bilibili", operation, response, code=payload["code"], size=len(body))
         if credential is not None and payload["code"] in {-101, -111}:
             raise WorkbenchError(409, "bilibili_credential_rejected", "请重新登录 B 站主账号")
         return payload
@@ -187,14 +214,28 @@ class BilibiliPublication:
             and str(_positive(row.get("cid"))) == target.cid for row in data["pages"]
         )
 
-    async def publication_time(self, credential: BilibiliLoginSecret, bvid: str) -> int | None:
+    async def owner_id(self, target: VideoPart) -> str | None:
+        payload = await self._get(PUBLIC, {"bvid": target.bvid})
+        data = payload.get("data")
+        if payload["code"] or not isinstance(data, dict) or data.get("bvid") != target.bvid:
+            return None
+        pages = data.get("pages")
+        if isinstance(pages, list) and any(
+            isinstance(row, dict) and _positive(row.get("page")) == target.page
+            and str(_positive(row.get("cid"))) == target.cid for row in pages
+        ):
+            return video_owner_id(data)
+        return None
+
+    async def publication_time(self, credential: BilibiliLoginSecret, bvid: str) -> ArchivePublication | None:
         result = await self._detail(credential, bvid)
         archive = result.get("archive")
-        publish_at = _publish_at(archive) if isinstance(archive, dict) else None
-        if publish_at is not None:
-            return publish_at
+        if isinstance(archive, dict) and archive.get("bvid", bvid) == bvid:
+            publication = _publication(archive)
+            if publication is not None:
+                return publication
         async for row in self._archives(credential):
             archive = row.get("Archive")
             if isinstance(archive, dict) and archive.get("bvid") == bvid:
-                return _publish_at(archive)
+                return _publication(archive)
         return None

@@ -2,8 +2,15 @@ import sqlite3
 from contextlib import closing
 
 import httpx
+import pytest
+from pydantic import SecretStr
 
 from danmaku.adapters.credentials import MemoryCredentialStore
+from danmaku.application.credential_changes import credential_changes
+from danmaku.domain.analysis import MOCK_CONFIG, ModelConfig
+from danmaku.domain.bilibili_login import BilibiliLoginSecret, BilibiliProfile
+from danmaku.domain.inputs import REPOST_NOTICE
+from danmaku.domain.workbench import WorkbenchError
 from test_workbench import API, connect_session, create_project, open_client
 
 
@@ -34,6 +41,8 @@ def test_global_settings_commit_and_rollback_as_one_change(tmp_path):
         initial = client.get(path).json()
         assert not initial["bilibili"]["configured"]
         assert initial["llm"]["provider"] == "mock"
+        assert initial["sending"]["repost_notice_enabled"] is True
+        assert initial["sending"]["repost_notice_text"] == REPOST_NOTICE.text
         assert client.put(path, json={"sending": {"rate_limit_seconds": 42}}).status_code == 403
         response = client.put(path, headers=headers, json={
             "bilibili": credential, "llm": llm, "sending": {"rate_limit_seconds": 42},
@@ -45,6 +54,9 @@ def test_global_settings_commit_and_rollback_as_one_change(tmp_path):
         assert saved["sending"]["rate_limit_seconds"] == 42
         assert all(secret not in response.text for secret in [*credential.values(), llm["api_key"]])
         assert client.get(path).json() == saved
+        for text in ("", " \t　"):
+            assert client.put(path, headers=headers, json={"sending": {"repost_notice_text": text}}).status_code == 422
+            assert client.get(path).json() == saved
 
         rejected = client.put(path, headers=headers, json={
             "bilibili": {**credential, "sessdata": "synthetic-rejected"}, "sending": {"rate_limit_seconds": 16},
@@ -64,6 +76,21 @@ def test_global_settings_commit_and_rollback_as_one_change(tmp_path):
     with open_client(tmp_path, credential_store=store) as client:
         connect_session(client)
         assert client.get(path).json() == updated
+
+
+def test_send_interval_minimum_applies_to_both_settings_endpoints(tmp_path):
+    settings = f"{API}/settings"
+    timing = {"item_min_seconds": 5, "item_max_seconds": 5, "rate_limit_seconds": 0}
+    with open_client(tmp_path) as client:
+        headers = connect_session(client)
+        for path in (settings, f"{settings}/sending"):
+            for field in ("item_min_seconds", "item_max_seconds"):
+                invalid = {**timing, field: 4}
+                body = {"sending": invalid} if path == settings else invalid
+                assert client.put(path, headers=headers, json=body).status_code == 422
+            body = {"sending": timing} if path == settings else timing
+            assert client.put(path, headers=headers, json=body).status_code == 200
+            assert client.get(f"{settings}/sending").json() == timing
 
 
 def test_review_settings_upgrade_from_schema_26(tmp_path):
@@ -88,3 +115,167 @@ def test_review_settings_upgrade_from_schema_26(tmp_path):
     with open_client(tmp_path) as client:
         connect_session(client)
         assert client.get(path).json()["review"] == update["review"]
+
+
+def test_global_sending_settings_merge_explicit_values_and_validate_saved_interval(tmp_path):
+    path = f"{API}/settings"
+    with open_client(tmp_path) as client:
+        headers = connect_session(client)
+
+        def update(sending):
+            response = client.put(path, headers=headers, json={"sending": sending})
+            assert response.status_code == 200, response.text
+            return response.json()["sending"]
+
+        saved = update({
+            "item_min_seconds": 17, "item_max_seconds": 25, "rate_limit_seconds": 42, "dual_account_enabled": True,
+        })
+        assert update({"rate_limit_seconds": 180}) == {**saved, "rate_limit_seconds": 180}
+        assert update({"item_min_seconds": 20})["item_max_seconds"] == 25
+        assert update({"item_min_seconds": 5})["item_min_seconds"] == 5
+        assert update({"item_min_seconds": 20})["item_min_seconds"] == 20
+        assert update({"dual_account_enabled": False}) == {
+            **saved, "item_min_seconds": 20, "rate_limit_seconds": 180, "dual_account_enabled": False,
+        }
+        assert update({"dual_account_enabled": True})["dual_account_enabled"] is True
+        before = client.get(path).json()
+        assert update({}) == before["sending"]
+        assert update({"dual_account_enabled": None}) == before["sending"]
+
+        for sending in ({"item_min_seconds": 26}, {"item_max_seconds": 19}, {"item_max_seconds": None}):
+            response = client.put(path, headers=headers, json={
+                "sending": sending, "review": {"uncheck_small_by_default": False},
+            })
+            assert response.status_code == 422
+            assert response.json()["error"]["code"] == "invalid_fields"
+            assert client.get(path).json() == before
+
+        legacy = client.put(f"{path}/sending", headers=headers, json={"rate_limit_seconds": 41})
+        assert legacy.status_code == 200
+        assert legacy.json() == {"item_min_seconds": 5, "item_max_seconds": 7, "rate_limit_seconds": 41}
+        assert client.get(path).json()["sending"] == {**before["sending"], **legacy.json()}
+        assert client.put(f"{path}/sending", headers=headers, json={"item_min_seconds": 8}).status_code == 422
+
+        notice = {"repost_notice_enabled": False, "repost_notice_text": " 自定义合成声明 "}
+        assert update(notice) == {**before["sending"], **legacy.json(), **notice}
+        assert update({"repost_notice_enabled": True})["repost_notice_text"] == notice["repost_notice_text"]
+        assert client.put(f"{path}/sending", headers=headers, json={"rate_limit_seconds": 42}).status_code == 200
+        assert client.get(path).json()["sending"]["repost_notice_text"] == notice["repost_notice_text"]
+
+
+def test_repost_notice_length_limit_applies_to_new_text_only(tmp_path):
+    path = f"{API}/settings"
+    valid = "中😀" * 50
+    overlong = valid + "字"
+    with open_client(tmp_path) as client:
+        headers = connect_session(client)
+
+        def update(sending):
+            return client.put(path, headers=headers, json={"sending": sending})
+
+        assert update({"repost_notice_text": valid}).status_code == 200
+        assert update({"repost_notice_text": overlong}).status_code == 422
+        assert update({"repost_notice_enabled": False}).json()["sending"]["repost_notice_text"] == valid
+
+        # Simulate settings saved before the length limit was introduced.
+        with closing(sqlite3.connect(tmp_path / "workbench.sqlite3")) as connection, connection:
+            connection.execute("UPDATE send_timing SET data = json_set(data, '$.repost_notice_text', ?)", (overlong,))
+
+        assert client.get(path).json()["sending"]["repost_notice_text"] == overlong
+        assert update({"dual_account_enabled": True}).status_code == 200
+        assert create_project(client, headers)
+        assert update({"repost_notice_text": valid}).json()["sending"]["repost_notice_text"] == valid
+
+
+class RotatingCredentialStore(MemoryCredentialStore):
+    def __init__(self):
+        super().__init__()
+        self.on_get = None
+        self.reads = []
+
+    def get(self, reference):
+        self.reads.append(reference)
+        if self.on_get is not None:
+            action, self.on_get = self.on_get, None
+            action()
+        return super().get(reference)
+
+
+@pytest.mark.parametrize("change", ["rotate", "rebind", "logout", "unchanged"])
+def test_frozen_bilibili_account_rechecks_same_role_after_old_secret_disappears(tmp_path, change):
+    store = RotatingCredentialStore()
+    owner_id = "synthetic-owner"
+    account_id = "17001"
+    old = BilibiliLoginSecret(sessdata="synthetic-old-session", bili_jct="synthetic-token")
+    new = BilibiliLoginSecret(sessdata="synthetic-new-session", bili_jct="synthetic-token")
+    with open_client(tmp_path, credential_store=store) as client:
+        settings = client.app.state.bilibili_settings
+        settings.save_scanned(owner_id, old, BilibiliProfile(account_id="17003"), "primary")
+        settings.save_scanned(owner_id, old, BilibiliProfile(account_id=account_id), "secondary")
+        settings.save_scanned("another-owner", old, BilibiliProfile(account_id=account_id), "secondary")
+        with settings.database() as repository:
+            original = repository.bilibili_account(owner_id, "secondary").secret_ref
+
+        def change_binding():
+            if change in {"rotate", "rebind"}:
+                uid = account_id if change == "rotate" else "17002"
+                settings.save_scanned(owner_id, new, BilibiliProfile(account_id=uid), "secondary")
+            elif change == "logout":
+                with credential_changes() as changes, settings.database(write=True) as repository:
+                    repository.delete_bilibili_account(owner_id, "secondary")
+                    changes.remove(store, original)
+            else:
+                store.delete(original)
+
+        store.on_get = change_binding
+        if change == "rotate":
+            assert settings.secret(owner_id, account_id, "secondary").sessdata == new.sessdata
+            with settings.database() as repository:
+                replacement = repository.bilibili_account(owner_id, "secondary").secret_ref
+            assert store.reads == [original, replacement]
+        else:
+            with pytest.raises(WorkbenchError) as failed:
+                settings.secret(owner_id, account_id, "secondary")
+            expected = "bilibili_account_changed" if change == "rebind" else "bilibili_credential_missing"
+            assert failed.value.info.code == expected
+            assert store.reads == [original]
+
+
+@pytest.mark.parametrize("change", ["rotate", "remove", "unchanged", "replacement_missing"])
+def test_frozen_model_config_rechecks_only_same_owner_and_full_endpoint(tmp_path, change):
+    store = RotatingCredentialStore()
+    owner_id = "synthetic-owner"
+    endpoint = "https://synthetic.invalid/v1"
+    other_endpoint = "https://synthetic.invalid/v2"
+    config = ModelConfig(provider="openai_compatible", base_url=endpoint, model="synthetic-v1", version=1)
+    replacement = store.put(SecretStr("synthetic-new-key"))
+    original = store.put(SecretStr("synthetic-old-key"))
+    with open_client(tmp_path, credential_store=store) as client:
+        settings = client.app.state.llm_settings
+        with settings.database(write=True) as repository:
+            repository.save_model_credential(owner_id, endpoint, original)
+            repository.save_model_credential(owner_id, other_endpoint, store.put(SecretStr("path-scoped-key")))
+            repository.save_model_credential("another-owner", endpoint, store.put(SecretStr("owner-scoped-key")))
+            repository.save_model_config(owner_id, config.model_copy(update={"base_url": other_endpoint, "version": 2}))
+        assert settings.secret(owner_id, MOCK_CONFIG) is None
+        assert store.reads == []
+
+        def change_reference():
+            with credential_changes() as changes, settings.database(write=True) as repository:
+                if change == "remove":
+                    repository.remove_model_credential(owner_id, endpoint)
+                elif change != "unchanged":
+                    repository.save_model_credential(owner_id, endpoint, replacement)
+                changes.remove(store, original)
+                if change == "replacement_missing":
+                    changes.remove(store, replacement)
+
+        store.on_get = change_reference
+        if change == "rotate":
+            assert settings.secret(owner_id, config) == SecretStr("synthetic-new-key")
+        else:
+            with pytest.raises(WorkbenchError) as failed:
+                settings.secret(owner_id, config)
+            assert failed.value.info.code == "llm_credential_missing"
+        expected = [original, replacement] if change in {"rotate", "replacement_missing"} else [original]
+        assert store.reads == expected

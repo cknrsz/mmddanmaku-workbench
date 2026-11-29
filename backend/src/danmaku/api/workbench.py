@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+import logging
 from hmac import compare_digest
 from ipaddress import ip_address
 from typing import Annotated
@@ -8,12 +9,13 @@ from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
-from danmaku.application.classification.console import ConsoleRun, ConsoleUpdate
+from danmaku.application.classification.console import ConsoleRun, ConsoleSummaries, ConsoleUpdate
 from danmaku.application.sessions import LocalSession
+from danmaku.diagnostics import event
 from danmaku.domain.inputs import DownloadMode
 from danmaku.domain.workbench import (
     ErrorResponse, Page, Project, ProjectCompletion, ProjectCreate, ProjectDetail, ProjectRename, ResourceId,
-    SendCreate, SendRequest, SessionInfo, Task, TaskControl, TaskKind, TaskRequest, TaskState, TERMINAL_STATES, WorkbenchError,
+    SendCreate, SendRequest, SessionInfo, Task, TaskControl, TaskKind, TaskRequest, TaskState, TaskView, TERMINAL_STATES, WorkbenchError,
 )
 
 COOKIE_NAME = "danmaku_session"
@@ -124,14 +126,19 @@ def delete_project(request: Request, session: WriteSession, project_id: Resource
 
 
 @router.post("/projects/{project_id}/tasks", status_code=202)
-def create_task(
+async def create_task(
     request: Request, response: Response, session: WriteSession, project_id: ResourceId,
     command: TaskRequest,
     idempotency_key: Annotated[str, Header(pattern=r"^[!-~]{1,128}$")],
 ) -> Task:
-    inputs = (SendCreate.model_validate(command.model_dump(exclude_unset=True) | {"mode": command.mode})
-              if isinstance(command, SendRequest) else command)
-    task = request.app.state.tasks.create(session.principal, project_id, idempotency_key, inputs)
+    inputs = command
+    recovery = None
+    if isinstance(command, SendRequest):
+        inputs = SendCreate.model_validate(command.model_dump(exclude={"mode"}, exclude_unset=True))
+        recovery = await request.app.state.preload.recover_send_plan(session.principal, project_id, idempotency_key)
+    task = await run_in_threadpool(
+        request.app.state.tasks.create, session.principal, project_id, idempotency_key, inputs, recovery=recovery,
+    )
     response.headers["Location"] = f"/api/v1/tasks/{task.id}"
     return task
 
@@ -139,9 +146,9 @@ def create_task(
 @router.get("/projects/{project_id}/tasks")
 def list_tasks(
     request: Request, session: ReadSession, project_id: ResourceId, cursor: Cursor = None,
-    limit: Limit = 100, kind: TaskKind | None = None, state: TaskState | None = None,
+    limit: Limit = 100, kind: TaskKind | None = None, state: TaskState | None = None, view: TaskView | None = None,
 ) -> Page[Task]:
-    return request.app.state.tasks.list(session.principal, project_id, cursor, limit, state, kind)
+    return request.app.state.tasks.list(session.principal, project_id, cursor, limit, state, kind, view)
 
 
 @router.get("/tasks/{task_id}")
@@ -197,7 +204,9 @@ async def task_events(
         loop = asyncio.get_running_loop()
         heartbeat = loop.time() + heartbeat_seconds
         last_run: ConsoleRun | None = None
-        position: tuple[int, int] | None = None
+        position: tuple[int, int, int] | None = None
+        saved_attempt: int | None = None
+        checked_version: int | None = None
         yield ": connected\n\n"
         while True:
             try:
@@ -206,18 +215,50 @@ async def task_events(
                 return
             if consoles is not None:
                 run = consoles.runs.get(task_id)
-                if run is not last_run:
-                    last_run = run
-                    position = None
                 update = None
                 if run is not None:
+                    if run is not last_run:
+                        last_run = run
+                        position = None
                     update = run.update(position)
                     position = run.position
-                elif position is None:
-                    update = ConsoleUpdate(replace=True, reasoning="", output="")
-                    position = (0, 0)
+                elif last_run is not None or checked_version != latest.version:
+                    try:
+                        saved = await run_in_threadpool(
+                            request.app.state.analysis.latest_console, session.principal, task_id,
+                        )
+                    except WorkbenchError as exc:
+                        event("sse", "console_read_error", logging.WARNING, error=exc, repeat=True,
+                              task_id=task_id, code=exc.info.code)
+                        if exc.info.retryable:
+                            yield "retry: 1000\n\n"
+                        return
+                    if consoles.runs.get(task_id) is not None:
+                        continue
+
+                    shown_attempt = last_run.attempt_id if last_run is not None else saved_attempt
+                    saved_attempt = saved.id if saved is not None else None
+                    reasoning, output = (saved.reasoning, saved.output) if saved is not None else ("", "")
+                    end = (len(reasoning), len(output), 0)
+                    replace = (position is None or shown_attempt != saved_attempt or
+                               position[0] > end[0] or position[1] > end[1])
+                    summaries = None
+                    if saved is not None and saved.summaries is not None and (replace or last_run is not None):
+                        summaries = ConsoleSummaries(parts=saved.summaries)
+                    elif not replace and last_run is not None and last_run.summary_parts:
+                        summaries = ConsoleSummaries(parts=[])
+                    if replace or position != end or summaries is not None:
+                        start = (0, 0, 0) if replace or position is None else position
+                        update = ConsoleUpdate(
+                            replace=replace, reasoning=reasoning[start[0]:], output=output[start[1]:],
+                            summaries=summaries,
+                        )
+                    position = end
+                    last_run = None
+                    checked_version = latest.version
                 if update is not None:
-                    yield f"event: analysis.console\ndata: {update.model_dump_json()}\n\n"
+                    payload = update.model_dump_json(exclude={"summaries"} if update.summaries is None else None)
+                    yield f"event: analysis.console\ndata: {payload}\n\n"
             if (last > latest.version or
                     (last < latest.version and (not events or events[0].version != last + 1))):
                 yield f"id: {latest.version}\nevent: reset\ndata: {latest.model_dump_json()}\n\n"
@@ -232,7 +273,9 @@ async def task_events(
                            f"data: {snapshot.model_dump_json()}\n\n")
                     last = snapshot.version
             if last == latest.version:
-                if latest.state in TERMINAL_STATES:
+                if latest.state in TERMINAL_STATES and (
+                    consoles is None or (last_run is None and task_id not in consoles.runs)
+                ):
                     if analysis_console:
                         yield "event: analysis.console.end\ndata: {}\n\n"
                     return
@@ -243,6 +286,8 @@ async def task_events(
             try:
                 latest, events = await run_in_threadpool(tasks.replay, session.principal, task_id, last)
             except WorkbenchError as exc:
+                event("sse", "task_read_error", logging.WARNING, error=exc, repeat=True,
+                      task_id=task_id, code=exc.info.code)
                 if exc.info.retryable:
                     yield "retry: 1000\n\n"
                 return

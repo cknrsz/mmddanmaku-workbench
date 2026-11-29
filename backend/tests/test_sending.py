@@ -2,6 +2,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from functools import partial
+import json
 import sqlite3
 from threading import Barrier, Event
 
@@ -13,8 +14,9 @@ from danmaku.adapters.synthetic import synthetic_part
 from danmaku.application.sessions import LocalSession, LocalSessions
 from danmaku.application.tasks.service import Tasks
 from danmaku.domain.inputs import ProjectParts
-from danmaku.domain.sending import Attempt, Delivery, SendBatch, SendItem, SendResult
-from danmaku.domain.workbench import Principal, SendCheckpoint, SendCreate, Task, TaskProgress, TaskRecord
+from danmaku.domain.sending import Attempt, Delivery, SendBatch, SendItem, SendResult, SendTiming
+from danmaku.domain.workbench import Principal, SendCheckpoint, SendConfirmation, SendCreate, Task, TaskProgress, TaskRecord
+from danmaku.persistence.database import Database, SCHEMA_VERSION
 from test_analysis import app_with_inputs, classify, prepare, source
 from test_review import get_review, patch_review
 from test_workbench import API, create_project, event_frames, open_client, connect_session, wait_task
@@ -53,8 +55,22 @@ def choose(client, headers, project, run, choices):
     return revision
 
 
+def confirm_review(client, headers, project, run, revision):
+    result = client.put(f"{API}/projects/{project}/workflow/review", headers=headers,
+                        json={"run_id": run, "revision": revision})
+    return result.json()["review"]["token"] if result.status_code == 200 else None
+
+
 def submit(client, headers, project, run, revision, key="send", **fields):
-    return client.post(f"{API}/projects/{project}/tasks", headers={**headers, "Idempotency-Key": key}, json={
+    path = f"{API}/projects/{project}"
+    if "confirmation" in fields and "review_confirmation" not in fields:
+        inputs = client.get(f"{path}/inputs")
+        if inputs.is_success:
+            review = (inputs.json()["workflow"] or {}).get("review") or {}
+            fields["review_confirmation"] = (review.get("token")
+                if (review.get("run_id"), review.get("revision")) == (run, revision) and review.get("token")
+                else confirm_review(client, headers, project, run, revision))
+    return client.post(f"{path}/tasks", headers={**headers, "Idempotency-Key": key}, json={
         "kind": "send", "run_id": run, "expected_review_revision": revision, **fields,
     })
 
@@ -88,6 +104,7 @@ def live_client(path, items, **options):
     def nav(_request):
         return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "mid": int(ACCOUNT)}})
 
+    options.setdefault("credential_store", MemoryCredentialStore())
     return app_with_inputs(path, items, bilibili_transport=httpx.MockTransport(nav), **options)
 
 
@@ -105,35 +122,80 @@ def configure_live_run(client, headers):
     return project, run
 
 
-def no_send_delay(client, headers):
-    assert client.put(f"{API}/settings/sending", headers=headers, json={
-        "item_min_seconds": 0, "item_max_seconds": 0, "rate_limit_seconds": 0,
-    }).status_code == 200
+def test_live_fixture_uses_memory_credentials_and_can_reuse_an_explicit_store(tmp_path, monkeypatch):
+    def reject_native_store(*_args):
+        pytest.fail("Synthetic live sends must avoid the Windows credential store")
+
+    monkeypatch.setattr("danmaku.main.WindowsCredentialStore", reject_native_store)
+    items = [send_source("合成投递", 1000, 0)]
+    with live_client(tmp_path / "default", items) as client:
+        configure_live_run(client, connect_session(client))
+        assert isinstance(client.app.state.bilibili_settings.credentials, MemoryCredentialStore)
+
+    explicit = MemoryCredentialStore()
+    with live_client(tmp_path / "restart", items, credential_store=explicit) as client:
+        configure_live_run(client, connect_session(client))
+    with live_client(tmp_path / "restart", items, credential_store=explicit) as client:
+        connect_session(client)
+        assert client.get(f"{API}/settings/bilibili").json()["configured"] is True
 
 
-def seed_legacy_send(client, project, run, revision, *, task_id="synthetic-legacy-batch", state="succeeded"):
+def no_send_delay(client, _headers):
     with client.app.state.tasks.database(write=True) as repository:
-        task = Task(id=task_id, project_id=project, creation_order=0, kind="send", state=state, version=1,
-                    progress=TaskProgress(total=1, done=int(state == "succeeded")),
-                    checkpoint=SendCheckpoint(batch_id=task_id))
-        account = Principal(id="local-owner")
-        details = repository.project(account.id, project)
-        repository.save_task(TaskRecord(
-            task=task, inputs=SendCreate(kind="send", run_id=run, expected_review_revision=revision),
-            created_by=account.id, idempotency_key=task_id, source_bvid=details.source_bvid,
-            source_page=details.source_page,
+        repository.save_send_timing("local-owner", SendTiming(
+            item_min_seconds=0, item_max_seconds=0, rate_limit_seconds=0,
         ))
-        receipt = "mock:synthetic-receipt" if state == "succeeded" else None
-        item = SendItem(item_id="id:2000", text="合成条目", time_ms=2000, color_rgb=0xFFFFFF, font_size=25, mode=1)
-        delivery = Delivery(id="000000000001", item=item, status="confirmed" if receipt else "pending", receipt=receipt)
-        target = synthetic_part(details.target_bvid, details.target_page)
-        repository.add_send_batch(SendBatch(id=task_id, run_id=run, review_revision=revision, target=target), [delivery])
-        if receipt:
+
+
+def seed_send(client, project, run, revision, *, task_id="synthetic-batch", state="succeeded",
+              status="confirmed", stable_key="id:2000", receipt=None, resolution=None):
+    with client.app.state.tasks.database(write=True) as repository:
+        done = int(status in {"confirmed", "skipped"})
+        task = Task(id=task_id, project_id=project, creation_order=0, kind="send", state=state, version=1,
+                    progress=TaskProgress(total=1, done=done, unknown=int(status == "unknown")),
+                    checkpoint=SendCheckpoint(batch_id=task_id))
+        details = repository.project("local-owner", project)
+        target = synthetic_part(details.target_bvid, details.target_page).model_copy(update={"cid": TARGET})
+        command = SendCreate(kind="send", run_id=run, expected_review_revision=revision,
+                             confirmation=SendConfirmation(account_id=ACCOUNT, target_cid=TARGET))
+        repository.save_task(TaskRecord(
+            task=task, inputs=command, created_by="local-owner", idempotency_key=task_id,
+            source_bvid=details.source_bvid, source_page=details.source_page,
+        ))
+        item = SendItem(item_id=f"synthetic-item:{task_id}", delivery_key=stable_key, text="合成条目",
+                        time_ms=2000, color_rgb=0xFFFFFF, font_size=25, mode=1)
+        delivery = Delivery(id="000000000001", item=item, status=status, receipt=receipt)
+        batch = SendBatch(id=task_id, run_id=run, review_revision=revision, target=target, account_id=ACCOUNT)
+        repository.add_send_batch(batch, [delivery])
+        if receipt or resolution or status == "unknown":
             now = datetime(2026, 1, 1, tzinfo=UTC)
             repository.save_attempt(task_id, delivery.id, Attempt(
-                number=1, started_at=now, finished_at=now, outcome="confirmed", receipt=receipt,
+                number=1, started_at=now, finished_at=now, outcome="confirmed" if receipt else "unknown",
+                receipt=receipt, resolution=resolution, resolved_at=now if resolution else None,
+                resolved_by="local-owner" if resolution else None,
             ))
     return task_id
+
+
+def mark_simulated(connection, task_id, *, explicit=True):
+    connection.execute("UPDATE tasks SET inputs = json_remove(inputs, '$.confirmation') WHERE id = ?", (task_id,))
+    connection.execute(
+        "UPDATE send_batches SET data = json_remove(data, '$.account_id', '$.secondary_account_id') WHERE id = ?",
+        (task_id,),
+    )
+    if explicit:
+        mark_legacy_send_mode(connection, "mock", task_id=task_id)
+
+
+def mark_legacy_send_mode(connection, mode="live", *, task_id=None):
+    connection.execute(
+        "UPDATE tasks SET inputs = json_set(inputs, '$.mode', ?) WHERE kind = 'send' AND (? IS NULL OR id = ?)",
+        (mode, task_id, task_id),
+    )
+    connection.execute(
+        "UPDATE send_batches SET data = json_set(data, '$.mode', ?) WHERE ? IS NULL OR id = ?",
+        (mode, task_id, task_id),
+    )
 
 
 def test_delete_project_with_active_and_completed_tasks(tmp_path):
@@ -338,7 +400,8 @@ def test_cancel_delivery_releases_queue_and_deduplicates_only_confirmed(tmp_path
         queued_revision = choose(client, headers, queued_project, queued_run, [(0, True), (1, True)])
         inputs_url = f"{API}/projects/{project}/inputs"
         assert client.get(inputs_url).json()["send_in_queue"] is False
-        send = partial(submit, client, headers, project, run, revision, **CONFIRM)
+        token = confirm_review(client, headers, project, run, revision)
+        send = partial(submit, client, headers, project, run, revision, review_confirmation=token, **CONFIRM)
         keys = ("first-a", "first-b")
         with ThreadPoolExecutor(2) as pool:
             replies = list(pool.map(send, keys))
@@ -450,7 +513,7 @@ def test_withdraw_pending_and_resend_after_restart(tmp_path):
         headers = connect_session(client)
         assert client.get(f"{API}/projects/{project}").json()["completed"] is True
         ledger = deliveries(client, task_id, status="withdrawn")
-        assert ledger["items"] == [{**pending, "status": "withdrawn"}]
+        assert ledger["items"] == [{**pending, "status": "withdrawn", "can_resend": True}]
         resend = f"{path}/{pending['id']}/resend"
         version = {"expected_version": ledger["task_version"]}
         try:
@@ -461,7 +524,9 @@ def test_withdraw_pending_and_resend_after_restart(tmp_path):
             assert queued["id"] == task_id and queued["state"] == "queued"
             assert queued["progress"]["done"] == 1 and queued["progress"]["withdrawn"] == 0
             assert entered.wait(5)
-            [resending] = deliveries(client, task_id, status="withdrawn")["items"]
+            ledger = deliveries(client, task_id, status="withdrawn", track=[pending["id"]])
+            assert ledger["items"] == [] and ledger["total_count"] == 0
+            [resending] = ledger["tracked_items"]
             assert resending["status"] == "in_flight" and resending["resending"]
             assert deliveries(client, task_id, status="active")["items"] == [resending]
         finally:
@@ -530,7 +595,9 @@ def test_resend_restores_delivery_order_and_repairs_legacy_effects(tmp_path, ori
                                    json={"expected_version": version})
             assert response.status_code == 202
             assert response.json()["progress"][origin] == 0
-            [resending] = deliveries(client, task_id, status=origin)["items"]
+            previous = deliveries(client, task_id, status=origin, track=[delivery_id])
+            assert previous["items"] == [] and previous["total_count"] == 0
+            [resending] = previous["tracked_items"]
             assert resending["status"] == "pending" and resending["resending"]
             assert resending["item"]["font_size"] == 25
             assert resending["item"]["effect_differences"] == []
@@ -573,13 +640,46 @@ def test_withdraw_last_waiting_delivery_finishes_and_resend_honors_account_delay
         assert client.get(f"{API}/projects/{project}").json()["completed"] is True
         result = client.post(f"{path}/resend", headers=headers, json={"expected_version": result.json()["version"]})
         assert result.status_code == 202 and result.json()["state"] == "queued"
-        [resending] = deliveries(client, second["id"], status="withdrawn")["items"]
+        assert deliveries(client, second["id"], status="withdrawn")["total_count"] == 0
+        [resending] = deliveries(client, second["id"], status="active")["items"]
         assert resending["status"] == "pending" and resending["resending"]
         waiting = wait_task(client, second["id"], "backoff")
         assert datetime.fromisoformat(waiting["next_attempt_at"]) == now + timedelta(seconds=11)
         now += timedelta(seconds=11)
         assert wait_task(client, second["id"], "succeeded")["progress"]["done"] == 1
         assert [work.task_id for work in sender.calls] == [first, second["id"]]
+
+
+def test_withdraw_last_waiting_delivery_keeps_paused_automatic_retry(tmp_path, monkeypatch):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr("danmaku.main.Tasks", partial(Tasks, clock=lambda: now))
+    sender = ScriptedSender("rejected")
+    items = [send_source("甲", 1000, 0), send_source("乙", 2000, 1)]
+    with live_client(tmp_path, items, live_sender=sender) as client:
+        headers = connect_session(client)
+        assert client.put(f"{API}/settings/sending", headers=headers, json={
+            "item_min_seconds": 11, "item_max_seconds": 11, "rate_limit_seconds": 0,
+        }).status_code == 200
+        project, run = configure_live_run(client, headers)
+        revision = choose(client, headers, project, run, [(0, True), (1, True)])
+        task_id = submit(client, headers, project, run, revision, **CONFIRM).json()["id"]
+        waiting = wait_task(client, task_id, "backoff")
+        paused = control(client, headers, waiting, "pause").json()
+        [pending] = deliveries(client, task_id, status="active")["items"]
+        response = control(client, headers, paused, f"deliveries/{pending['id']}/withdraw")
+        assert response.status_code == 200
+        paused = response.json()
+        assert paused["state"] == "paused" and paused["checkpoint"]["automatic_retry_started"]
+        assert paused["progress"]["failed"] == 0 and paused["progress"]["withdrawn"] == 1
+        [retry] = deliveries(client, task_id, status="active")["items"]
+        assert retry["id"] == sender.calls[0].delivery_id
+        now += timedelta(seconds=11)
+        assert client.app.state.tasks.next_send_work(()) is None
+        assert len(sender.calls) == 1
+        assert control(client, headers, paused, "resume").status_code == 202
+        done = wait_task(client, task_id, "succeeded")
+        assert done["progress"]["done"] == 2
+        assert [work.delivery_id for work in sender.calls] == [retry["id"]] * 2
 
 
 def test_freezes_review_and_preserves_display_attributes(tmp_path):
@@ -620,7 +720,8 @@ def test_freezes_review_and_preserves_display_attributes(tmp_path):
         other_project = create_project(client, headers, name="另一合成项目")
         assert submit(client, headers, other_project, run, revision, **CONFIRM).status_code == 404
         assert submit(client, {"Origin": headers["Origin"]}, project, run, revision, **CONFIRM).status_code == 403
-        created = submit(client, headers, project, run, revision, **CONFIRM)
+        token = confirm_review(client, headers, project, run, revision)
+        created = submit(client, headers, project, run, revision, review_confirmation=token, **CONFIRM)
         assert created.status_code == 202, created.text
         task = created.json()
         task_id = task["id"]
@@ -644,7 +745,7 @@ def test_freezes_review_and_preserves_display_attributes(tmp_path):
         }).status_code == 400
 
         updated = choose(client, headers, project, run, [(0, False), (1, True), (3, False)])
-        assert submit(client, headers, project, run, revision, **CONFIRM).json()["id"] == task_id
+        assert submit(client, headers, project, run, revision, review_confirmation=token, **CONFIRM).json()["id"] == task_id
         assert submit(client, headers, project, run, updated, **CONFIRM).json()["error"]["code"] == "idempotency_conflict"
         assert client.get(preview_url, params={"run_id": run, "cursor": preview["next_cursor"]}).status_code == 400
         running = client.get(f"{API}/tasks/{task_id}").json()
@@ -672,8 +773,12 @@ def test_freezes_review_and_preserves_display_attributes(tmp_path):
         assert confirmed["receipt"].startswith("bilibili:") and confirmed["delivered_at"]
         assert confirmed["attempts"][0]["receipt"] == confirmed["receipt"]
         assert unsupported["status"] == "failed" and unsupported["attempts"] == []
+        assert unsupported["error_code"] == "unsupported_effect" and not unsupported["can_resend"]
         assert unsupported["item"]["effect_differences"] == ["unsupported_mode", "unsupported_color"]
+        blocked = control(client, headers, finished, f"deliveries/{unsupported['id']}/resend")
+        assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "delivery_resend_unavailable"
         assert rejected["error_code"] == "delivery_rejected"
+        assert rejected["can_resend"]
         assert rejected["attempts"][0]["resolution"] == "retry"
         status = client.get(project_url).json()
         assert status["send_partial_failure"] and not status["completed"] and not status["activity"]["active"]
@@ -710,6 +815,7 @@ def test_upgrade_reclassifies_legacy_preflight_skips(tmp_path):
 
     with sqlite3.connect(tmp_path / "workbench.sqlite3") as connection:
         connection.execute("UPDATE schema_version SET version = 23")
+        mark_legacy_send_mode(connection, task_id=task_id)
         connection.execute(
             "UPDATE send_deliveries SET status = 'skipped', data = json_set(data, '$.status', 'skipped') "
             "WHERE batch_id = ?", (task_id,),
@@ -768,38 +874,184 @@ def test_real_snapshot_requires_a_resolved_platform_target(tmp_path):
         assert not sender.calls
 
 
-def test_v9_upgrade_preserves_historical_mock_batches_and_releases_queue(tmp_path, monkeypatch):
-    now = datetime(2026, 1, 1, tzinfo=UTC)
-    monkeypatch.setattr("danmaku.main.Tasks", partial(Tasks, clock=lambda: now))
+@pytest.mark.parametrize("version", [9, 33])
+def test_upgrade_retires_historical_sends_and_audits_deduplication(tmp_path, version):
     sender = ScriptedSender()
     store = MemoryCredentialStore()
-    with live_client(tmp_path, [send_source("合成条目", 2000, 0)], live_sender=sender, credential_store=store) as client:
+    items = [send_source("合成条目", 2000, i) for i in range(3)]
+    with live_client(tmp_path, items, live_sender=sender, credential_store=store) as client:
         headers = connect_session(client)
+        no_send_delay(client, headers)
         project, run = configure_live_run(client, headers)
-        revision = choose(client, headers, project, run, [(0, True)])
-        historical = seed_legacy_send(client, project, run, revision)
-        old = seed_legacy_send(client, project, run, revision, task_id="synthetic-paused-batch", state="paused")
-        assert submit(client, headers, project, run, revision, mode="mock").status_code == 422
+        revision = choose(client, headers, project, run, [(0, True), (1, False), (2, False)])
+        real = submit(client, headers, project, run, revision, key="real-confirmed", **CONFIRM).json()["id"]
+        real_task = wait_task(client, real, "succeeded")
+        real_ledger = deliveries(client, real)
+        duplicate = submit(client, headers, project, run, revision, key="real-duplicate", **CONFIRM).json()["id"]
+        wait_task(client, duplicate, "succeeded")
+        skipped_ledger = deliveries(client, duplicate)
+        assert skipped_ledger["items"][0]["error_code"] == "duplicate_live_delivery"
+
+        def seed(task_id, **fields):
+            return seed_send(client, project, run, revision, task_id=task_id, **fields)
+
+        historical = seed("synthetic-mock-success", stable_key="id:2002", receipt="mock:synthetic-receipt")
+        overlap = seed("synthetic-mock-real-overlap", resolution="confirmed")
+        ambiguous = seed("synthetic-mock-ambiguous", stable_key="id:2001", resolution="confirmed")
+        requeued = seed("synthetic-mock-retry", state="needs_review", status="pending", resolution="retry")
+        unknown = seed("synthetic-mock-unknown", state="needs_review", status="unknown")
+        legacy = (historical, overlap, ambiguous, requeued, unknown)
+        pending = seed("synthetic-live-pending", state="paused", status="pending", stable_key="id:2099")
+        before_downloads = client.get(f"{API}/projects/{project}/tasks", params={"kind": "download"}).json()
 
     database_path = tmp_path / "workbench.sqlite3"
     with sqlite3.connect(database_path) as connection:
-        connection.execute("DROP TABLE send_queue")
-        connection.execute("UPDATE schema_version SET version=9")
-        connection.execute("UPDATE tasks SET inputs=json_remove(inputs, '$.mode') WHERE id=?", (old,))
+        mark_legacy_send_mode(connection)
+        for task_id in legacy:
+            mark_simulated(connection, task_id, explicit=task_id != historical)
+        connection.execute("UPDATE tasks SET inputs = json_remove(inputs, '$.mode') WHERE id = ?", (historical,))
+        connection.execute("UPDATE send_batches SET data = json_remove(data, '$.mode') WHERE id = ?", (historical,))
+        connection.execute("""
+            UPDATE tasks SET checkpoint = json_set(checkpoint, '$.next_send_task_id', ?,
+                                                    '$.priority_ready', json('true'))
+            WHERE id = ?
+        """, (requeued, real))
+        connection.execute("""
+            UPDATE task_events SET snapshot = json_set(snapshot, '$.checkpoint.next_send_task_id', ?,
+                                                       '$.checkpoint.priority_ready', json('true'))
+            WHERE task_id = ? AND seq = ?
+        """, (requeued, real, real_task["version"]))
+        # Queue the previously retried simulation ahead of a real task while the worker is stopped.
+        connection.execute("UPDATE tasks SET state = 'queued' WHERE id IN (?, ?)", (requeued, pending))
+        connection.execute("""
+            UPDATE task_events SET snapshot = json_set(snapshot, '$.state', 'queued') WHERE task_id IN (?, ?)
+        """, (requeued, pending))
+        connection.executemany("INSERT INTO send_queue (task_id) VALUES (?)", [(requeued,), (pending,)])
+        if version == 9:
+            connection.execute("DROP TABLE send_queue")
+        else:
+            # Existing key may be from a deleted real batch even with the same creation second.
+            connection.execute("""
+                INSERT INTO live_send_keys (project_id, target_cid, source_key, row_created_at)
+                VALUES (?, ?, 'id:2001', unixepoch('2026-01-01T00:00:00Z'))
+            """, (project, TARGET))
+        connection.execute("UPDATE schema_version SET version = ?", (version,))
 
-    with open_client(tmp_path, live_sender=sender, credential_store=store) as client:
+    with live_client(tmp_path, items, live_sender=sender, credential_store=store) as client:
         headers = connect_session(client)
-        retired = client.get(f"{API}/tasks/{old}").json()
-        assert retired["state"] == "failed" and retired["error"]["code"] == "send_mode_removed"
-        assert control(client, headers, retired, "resume").status_code == 409
-        assert deliveries(client, old)["items"][0]["attempts"] == []
-        previous = deliveries(client, historical)
-        assert previous["batch"]["mode"] == "mock" and previous["items"][0]["receipt"] == "mock:synthetic-receipt"
-        real = submit(client, headers, project, run, revision, **CONFIRM)
-        assert real.status_code == 202
-        wait_task(client, real.json()["id"], "succeeded")
-        assert [call.task_id for call in sender.calls] == [real.json()["id"]]
-    assert database_path.with_suffix(".sqlite3.v9.bak").is_file()
+        assert submit(client, headers, project, run, revision, mode="mock").status_code == 422
+        preview = f"{API}/projects/{project}/send-preview"
+        assert client.get(preview, params={"run_id": run, "mode": "mock"}).status_code == 422
+        assert client.get(preview, params={"run_id": run, "mode": "live"}).json()["mode"] == "live"
+        for task_id in legacy:
+            url = f"{API}/tasks/{task_id}"
+            assert client.get(url).status_code == 404
+            assert client.get(f"{url}/events").status_code == 404
+            assert client.get(f"{url}/deliveries").status_code == 404
+            assert control(client, headers, {"id": task_id, "version": 1}, "send-cancel").status_code == 404
+            for outcome in ("confirmed", "retry"):
+                assert resolve(client, headers, {"id": task_id, "version": 1},
+                               {"id": "000000000001"}, outcome).status_code == 404
+        assert client.get(f"{API}/projects/{project}/tasks", params={"kind": "download"}).json() == before_downloads
+        assert deliveries(client, real) == real_ledger
+        assert deliveries(client, duplicate) == skipped_ledger
+        assert client.get(f"{API}/tasks/{real}").json() == real_task
+        assert event_frames(client.get(f"{API}/tasks/{real}/events"))[-1][2] == real_task
+        replay = submit(client, headers, project, run, revision, key="real-confirmed", mode="live", **CONFIRM)
+        assert replay.status_code == 202 and replay.json()["id"] == real
+
+        paused = wait_task(client, pending, "paused")
+        assert client.get(f"{API}/send-queue/interrupted").json() == 1
+        assert control(client, headers, paused, "resume").status_code == 202
+        wait_task(client, pending, "succeeded")
+
+        latest = choose(client, headers, project, run, [(0, False), (1, False), (2, True)])
+        submitted = submit(client, headers, project, run, latest, key=historical, **CONFIRM)
+        assert submitted.status_code == 202, submitted.text
+        real_new = submitted.json()["id"]
+        wait_task(client, real_new, "succeeded")
+        assert [call.task_id for call in sender.calls] == [real, pending, real_new]
+
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("SELECT version FROM schema_version").fetchone() == (SCHEMA_VERSION,)
+        audit = json.loads(connection.execute("SELECT simulation_retirement FROM schema_version").fetchone()[0])
+        assert audit == {
+            "candidate_keys": 2 if version == 33 else 1,
+            "retained_with_live_confirmation": 1,
+            "retained_ambiguous": 1 if version == 33 else 0,
+            "removed_mock_only_keys": 0,
+            "retained_live_duplicate_skips": 1,
+            "removed_tasks": 5,
+            "removed_send_batches": 5,
+            "removed_send_deliveries": 5,
+            "removed_send_attempts": 5,
+            "removed_send_queue": 1,
+            "removed_task_events": 5,
+        }
+        assert connection.execute("SELECT COUNT(*) FROM send_queue").fetchone() == (0,)
+        keys = {row[0] for row in connection.execute(
+            "SELECT source_key FROM live_send_keys WHERE project_id = ? AND target_cid = ?", (project, TARGET),
+        )}
+        assert keys == ({"id:2000", "id:2001", "id:2002", "id:2099"} if version == 33
+                        else {"id:2000", "id:2002", "id:2099"})
+        assert connection.execute(
+            "SELECT COUNT(*) FROM send_batches WHERE json_type(data, '$.mode') IS NOT NULL"
+        ).fetchone() == (0,)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM tasks WHERE kind = 'send' AND json_type(inputs, '$.mode') IS NOT NULL"
+        ).fetchone() == (0,)
+
+    with sqlite3.connect(database_path.with_suffix(f".sqlite3.v{version}.bak")) as backup:
+        assert backup.execute("SELECT version FROM schema_version").fetchone() == (version,)
+        assert backup.execute("SELECT COUNT(*) FROM send_batches").fetchone() == (8,)
+        assert backup.execute("SELECT COUNT(*) FROM send_attempts").fetchone() == (6,)
+
+    database = Database(database_path)
+    try:
+        assert database.initialize() is None
+    finally:
+        database.close()
+    with sqlite3.connect(database_path) as connection:
+        assert json.loads(connection.execute("SELECT simulation_retirement FROM schema_version").fetchone()[0]) == audit
+
+
+@pytest.mark.parametrize("marker", ["live-mode", "frozen-account", "provider-receipt"])
+def test_delivery_retirement_rolls_back_with_conflicting_real_markers(tmp_path, marker):
+    store = MemoryCredentialStore()
+    with live_client(tmp_path, [send_source("合成条目", 2000, 0)], live_sender=ScriptedSender(),
+                     credential_store=store) as client:
+        headers = connect_session(client)
+        project, run = configure_live_run(client, headers)
+        revision = choose(client, headers, project, run, [(0, True)])
+        good = seed_send(client, project, run, revision)
+        bad = seed_send(client, project, run, revision, task_id="synthetic-conflicting-batch", state="paused")
+
+    path = tmp_path / "workbench.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE schema_version SET version = 33")
+        mark_simulated(connection, good)
+        mark_simulated(connection, bad)
+        if marker == "live-mode":
+            connection.execute("UPDATE tasks SET inputs = json_set(inputs, '$.mode', 'live') WHERE id = ?", (bad,))
+        elif marker == "frozen-account":
+            connection.execute("UPDATE send_batches SET data = json_set(data, '$.account_id', ?) WHERE id = ?",
+                               (ACCOUNT, bad))
+        else:
+            connection.execute("UPDATE send_deliveries SET data = json_set(data, '$.receipt', 'bilibili:1') WHERE batch_id = ?",
+                               (bad,))
+        before = list(connection.iterdump())
+
+    database = Database(path)
+    try:
+        with pytest.raises(RuntimeError, match="Conflicting historical delivery markers in 1 batch"):
+            database.initialize()
+    finally:
+        database.close()
+    with sqlite3.connect(path) as connection:
+        assert list(connection.iterdump()) == before
+    with sqlite3.connect(path.with_suffix(".sqlite3.v33.bak")) as backup:
+        assert list(backup.iterdump()) == before
 
 
 def test_safe_rate_limit_retries_have_a_budget(tmp_path, monkeypatch):
@@ -808,6 +1060,7 @@ def test_safe_rate_limit_retries_have_a_budget(tmp_path, monkeypatch):
     sender = ScriptedSender(*([limited] * 8))
     client = live_client(tmp_path, [send_source("合成条目", 2000, 0)], live_sender=sender)
     with client:
+        assert isinstance(client.app.state.bilibili_settings.credentials, MemoryCredentialStore)
         headers = connect_session(client)
         no_send_delay(client, headers)
         project, run = configure_live_run(client, headers)
@@ -822,11 +1075,20 @@ def test_safe_rate_limit_retries_have_a_budget(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("outcome", ["confirmed", "skip", "retry"])
 def test_timeout_allows_following_items_and_requires_versioned_reconciliation(tmp_path, monkeypatch, outcome):
+    resend_started, release_resend = Event(), Event()
+
     async def timeout():
         await asyncio.Event().wait()
 
-    monkeypatch.setattr("danmaku.application.sending.service.SEND_TIMEOUT_SECONDS", 0.05)
-    sender = ScriptedSender(timeout)
+    async def hold_resend():
+        resend_started.set()
+        while not release_resend.is_set():
+            await asyncio.sleep(0.01)
+        return SendResult(outcome="confirmed", receipt="76003")
+
+    send_timeout = "danmaku.application.sending.service.SEND_TIMEOUT_SECONDS"
+    monkeypatch.setattr(send_timeout, 0.05)
+    sender = ScriptedSender(timeout, "confirmed", hold_resend) if outcome == "skip" else ScriptedSender(timeout)
     items = [send_source("合成条目甲", 2000, 0), send_source("合成条目乙", 3000, 1)]
     client = live_client(tmp_path, items, live_sender=sender)
     with client:
@@ -853,6 +1115,11 @@ def test_timeout_allows_following_items_and_requires_versioned_reconciliation(tm
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(reconcile, range(2)))
+        for index, response in enumerate(responses):
+            if response.status_code == 503:
+                assert response.json()["error"]["code"] == "database_busy"
+                wait_task(client, task_id, "succeeded")
+                responses[index] = resolve(client, headers, review, unknown, outcome)
         assert sorted(response.status_code for response in responses) == [200, 409]
         settled = next(response.json() for response in responses if response.status_code == 200)
         assert settled["status"] == {"confirmed": "confirmed", "skip": "skipped", "retry": "pending"}[outcome]
@@ -868,6 +1135,21 @@ def test_timeout_allows_following_items_and_requires_versioned_reconciliation(tm
         assert [call.item.text for call in sender.calls] == expected
         project_status = client.get(f"{API}/projects/{project}").json()
         assert project_status["completed"] and not project_status["send_needs_review"]
+
+        if outcome == "skip":
+            monkeypatch.setattr(send_timeout, 10)
+            try:
+                resent = control(client, headers, done, f"deliveries/{unknown['id']}/resend")
+                assert resent.status_code == 202
+                assert resend_started.wait(5)
+                skipped = deliveries(client, task_id, status="skipped", track=[unknown["id"]])
+                assert skipped["items"] == [] and skipped["total_count"] == 0
+                [active] = deliveries(client, task_id, status="active")["items"]
+                assert skipped["tracked_items"] == [active]
+            finally:
+                release_resend.set()
+            finished = wait_task(client, task_id, "succeeded")
+            assert finished["progress"]["skipped"] == 0
 
 
 def test_manual_confirmation_prioritizes_projects_waiting_batch(tmp_path):
@@ -1004,7 +1286,10 @@ def test_v18_upgrade_recovers_pending_items_skipped_by_old_reservations(tmp_path
 
     path = tmp_path / "workbench.sqlite3"
     with sqlite3.connect(path) as connection:
-        connection.execute("INSERT INTO live_send_keys VALUES (?, ?, ?)", (project, TARGET, "id:2001"))
+        connection.execute(
+            "INSERT INTO live_send_keys (project_id, target_cid, source_key) VALUES (?, ?, ?)",
+            (project, TARGET, "id:2001"),
+        )
         connection.execute(
             """UPDATE send_deliveries SET status = 'skipped',
                    data = json_set(data, '$.status', 'skipped', '$.error_code', 'duplicate_live_delivery')
@@ -1013,6 +1298,7 @@ def test_v18_upgrade_recovers_pending_items_skipped_by_old_reservations(tmp_path
         connection.execute("UPDATE tasks SET progress = json_set(progress, '$.done', 2, '$.skipped', 2) WHERE id = ?",
                            (queued,))
         connection.execute("UPDATE schema_version SET version = 18")
+        mark_legacy_send_mode(connection)
 
     with open_client(tmp_path) as client:
         connect_session(client)

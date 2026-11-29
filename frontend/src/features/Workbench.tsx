@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError, createPreloadProject, createProject, deleteProject, getPendingSendDecision, getProject,
   listPreloadParts, listProjects, PreloadPart, Project, ProjectInput, publicationLabels,
-  renameProject, SendRate, Session, setProjectCompletion, Task, VideoPart,
+  renameProject, SendRate, SendReconfirmation, Session, setProjectCompletion, Task, VideoPart,
 } from "../api/workbench";
 import { useQuestion } from "../components/QuestionDialog";
 import { ProjectName } from "./ProjectName";
@@ -12,6 +12,7 @@ import { PreloadPicker } from "./PreloadPicker";
 import { ProjectWorkflow } from "./ProjectWorkflow";
 import { useRowsPerPage } from "./useRowsPerPage";
 import { VideoPartPicker } from "./VideoPartPicker";
+import { poll } from "../poll";
 
 const activityLabels: Record<Project["activity"]["stage"], { running: string; waiting: string }> = {
   download: { running: "弹幕下载中", waiting: "弹幕待下载" },
@@ -79,19 +80,26 @@ function ProjectForm({ onSubmit, pending, onUnauthorized }: {
   </>;
 }
 
-export function Workbench({ session, onUnauthorized, modelVersion, reviewRefresh, bilibiliVersion, sendRate, onSendControl }: {
+export function Workbench({
+  session, onUnauthorized, modelSettingsRevision, reviewRefresh, bilibiliVersion, sendRate, onSendControl,
+  openReconfirmation, onReconfirmationOpened,
+}: {
   session: Session;
   onUnauthorized: () => void;
-  modelVersion: number;
+  modelSettingsRevision: number;
   reviewRefresh: number;
   bilibiliVersion: number;
   sendRate: SendRate | null;
   onSendControl: () => void;
+  openReconfirmation?: SendReconfirmation;
+  onReconfirmationOpened?: (request: SendReconfirmation) => void;
 }) {
   const { confirm, prompt } = useQuestion();
   const [openDelivery, setOpenDelivery] = useState<Task>();
+  const handledReconfirmation = useRef<SendReconfirmation>();
   const [sendDecision, setSendDecision] = useState<Task | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [publicationRevision, setPublicationRevision] = useState(0);
   const [selected, setSelected] = useState<string>();
   const [projectIndex, setProjectIndex] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -184,24 +192,39 @@ export function Workbench({ session, onUnauthorized, modelVersion, reviewRefresh
   useEffect(() => { void load(); }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let timer: number;
-    async function refresh() {
+    if (loading || !openReconfirmation || handledReconfirmation.current === openReconfirmation) return;
+    let cancelled = false;
+    async function openProject(projectId: string) {
+      try {
+        const entry = projects.find((item) => item.id === projectId) ?? await getProject(projectId);
+        if (cancelled) return;
+        handledReconfirmation.current = openReconfirmation;
+        setProjects((current) => current.some((item) => item.id === projectId) ? current : [...current, entry]);
+        setProjectIndex(projects.filter((item) => item.creation_order > entry.creation_order).length);
+        setOpenDelivery(undefined);
+        setMenu(undefined);
+        setSelected(entry.id);
+      } catch (error) {
+        if (cancelled) return;
+        report(error);
+        if (openReconfirmation) onReconfirmationOpened?.(openReconfirmation);
+      }
+    }
+    void openProject(openReconfirmation.project_id);
+    return () => { cancelled = true; };
+  }, [loading, openReconfirmation]);
+
+  useEffect(() => {
+    return poll(async (signal) => {
       try {
         if (!document.hidden) {
-          const task = await getPendingSendDecision(controller.signal);
-          if (!controller.signal.aborted) setSendDecision(task);
+          const task = await getPendingSendDecision(signal);
+          if (!signal.aborted) setSendDecision(task);
         }
       } catch (error) {
-        if (!controller.signal.aborted && error instanceof ApiError && error.status === 401) onUnauthorized();
+        if (!signal.aborted && error instanceof ApiError && error.status === 401) onUnauthorized();
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(refresh, 3000);
-    }
-    void refresh();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
+    }, 3000);
   }, [onUnauthorized]);
 
   useEffect(() => {
@@ -259,8 +282,14 @@ export function Workbench({ session, onUnauthorized, modelVersion, reviewRefresh
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [projects.length, pageStart, projectsPerPage, selected, loading, pending, liveActivity?.id, liveActivity?.activity.stage,
+  }, [projects.length, pageStart, projectsPerPage, selected, loading, pending, publicationRevision, liveActivity?.id, liveActivity?.activity.stage,
     liveActivity?.activity.running, liveActivity?.activity.active, onUnauthorized]);
+
+  function updatePublication(projectId: string, publicationStatus: Project["publication_status"], publishAt: number | null) {
+    setProjects((current) => current.map((entry) => entry.id === projectId
+      ? { ...entry, publication_status: publicationStatus, preload_publish_at: publishAt } : entry));
+    setPublicationRevision((revision) => revision + 1);
+  }
 
   function openCreatedProject(project: Project) {
     setProjects((current) => [project, ...current]);
@@ -482,9 +511,11 @@ export function Workbench({ session, onUnauthorized, modelVersion, reviewRefresh
           </button>
         </div>}
         {project && <ProjectWorkflow key={project.id} project={project} csrf={session.csrf_token}
-          modelVersion={modelVersion} reviewRefresh={reviewRefresh} bilibiliVersion={bilibiliVersion} onUnauthorized={onUnauthorized}
-          onActivity={updateActivity} sendRate={sendRate} onSendControl={onSendControl}
-          openDelivery={openDelivery?.project_id === project.id ? openDelivery : undefined} />}
+          modelSettingsRevision={modelSettingsRevision} reviewRefresh={reviewRefresh} bilibiliVersion={bilibiliVersion} onUnauthorized={onUnauthorized}
+          onActivity={updateActivity} sendRate={sendRate} onSendControl={onSendControl} onPublicationChange={updatePublication}
+          openDelivery={openDelivery?.project_id === project.id ? openDelivery : undefined}
+          openReconfirmation={openReconfirmation?.project_id === project.id ? openReconfirmation : undefined}
+          onReconfirmationOpened={onReconfirmationOpened} />}
       </div>
     </div>
   );

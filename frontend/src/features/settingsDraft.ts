@@ -1,5 +1,6 @@
 import {
-  DEEPSEEK_ENDPOINT, DEEPSEEK_MODEL, ReasoningEffort, SendTiming, SettingsUpdate, SettingsView,
+  ChatGPTEffort, ChatGPTModel, DEEPSEEK_ENDPOINT, DEEPSEEK_MODEL, ReasoningEffort,
+  SendTiming, SettingsUpdate, SettingsView,
 } from "../api/workbench";
 
 export const settingsSections = {
@@ -8,28 +9,73 @@ export const settingsSections = {
   sending: "弹幕投递",
 };
 export type SettingsSection = keyof typeof settingsSections;
+export const MIN_SEND_INTERVAL_SECONDS = 5;
+export const REPOST_NOTICE_MAX_LENGTH = 100;
+export const REPOST_NOTICE_LENGTH_WARNING = "弹幕长度超出要求";
+
+export function repostNoticeLength(text: string) {
+  return Array.from(text).length;
+}
 
 export type SettingsDraft = {
-  llm: { thinking: boolean; effort: ReasoningEffort; requirements: string; key: string; removeKey: boolean };
+  llm: {
+    provider: "deepseek" | "openai_compatible" | "chatgpt_subscription";
+    compatible: { baseUrl: string | null; model: string } | null;
+    thinking: boolean; effort: ReasoningEffort; requirements: string; key: string; removeKey: boolean;
+    chatGPT: { accountId: string | null; model: string; effort: ChatGPTEffort | null };
+  };
   review: SettingsView["review"];
-  sending: { itemMin: string; itemMax: string; rateLimit: string; dualAccountEnabled: boolean };
+  sending: {
+    itemMin: string; itemMax: string; rateLimit: string; dualAccountEnabled: boolean;
+    repostNoticeEnabled: boolean; repostNoticeText: string;
+  };
 };
 
 export function deepSeekEndpoint(settings: SettingsView) {
-  return settings.llm.base_url === `${DEEPSEEK_ENDPOINT}/v1` ? settings.llm.base_url : DEEPSEEK_ENDPOINT;
+  if (settings.llm.provider === "openai_compatible" && modelProvider(settings) === "deepseek") {
+    return settings.llm.base_url;
+  }
+  return settings.llm.deepseek_key_endpoint ?? DEEPSEEK_ENDPOINT;
+}
+
+function modelProvider({ llm }: SettingsView): SettingsDraft["llm"]["provider"] {
+  if (llm.provider === "chatgpt_subscription") return llm.provider;
+  if (llm.provider === "openai_compatible" &&
+      (llm.model !== DEEPSEEK_MODEL ||
+        (llm.base_url !== DEEPSEEK_ENDPOINT && llm.base_url !== `${DEEPSEEK_ENDPOINT}/v1`))) {
+    return llm.provider;
+  }
+  return "deepseek";
+}
+
+export function defaultChatGPTEffort(model: ChatGPTModel, enabled: boolean) {
+  const efforts = model.efforts.filter((effort) => effort !== "none");
+  if (!enabled && model.efforts.includes("none")) return "none";
+  return efforts.find((effort) => effort === model.default_effort) ??
+    efforts.find((effort) => effort === "medium") ?? efforts[0] ?? null;
 }
 
 export function makeSettingsDraft(settings: SettingsView): SettingsDraft {
   const timing = settings.sending;
+  const provider = modelProvider(settings);
+  const chatGPT = provider === "chatgpt_subscription";
   return {
     llm: {
-      thinking: settings.llm.thinking_enabled, effort: settings.llm.reasoning_effort,
+      provider,
+      compatible: provider === "openai_compatible"
+        ? { baseUrl: settings.llm.base_url, model: settings.llm.model } : null,
+      thinking: chatGPT || settings.llm.thinking_enabled, effort: chatGPT ? "high" : settings.llm.reasoning_effort,
       requirements: settings.llm.extra_requirements, key: "", removeKey: false,
+      chatGPT: {
+        accountId: settings.llm.chatgpt_account_id ?? null,
+        model: chatGPT ? settings.llm.model : "", effort: settings.llm.chatgpt_effort ?? null,
+      },
     },
     review: { ...settings.review },
     sending: {
       itemMin: String(timing.item_min_seconds), itemMax: String(timing.item_max_seconds),
       rateLimit: String(timing.rate_limit_seconds), dualAccountEnabled: timing.dual_account_enabled,
+      repostNoticeEnabled: timing.repost_notice_enabled, repostNoticeText: timing.repost_notice_text,
     },
   };
 }
@@ -42,27 +88,53 @@ function intervalInSeconds(value: string) {
 export function reviewSettingsDraft(saved: SettingsView, draft: SettingsDraft) {
   const update: SettingsUpdate = {};
   const errors: Partial<Record<SettingsSection, string>> = {};
-  const { thinking, effort, requirements, key, removeKey } = draft.llm;
+  const { provider, compatible, thinking, effort, requirements, key, removeKey, chatGPT } = draft.llm;
   const cleanedKey = key.trim();
   const cleanedRequirements = requirements.trim();
-  if (thinking !== saved.llm.thinking_enabled || effort !== saved.llm.reasoning_effort ||
+  const savedChatGPT = saved.llm.provider === "chatgpt_subscription";
+  if (provider === "chatgpt_subscription") {
+    if (!savedChatGPT || chatGPT.accountId !== saved.llm.chatgpt_account_id || chatGPT.model !== saved.llm.model ||
+        chatGPT.effort !== (saved.llm.chatgpt_effort ?? null) || cleanedRequirements !== saved.llm.extra_requirements) {
+      if (!chatGPT.accountId || !chatGPT.model) {
+        errors.llm = "请登录 ChatGPT 并选择模型。";
+      } else {
+        update.llm = {
+          provider, base_url: null, model: chatGPT.model, chatgpt_account_id: chatGPT.accountId,
+          chatgpt_effort: chatGPT.effort, thinking_enabled: chatGPT.effort !== null && chatGPT.effort !== "none",
+          extra_requirements: cleanedRequirements,
+        };
+      }
+    }
+  } else if (provider !== modelProvider(saved) || thinking !== saved.llm.thinking_enabled || effort !== saved.llm.reasoning_effort ||
       cleanedRequirements !== saved.llm.extra_requirements || cleanedKey || removeKey) {
-    update.llm = {
-      provider: "openai_compatible", base_url: deepSeekEndpoint(saved), model: DEEPSEEK_MODEL,
-      thinking_enabled: thinking, reasoning_effort: effort, extra_requirements: cleanedRequirements,
-      ...(removeKey ? { remove_api_key: true } : cleanedKey ? { api_key: cleanedKey } : {}),
-    };
+    const target = provider === "openai_compatible"
+      ? compatible : { baseUrl: deepSeekEndpoint(saved), model: DEEPSEEK_MODEL };
+    if (!target?.baseUrl) {
+      errors.llm = "缺少当前兼容模型的配置。";
+    } else {
+      update.llm = {
+        provider: "openai_compatible", base_url: target.baseUrl, model: target.model,
+        thinking_enabled: thinking, reasoning_effort: effort, extra_requirements: cleanedRequirements,
+        ...(removeKey ? { remove_api_key: true } : cleanedKey ? { api_key: cleanedKey } : {}),
+      };
+    }
   }
 
   if (draft.review.uncheck_small_by_default !== saved.review.uncheck_small_by_default) {
     update.review = draft.review;
   }
 
-  const { itemMin, itemMax, rateLimit, dualAccountEnabled } = draft.sending;
+  const { itemMin, itemMax, rateLimit, dualAccountEnabled, repostNoticeEnabled, repostNoticeText } = draft.sending;
   const min = intervalInSeconds(itemMin);
   const max = intervalInSeconds(itemMax);
   const retry = intervalInSeconds(rateLimit);
-  if (min === null || max === null || retry === null) {
+  const timingChanged = min !== saved.sending.item_min_seconds ||
+    max !== saved.sending.item_max_seconds || retry !== saved.sending.rate_limit_seconds;
+  if (timingChanged && [itemMin, itemMax].some(
+    (value) => value.trim() && Number(value) < MIN_SEND_INTERVAL_SECONDS,
+  )) {
+    errors.sending = `每条投递间隔不能少于 ${MIN_SEND_INTERVAL_SECONDS} 秒。`;
+  } else if (min === null || max === null || retry === null) {
     errors.sending = "请填写 0 到 86400 的整数秒。";
   } else if (min > max) {
     errors.sending = "每条间隔的上限必须大于或等于下限。";
@@ -70,11 +142,21 @@ export function reviewSettingsDraft(saved: SettingsView, draft: SettingsDraft) {
     const timing: SendTiming = {
       item_min_seconds: min, item_max_seconds: max, rate_limit_seconds: retry,
     };
-    if ((Object.keys(timing) as (keyof SendTiming)[]).some((field) => timing[field] !== saved.sending[field])) {
+    if (timingChanged) {
       update.sending = timing;
     }
     if (dualAccountEnabled !== saved.sending.dual_account_enabled) {
       update.sending = { ...update.sending, dual_account_enabled: dualAccountEnabled };
+    }
+    if (repostNoticeEnabled !== saved.sending.repost_notice_enabled) {
+      update.sending = { ...update.sending, repost_notice_enabled: repostNoticeEnabled };
+    }
+    if (repostNoticeLength(repostNoticeText) > REPOST_NOTICE_MAX_LENGTH) {
+      if (repostNoticeEnabled) errors.sending = REPOST_NOTICE_LENGTH_WARNING;
+    } else if (!repostNoticeText.trim()) {
+      if (repostNoticeEnabled) errors.sending = "UP主声明弹幕内容不能为空。";
+    } else if (repostNoticeText !== saved.sending.repost_notice_text) {
+      update.sending = { ...update.sending, repost_notice_text: repostNoticeText };
     }
   }
 

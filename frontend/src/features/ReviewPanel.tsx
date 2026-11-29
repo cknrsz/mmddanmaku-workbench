@@ -1,12 +1,22 @@
 import { Tooltip } from "../components/Tooltip";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  AnalysisRun, ApiError, getAnalysisRun, listAnalysisRuns, loadReviewResults, ReviewCue, ReviewFilters,
-  resetReview, ReviewReady, ReviewResults, ReviewRow, updateReview, updateReviewOffset, updateReviewText,
+  AnalysisRun, analysisReviewable, ApiError, getAnalysisRun, listReviewableRuns, loadReviewResults, ReviewCue, ReviewFilters,
+  resetReview, ReviewReady, ReviewResults, ReviewRow, updateReview, updateReviewOffset, updateReviewSelection,
+  updateReviewText,
 } from "../api/workbench";
 import { useQuestion } from "../components/QuestionDialog";
 import { formatDuration } from "../formatDuration";
 import { danmakuColorLabel, danmakuModeLabel, DanmakuText } from "./DanmakuAppearance";
+import { Pagination } from "./Pagination";
+
+const REVIEW_PAGE_SIZE = 100;
+
+export function reviewPageItems<T>(items: T[], page: number, pageSize = REVIEW_PAGE_SIZE) {
+  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+  const currentPage = Math.min(Math.max(1, page), totalPages);
+  return { items: items.slice((currentPage - 1) * pageSize, currentPage * pageSize), currentPage, totalPages };
+}
 
 function categoryLabel(row: ReviewRow) {
   if (row.checkbox_type === 4) return "UP 主弹幕";
@@ -21,6 +31,14 @@ const diagnosticLabels: Record<string, string> = {
   subtitle_or_translation_topic: "字幕或翻译话题",
 };
 
+function diagnosticLabel(row: ReviewRow) {
+  const diagnostic = row.classification?.diagnostic;
+  if (diagnostic === "needs_review" && row.evidence_cues.length === 0) {
+    return "待人工核对 · 缺少字幕依据";
+  }
+  return diagnostic ? diagnosticLabels[diagnostic] ?? diagnostic : null;
+}
+
 function CueList({ cues, empty }: { cues: ReviewCue[]; empty: string }) {
   return cues.length ? <ul className="space-y-2">
     {cues.map((cue) => <li key={cue.id}>
@@ -33,7 +51,8 @@ function CueList({ cues, empty }: { cues: ReviewCue[]; empty: string }) {
   </ul> : <p className="text-ink-muted">{empty}</p>;
 }
 
-function ReviewDetails({ row, analysisSkipped }: { row: ReviewRow | undefined; analysisSkipped: boolean }) {
+export function ReviewDetails({ row, analysisSkipped }: { row: ReviewRow | undefined; analysisSkipped: boolean }) {
+  const diagnostic = row && diagnosticLabel(row);
   return <aside aria-label="审核依据" className="min-w-0 space-y-4 bg-canvas p-4 text-sm">
     <h4 className="font-semibold">审核依据</h4>
     {row ? <>
@@ -46,9 +65,7 @@ function ReviewDetails({ row, analysisSkipped }: { row: ReviewRow | undefined; a
         </p>
         <p>{categoryLabel(row)} · {row.selection_source === "manual" ? "人工选择"
           : analysisSkipped ? "默认选择" : "建议选择"}</p>
-        {row.classification?.diagnostic && <p className="break-words text-warning">
-          {diagnosticLabels[row.classification.diagnostic] ?? row.classification.diagnostic}
-        </p>}
+        {diagnostic && <p className="break-words text-warning">{diagnostic}</p>}
         {row.classification?.reason && <p className="break-words">{row.classification.reason}</p>}
       </div>
       <div className="space-y-2">
@@ -57,10 +74,20 @@ function ReviewDetails({ row, analysisSkipped }: { row: ReviewRow | undefined; a
       </div>
       <div className="space-y-2">
         <h5 className="font-medium">分类依据字幕</h5>
-        <CueList cues={row.evidence_cues} empty="没有引用字幕" />
+        <CueList cues={row.evidence_cues} empty={row.classification?.diagnostic === "needs_review"
+          ? "没有可定位的分类依据字幕" : "没有引用字幕"} />
       </div>
     </> : <p className="text-ink-muted">选择一条弹幕查看依据。</p>}
   </aside>;
+}
+
+export function ReviewCategoryOptions({ hasNeedsReview }: { hasNeedsReview: boolean }) {
+  return <>
+    <option value="">全部</option>
+    <option value="translation">翻译</option>
+    {hasNeedsReview && <option value="needs_review">待人工核对</option>}
+    <option value="other">其他</option>
+  </>;
 }
 
 function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, onPreview }: {
@@ -72,26 +99,13 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
   const [search, setSearch] = useState("");
   const [results, setResults] = useState<ReviewResults>();
   const scrollBox = useRef<HTMLDivElement | null>(null);
-  const scrollRestored = useRef(false);
-  const scrollKey = `danmaku-review-scroll:${encodeURIComponent(projectId)}:${encodeURIComponent(runId)}`;
-  function rememberScroll(position: number) {
-    try { localStorage.setItem(scrollKey, String(position)); } catch { /* Storage may be unavailable. */ }
-  }
-  function attachScrollBox(element: HTMLDivElement | null) {
-    scrollBox.current = element;
-    if (element && !scrollRestored.current) {
-      scrollRestored.current = true;
-      try {
-        const saved = Number(localStorage.getItem(scrollKey));
-        if (Number.isFinite(saved) && saved > 0) element.scrollTop = saved;
-      } catch { /* The list remains usable without storage. */ }
-    }
-  }
   const offsetEdited = useRef(false);
   const [focused, setFocused] = useState<string>();
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [page, setPage] = useState(1);
   const [loadError, setLoadError] = useState("");
   const [saveError, setSaveError] = useState("");
   const busy = loading || saving;
@@ -103,6 +117,7 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
     loadReviewResults(projectId, runId, filters, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       setResults(result);
+      setPage((current) => Math.min(current, Math.max(1, Math.ceil(result.items.length / REVIEW_PAGE_SIZE))));
       setFocused((current) => result.items.some((row) => row.item_id === current)
         ? current : result.items[0]?.item_id);
     }).catch((error: unknown) => {
@@ -119,9 +134,8 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
     setLoading(true);
     setSaveError("");
     if (scrollBox.current) scrollBox.current.scrollTop = 0;
-    rememberScroll(0);
-    scrollRestored.current = true;
     setFilters({ ...filters, ...changes });
+    setPage(1);
   }
 
   function reloadReview() {
@@ -129,32 +143,53 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
     setRefresh((value) => value + 1);
   }
 
-  function handleSaveError(error: unknown, fallback: string) {
-    if (error instanceof ApiError && error.status === 401) onUnauthorized();
-    else if (error instanceof ApiError && error.code === "revision_conflict") {
-      setSaveError("审核版本已更新，已请求最新数据。请核对后重新操作。");
-      reloadReview();
-    } else setSaveError(error instanceof Error ? error.message : fallback);
+  async function saveReview(operation: () => Promise<void>, fallback: string) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await operation();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) onUnauthorized();
+      else if (error instanceof ApiError && error.code === "revision_conflict") {
+        setSaveError("审核版本已更新，已请求最新数据。请核对后重新操作。");
+        reloadReview();
+      } else setSaveError(error instanceof Error ? error.message : fallback);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   }
 
   async function save(itemId: string, selected: boolean) {
     if (!results || busy || loadError) return;
-    setSaving(true);
-    setSaveError("");
-    try {
+    await saveReview(async () => {
+      setSaveError("");
       const commit = await updateReview(projectId, runId, results.revision, [itemId], selected, csrf);
       const keepChanged = filters.selected === undefined || filters.selected === selected;
       const items = keepChanged
         ? results.items.map((item) => item.item_id === itemId
           ? { ...item, selected, selection_source: "manual" as const } : item)
         : results.items.filter((item) => item.item_id !== itemId);
-      setResults({ items, revision: commit.revision, selected_count: commit.selected_count });
+      setResults({ ...results, items, revision: commit.revision, selected_count: commit.selected_count });
+      setPage((current) => Math.min(current, Math.max(1, Math.ceil(items.length / REVIEW_PAGE_SIZE))));
       setFocused((current) => items.some((item) => item.item_id === current) ? current : items[0]?.item_id);
-    } catch (error) {
-      handleSaveError(error, "保存审核选择失败");
-    } finally {
-      setSaving(false);
-    }
+    }, "保存审核选择失败");
+  }
+
+  async function toggleSelection() {
+    if (!results || busy || loadError || !rows.length) return;
+    if (!await confirm({
+      title: `${selectionLabel}？`,
+      message: `仅${allSelected ? "取消勾选" : "勾选"}符合当前过滤条件的全部 ${rows.length} 条弹幕，涵盖所有页。`
+        + (filters.q ? ` 当前搜索词为「${filters.q}」。` : ""),
+      confirmLabel: selectionLabel,
+    })) return;
+    await saveReview(async () => {
+      setSaveError("");
+      const commit = await updateReviewSelection(projectId, runId, results.revision, filters, !allSelected, csrf);
+      if (commit.changed_count) reloadReview();
+    }, "保存批量审核选择失败");
   }
 
   async function editText(item: ReviewRow) {
@@ -176,15 +211,10 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
       }
     }
     setSaveError("");
-    setSaving(true);
-    try {
+    await saveReview(async () => {
       const commit = await updateReviewText(projectId, runId, results.revision, item.item_id, text, csrf);
       if (commit.changed_count) reloadReview();
-    } catch (error) {
-      handleSaveError(error, item.text_edited ? "撤销弹幕修改失败" : "保存弹幕内容失败");
-    } finally {
-      setSaving(false);
-    }
+    }, item.text_edited ? "撤销弹幕修改失败" : "保存弹幕内容失败");
   }
 
   async function saveOffset(item: ReviewRow, edit: HTMLInputElement) {
@@ -206,17 +236,12 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
       alternativeLabel: "仅保存此条",
     });
     if (applyToFollowing === null) return;
-    setSaving(true);
-    try {
+    await saveReview(async () => {
       const commit = await updateReviewOffset(
         projectId, runId, results.revision, item.item_id, offset, applyToFollowing, csrf,
       );
       if (commit.changed_count) reloadReview();
-    } catch (error) {
-      handleSaveError(error, "保存弹幕偏移失败");
-    } finally {
-      setSaving(false);
-    }
+    }, "保存弹幕偏移失败");
   }
 
   async function reset() {
@@ -226,16 +251,11 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
       message: analysisSkipped ? "所有弹幕将恢复为勾选状态。" : "所有条目将恢复为默认建议。",
       confirmLabel: "重置选择",
     })) return;
-    setSaving(true);
-    setSaveError("");
-    try {
+    await saveReview(async () => {
+      setSaveError("");
       await resetReview(projectId, runId, results.revision, csrf);
       reloadReview();
-    } catch (error) {
-      handleSaveError(error, "重置人工选择失败");
-    } finally {
-      setSaving(false);
-    }
+    }, "重置人工选择失败");
   }
 
   function submitSearch(event: FormEvent) {
@@ -246,18 +266,20 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
   const rows = loadError ? [] : results?.items ?? [];
   const row = rows.find((item) => item.item_id === focused);
   const selectedInResults = rows.filter((item) => item.selected).length;
+  const allSelected = rows.length > 0 && selectedInResults === rows.length;
+  const selectionLabel = allSelected ? "取消全选" : "全选";
+  const { items: visibleRows, currentPage, totalPages } = reviewPageItems(rows, page);
+
+  useLayoutEffect(() => {
+    if (scrollBox.current) scrollBox.current.scrollTop = 0;
+  }, [currentPage]);
 
   async function openPreview() {
     if (!results || busy || loadError) return;
-    setSaving(true);
-    setSaveError("");
-    try {
-      await onPreview({ run_id: runId, revision: results.revision });
-    } catch (error) {
-      handleSaveError(error, "无法打开投递预览");
-    } finally {
-      setSaving(false);
-    }
+    await saveReview(() => {
+      setSaveError("");
+      return onPreview({ run_id: runId, revision: results.revision });
+    }, "无法打开投递预览");
   }
 
   return <div className="grid gap-4 xl:grid-cols-[10rem_minmax(0,1fr)_15rem]">
@@ -270,7 +292,7 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
           const value = event.currentTarget.value as ReviewFilters["category"] | "";
           filter({ category: value || undefined });
         }}>
-          <option value="">全部</option><option value="translation">翻译</option><option value="other">其他</option>
+          <ReviewCategoryOptions hasNeedsReview={results?.has_needs_review ?? false} />
         </select>
       </label>
       <label className="field">选择状态
@@ -286,12 +308,16 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
     <div className="min-w-0 space-y-3" aria-busy={busy}>
       <div className="flex flex-wrap items-center gap-2">
         <Tooltip text="初始化为分析结果"><button className="secondary" disabled={busy || !results || !!loadError} onClick={reset}>重置</button></Tooltip>
+        <Tooltip text={`${selectionLabel}当前过滤条件下的弹幕`}>
+          <button type="button" className="secondary" disabled={busy || !rows.length || !!loadError}
+            onClick={() => void toggleSelection()}>{selectionLabel}</button>
+        </Tooltip>
         <button className="primary" disabled={busy || !results || !!loadError}
           onClick={() => void openPreview()}>前往预览&amp;发送</button>
       </div>
       <p role="status" className="text-sm text-ink-muted">
         {saving ? "正在保存…" : loading ? "正在读取…" : results && !loadError
-          ? `筛选结果已选 ${selectedInResults}/${rows.length} · 此运行共选 ${results.selected_count} 条 · 修订 ${results.revision}`
+          ? `筛选结果已选 ${selectedInResults}/${rows.length} · 此运行共选 ${results.selected_count} 条`
           : ""}
       </p>
       {saveError && <p role="alert" className="text-sm text-danger">{saveError}</p>}
@@ -303,17 +329,16 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
         }}>重试读取</button>
       </div>}
       {!loading && !loadError && rows.length === 0 && <p className="text-sm text-ink-muted">没有符合条件的弹幕。</p>}
-      {rows.length > 0 && <div ref={attachScrollBox} onScroll={(event) => rememberScroll(event.currentTarget.scrollTop)}
-        role="region" aria-label="弹幕审核列表" tabIndex={0}
+      {rows.length > 0 && <div ref={scrollBox} role="region" aria-label="弹幕审核列表" tabIndex={0}
         className="max-h-[34rem] overflow-auto overscroll-y-contain rounded border border-line">
         <table aria-label="弹幕审核" className="w-full text-left text-sm">
           <thead className="sticky top-0 bg-panel-muted">
             <tr><th className="p-2">勾选</th><th className="p-2">时间</th>
               <th className="p-2">弹幕</th><th className="whitespace-nowrap p-2">操作</th><th className="p-2">分类</th>
-              <th scope="col" className="whitespace-nowrap p-2">偏移（毫秒）</th><th className="p-2">来源</th></tr>
+              <th scope="col" className="whitespace-nowrap p-2">偏移（毫秒）</th><th className="p-2">判断来源</th></tr>
           </thead>
           <tbody>
-            {rows.map((item) => <tr key={item.item_id}
+            {visibleRows.map((item) => <tr key={item.item_id}
               data-focused={item.item_id === focused || undefined}
               data-needs-review={item.classification?.diagnostic === "needs_review" || undefined}
               className="border-t data-[focused=true]:bg-review-focus data-[needs-review=true]:bg-warning-tint
@@ -339,7 +364,7 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
               <td className="whitespace-nowrap p-2">
                 {categoryLabel(item)}
                 {item.classification?.diagnostic === "needs_review" &&
-                  <div className="text-xs text-warning">待人工核对</div>}
+                  <div className="text-xs text-warning">{diagnosticLabel(item)}</div>}
               </td>
               <td className="whitespace-nowrap p-2">
                 <Tooltip text="负数提前，正数延后。输入偏移量后会询问是否为该行后面的弹幕统一应用该偏移量"><input key={item.offset_ms} type="text" className="w-24 rounded border border-line px-2 py-1 tabular-nums"
@@ -349,12 +374,14 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
                   onChange={() => { offsetEdited.current = true; }}
                   onBlur={(event) => void saveOffset(item, event.currentTarget)} /></Tooltip>
               </td>
-              <td className="whitespace-nowrap p-2">{item.selection_source === "manual" ? "人工"
-                : analysisSkipped ? "默认" : "建议"}</td>
+              <td className="whitespace-nowrap p-2">{item.selection_source === "manual" ? "人工选择"
+                : analysisSkipped ? "默认" : "智能分析"}</td>
             </tr>)}
           </tbody>
         </table>
       </div>}
+      {rows.length > 0 && <Pagination label="审核结果分页" page={currentPage} totalPages={totalPages}
+        disabled={busy || !!loadError} onPageChange={setPage} />}
     </div>
     <ReviewDetails row={row} analysisSkipped={analysisSkipped} />
   </div>;
@@ -369,15 +396,25 @@ export function ReviewPanel({ projectId, preferredRunId, csrf, onUnauthorized, o
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const listRequest = useRef<AbortController>();
 
-  async function load(after?: string, signal?: AbortSignal, preferred = runId || preferredRunId) {
+  async function load(after?: string, preferred = runId || preferredRunId) {
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
+    const { signal } = controller;
     setLoading(true);
     setError("");
     try {
-      const result = await listAnalysisRuns(projectId, after, signal);
-      const items = result.items;
+      const result = await listReviewableRuns(projectId, after, signal);
+      const items = result.items.filter((run) => analysisReviewable(run.state));
       if (!after && preferred && !items.some((run) => run.id === preferred)) {
-        items.unshift(await getAnalysisRun(projectId, preferred, signal));
+        try {
+          const run = await getAnalysisRun(projectId, preferred, signal);
+          if (analysisReviewable(run.state)) items.unshift(run);
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.status !== 404) throw error;
+        }
       }
       if (signal?.aborted) return;
       setRuns((current) => after ? [...current, ...items.filter(
@@ -385,8 +422,7 @@ export function ReviewPanel({ projectId, preferredRunId, csrf, onUnauthorized, o
       )] : items);
       setCursor(result.next_cursor);
       if (!after) {
-        const latest = items.find((run) => run.state === "succeeded");
-        setRunId(preferred || latest?.id || "");
+        setRunId(items.find((run) => run.id === preferred)?.id ?? items[0]?.id ?? "");
       }
     } catch (error) {
       if (signal?.aborted) return;
@@ -398,14 +434,13 @@ export function ReviewPanel({ projectId, preferredRunId, csrf, onUnauthorized, o
   }
 
   useEffect(() => {
-    const controller = new AbortController();
-    void load(undefined, controller.signal, preferredRunId ?? "");
-    return () => controller.abort();
+    void load(undefined, preferredRunId ?? "");
+    return () => listRequest.current?.abort();
   }, [projectId, preferredRunId]);
 
-  const finishedRuns = runs.filter((run) => run.state === "succeeded");
+  const selectedRun = runs.find((run) => run.id === runId);
   const nameCounts = new Map<string, number>();
-  for (const run of finishedRuns) nameCounts.set(run.name, (nameCounts.get(run.name) ?? 0) + 1);
+  for (const run of runs) nameCounts.set(run.name, (nameCounts.get(run.name) ?? 0) + 1);
   const namesSeen = new Map<string, number>();
 
   return <section aria-label="人工审核" className="min-w-0 space-y-4 rounded-lg border bg-panel p-4">
@@ -413,7 +448,7 @@ export function ReviewPanel({ projectId, preferredRunId, csrf, onUnauthorized, o
       <label className="field min-w-0 flex-1">分析运行
         <select value={runId} disabled={loading} onChange={(event) => setRunId(event.currentTarget.value)}>
           <option value="">选择运行</option>
-          {finishedRuns.map((run) => {
+          {runs.map((run) => {
             const index = (namesSeen.get(run.name) ?? 0) + 1;
             namesSeen.set(run.name, index);
             return <option key={run.id} value={run.id}>
@@ -422,15 +457,14 @@ export function ReviewPanel({ projectId, preferredRunId, csrf, onUnauthorized, o
           })}
         </select>
       </label>
-      <button className="secondary" disabled={loading} onClick={() => load()}>刷新运行</button>
       {cursor && <button className="secondary" disabled={loading} onClick={() => load(cursor)}>更多运行</button>}
     </div>
     {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-    {runId ? <ReviewTable key={runId} projectId={projectId} runId={runId} csrf={csrf}
-      analysisSkipped={finishedRuns.some((run) => run.id === runId && run.strategy === "skipped")}
+    {selectedRun ? <ReviewTable key={selectedRun.id} projectId={projectId} runId={selectedRun.id} csrf={csrf}
+      analysisSkipped={selectedRun.strategy === "skipped"}
       onUnauthorized={onUnauthorized} onPreview={onPreview} /> :
       !error && <p className="text-sm text-ink-muted">
-      {loading ? "正在读取运行…" : "请选择已结束的分析运行。"}
+      {loading ? "正在读取运行…" : "请选择分析成功或已跳过分析的运行。"}
     </p>}
   </section>;
 }

@@ -8,6 +8,7 @@ import httpx
 from pydantic import SecretStr
 
 from danmaku.application.classification.model import ModelFailure, PublishText
+from danmaku.diagnostics import protect, redact, upstream
 from danmaku.domain.analysis import ANALYSIS_TIMEOUT_SECONDS, ModelConfig, Operation
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -15,7 +16,9 @@ MAX_ERROR_BYTES = 32 * 1024
 MAX_STREAM_BYTES = 64 * 1024 * 1024
 
 
-def _transport_failure(error: httpx.RequestError, code: str) -> ModelFailure:
+def _transport_failure(
+    error: httpx.RequestError | TimeoutError, code: str, *, http_status: int | None = None,
+) -> ModelFailure:
     pending: list[BaseException] = [error]
     seen: set[BaseException] = set()
     details: list[str] = []
@@ -48,18 +51,12 @@ def _transport_failure(error: httpx.RequestError, code: str) -> ModelFailure:
             details.append(diagnostic)
     if isinstance(error, httpx.ConnectError):
         code = next((failure for kind, failure in connect_codes.items() if kind in detected), code)
-    return ModelFailure(code, detail=" → ".join(details))
+    return ModelFailure(code, http_status=http_status, detail=" → ".join(details))
 
 
-def _provider_error_detail(error: dict, api_key: str, instructions: str, data: dict) -> str | None:
-    sensitive = {api_key, instructions}
-    sensitive.update(line for line in instructions.splitlines() if line.strip())
-    sensitive.update(
-        entry["text"] for entries in data.values() if isinstance(entries, list)
-        for entry in entries if isinstance(entry, dict) and isinstance(entry.get("text"), str)
-    )
+def _provider_error_detail(error: dict, sensitive: set[str]) -> str | None:
     if any(isinstance(value, str) and "\\" in value for value in error.values()):
-        sensitive.update(
+        sensitive = sensitive.union(
             json.dumps(text, ensure_ascii=ascii_only)[1:-1]
             for text in tuple(sensitive) for ascii_only in (False, True)
         )
@@ -73,10 +70,20 @@ def _provider_error_detail(error: dict, api_key: str, instructions: str, data: d
         matches = sorted((text for text in sensitive if text and text in value), key=len, reverse=True)
         if matches:
             value = re.sub("|".join(map(re.escape, matches)), "［已隐藏］", value)
-        value = value.encode("utf-8", errors="replace").decode("utf-8").strip()
+        value = redact(value, sensitive).encode("utf-8", errors="replace").decode("utf-8").strip()
         if value:
             details.append(f"{field}={value}")
     return "\n".join(details) or None
+
+
+def _request_secrets(api_key: str, instructions: str, data: dict, serialized: str) -> set[str]:
+    values = {api_key, instructions, serialized}
+    values.update(line for line in instructions.splitlines() if line.strip())
+    values.update(
+        entry["text"] for entries in data.values() if isinstance(entries, list)
+        for entry in entries if isinstance(entry, dict) and isinstance(entry.get("text"), str)
+    )
+    return values
 
 
 def _response_json(body: bytes) -> object:
@@ -86,9 +93,7 @@ def _response_json(body: bytes) -> object:
         raise ModelFailure("llm_invalid_response") from None
 
 
-def _decode(
-    status: int, body: bytes, api_key: str, instructions: str, data: dict, publish: PublishText | None,
-) -> object:
+def _decode(status: int, body: bytes, sensitive: set[str], publish: PublishText | None) -> object:
     successful = 200 <= status < 300
     if successful:
         envelope = _response_json(body)
@@ -114,33 +119,33 @@ def _decode(
             code = "llm_context_limit"
         detail = None
         if error and len(body) <= MAX_ERROR_BYTES:
-            detail = _provider_error_detail(error, api_key, instructions, data)
+            detail = _provider_error_detail(error, sensitive)
         raise ModelFailure(code, http_status=status, detail=detail)
     try:
         choice = envelope["choices"][0]
+        message = choice.get("message")
+        if publish is not None and isinstance(message, dict):
+            for field, section in (("reasoning_content", "reasoning"), ("content", "output")):
+                value = message.get(field)
+                if isinstance(value, str):
+                    publish(section, value.encode("utf-8", errors="replace").decode("utf-8"))
         if choice["finish_reason"] == "length":
             raise ModelFailure("llm_context_limit")
         if choice["finish_reason"] != "stop":
             raise ModelFailure("llm_invalid_response")
-        message = choice["message"]
         if message.get("tool_calls") or message.get("function_call") or message.get("refusal"):
             raise ModelFailure("llm_invalid_response")
-        content = message["content"]
+        content = message.get("content")
         if not isinstance(content, str):
             raise TypeError
         encoded = content.encode("utf-8")
-        if publish is not None:
-            reasoning = message.get("reasoning_content")
-            if isinstance(reasoning, str):
-                publish("reasoning", reasoning.encode("utf-8", errors="replace").decode("utf-8"))
-            publish("output", content)
         return _response_json(encoded)
     except (TypeError, AttributeError, IndexError, KeyError, UnicodeError):
         raise ModelFailure("llm_invalid_response") from None
 
 
 async def _stream_events(response: httpx.Response) -> AsyncIterator[bytes]:
-    """Decode DeepSeek's SSE data fields with bounded line and response sizes."""
+    """Decode SSE data fields with bounded line and response sizes."""
     pending = b""
     fields: list[bytes] = []
     size = 0
@@ -167,7 +172,7 @@ async def _stream_events(response: httpx.Response) -> AsyncIterator[bytes]:
             raise ModelFailure("llm_context_limit")
 
 
-async def _decode_stream(response: httpx.Response, publish: PublishText) -> object:
+async def _decode_stream(response: httpx.Response, publish: PublishText, sensitive: set[str]) -> object:
     output: list[str] = []
     size = 0
     finished = False
@@ -178,6 +183,10 @@ async def _decode_stream(response: httpx.Response, publish: PublishText) -> obje
                     break
                 return _response_json("".join(output).encode("utf-8"))
             frame = _response_json(event)
+            error = frame.get("error") if isinstance(frame, dict) else None
+            if isinstance(error, dict):
+                detail = _provider_error_detail(error, sensitive) if len(event) <= MAX_ERROR_BYTES else None
+                raise ModelFailure("llm_invalid_response", detail=detail)
             choices = frame["choices"]
             if choices == []:
                 continue
@@ -185,8 +194,6 @@ async def _decode_stream(response: httpx.Response, publish: PublishText) -> obje
                 break
             choice = choices[0]
             delta = choice["delta"]
-            if any(delta.get(field) for field in ("tool_calls", "function_call", "refusal")):
-                break
             for field, section in (("reasoning_content", "reasoning"), ("content", "output")):
                 text = delta.get(field)
                 if text is None or text == "":
@@ -199,6 +206,8 @@ async def _decode_stream(response: httpx.Response, publish: PublishText) -> obje
                 publish(section, text)
                 if section == "output":
                     output.append(text)
+            if any(delta.get(field) for field in ("tool_calls", "function_call", "refusal")):
+                break
             reason = choice.get("finish_reason")
             if reason == "length":
                 raise ModelFailure("llm_context_limit")
@@ -231,11 +240,13 @@ class ChatCompletions:
     ) -> object:
         assert config.base_url is not None and secret is not None
         api_key = secret.get_secret_value()
+        serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        sensitive = _request_secrets(api_key, instructions, data, serialized)
         body = {
             "model": config.model,
             "messages": [
                 {"role": "system", "content": instructions},
-                {"role": "user", "content": json.dumps(data, ensure_ascii=False, separators=(",", ":"))},
+                {"role": "user", "content": serialized},
             ],
             "response_format": {"type": "json_object"},
         }
@@ -245,6 +256,7 @@ class ChatCompletions:
                 body["reasoning_effort"] = config.reasoning_effort
             if publish is not None:
                 body["stream"] = True
+        status = None
         try:
             async with self.client.stream(
                 "POST", f"{config.base_url}/chat/completions", follow_redirects=False,
@@ -257,33 +269,55 @@ class ChatCompletions:
                 successful = 200 <= status < 300
                 if (successful and publish is not None and
                         response.headers.get("content-type", "").split(";", 1)[0].strip() == "text/event-stream"):
-                    return await _decode_stream(response, publish)
+                    try:
+                        return await _decode_stream(response, publish, sensitive)
+                    except ModelFailure as exc:
+                        exc.http_status = status
+                        exc.detail = f"SSE 流内错误\n{exc.detail}" if exc.detail else "SSE 流内错误"
+                        upstream("openai_compatible", "chat_stream", response, error=exc, detail=exc.detail,
+                                 secrets=sensitive)
+                        raise
                 limit = MAX_RESPONSE_BYTES if successful else MAX_ERROR_BYTES
                 try:
                     async for chunk in response.aiter_bytes(chunk_size=8192):
                         response_body.extend(chunk)
                         if len(response_body) > limit:
                             if successful:
-                                raise ModelFailure("llm_context_limit")
+                                raise ModelFailure("llm_context_limit", http_status=status)
                             response_body.clear()
                             break
-                except httpx.RequestError:
+                except httpx.RequestError as exc:
                     if successful:
                         raise
-                return _decode(status, bytes(response_body), api_key, instructions, data, publish)
+                    upstream("openai_compatible", "chat_body_read", response, error=exc, secrets=sensitive)
+                try:
+                    return _decode(status, bytes(response_body), sensitive, publish)
+                except ModelFailure as exc:
+                    exc.http_status = status
+                    upstream("openai_compatible", "chat_completions", response, error=exc,
+                             detail=exc.detail if not successful or len(response_body) <= MAX_ERROR_BYTES else None,
+                             size=len(response_body) or None, secrets=sensitive)
+                    raise
         except httpx.ConnectTimeout as exc:
-            raise _transport_failure(exc, "llm_connect_timeout") from None
+            protect(exc, secrets=sensitive)
+            raise _transport_failure(exc, "llm_connect_timeout", http_status=status) from None
         except httpx.ConnectError as exc:
-            raise _transport_failure(exc, "llm_network") from None
-        except (TimeoutError, httpx.TimeoutException):
-            raise ModelFailure("llm_timeout") from None
+            protect(exc, secrets=sensitive)
+            raise _transport_failure(exc, "llm_network", http_status=status) from None
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            protect(exc, secrets=sensitive)
+            raise _transport_failure(exc, "llm_timeout", http_status=status) from None
         except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
-            raise _transport_failure(exc, "llm_connection_interrupted") from None
-        except httpx.DecodingError:
-            raise ModelFailure("llm_invalid_response") from None
+            protect(exc, secrets=sensitive)
+            raise _transport_failure(exc, "llm_connection_interrupted", http_status=status) from None
+        except httpx.DecodingError as exc:
+            protect(exc, private=True)
+            raise ModelFailure("llm_invalid_response", http_status=status) from None
         except httpx.RequestError as exc:
-            raise _transport_failure(exc, "llm_network") from None
-        except httpx.InvalidURL:
+            protect(exc, secrets=sensitive)
+            raise _transport_failure(exc, "llm_network", http_status=status) from None
+        except httpx.InvalidURL as exc:
+            protect(exc, private=True)
             raise ModelFailure("llm_request_rejected") from None
 
 

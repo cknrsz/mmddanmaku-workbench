@@ -7,6 +7,7 @@ from random import uniform
 from typing import Literal
 from uuid import UUID, uuid4
 
+from danmaku.application.classification.reuse import find_reusable_analysis
 from danmaku.application.classification.settings import require_config
 from danmaku.application.download.normalize import normalize
 from danmaku.domain.analysis import ANALYSIS_STOPPED, PROMPT_VERSION, AnalysisInput, AnalysisOutput
@@ -14,20 +15,26 @@ from danmaku.domain.inputs import SEGMENT_MS, Snapshot, SourceBatch, VideoPart, 
 from danmaku.application.pagination import decode_cursor, encode_cursor, valid_creation_cursor
 from danmaku.application.ports import Repository, UnitOfWork
 from danmaku.application.projects import require_project
+from danmaku.application.sending.publication_plan import (
+    PublicationRecovery, publication_for_send, require_send_reconfirmation,
+)
 from danmaku.application.sending.service import FAILED_REVIEW, UNKNOWN, Sending, awaiting_failure_decision
 from danmaku.application.tasks.state import advance, require_task
 from danmaku.domain.sending import BilibiliAccount, BilibiliAccountRole, SendResult, SendWork
 from danmaku.domain.workbench import (
-    AnalysisCheckpoint, ClassifyCreate, DownloadCheckpoint, ErrorInfo, Page, Principal, SendAccountProgress,
+    AnalysisCheckpoint, ClassifyCreate, DownloadCheckpoint, DownloadSource, ErrorInfo, Page, Principal, SendAccountProgress,
     SendCheckpoint, SendCreate,
     Task, TaskCommand, TaskProgress,
-    TaskCreate, TaskKind, TaskRecord, TaskState, TERMINAL_STATES, WorkbenchError,
+    TaskCreate, TaskKind, TaskRecord, TaskState, TaskView, TERMINAL_STATES, WorkbenchError,
 )
 
 MOCK_BATCHES = 10
 ITEMS_PER_BATCH = 5
 MAX_ATTEMPTS = 4
-CREDENTIAL_BLOCKS = {"llm_credential_missing", "llm_credential_rejected"}
+CREDENTIAL_BLOCKS = {
+    "llm_credential_missing", "llm_credential_rejected", "chatgpt_reconnect", "chatgpt_token_rejected",
+    "chatgpt_usage_limit",
+}
 INTERRUPTED = ErrorInfo(code="interrupted", message="服务中断，恢复后从已保存进度继续")
 BatchResult = SourceBatch | AnalysisOutput | SendResult | None
 BatchWork = TaskRecord | SendWork
@@ -53,23 +60,29 @@ class Tasks:
         self, database: UnitOfWork, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         *, mock_part: Callable[[str, int], VideoPart] | None = None,
         has_saved_credential: Callable[[BilibiliAccount], bool] | None = None,
+        primary_logout_in_progress: Callable[[str], bool] | None = None,
     ):
         self.database = database
         self.clock = clock
         self.sending = Sending(database, clock, mock_part, has_saved_credential=has_saved_credential)
+        self.primary_logout_in_progress = primary_logout_in_progress
 
-    def create(self, actor: Principal, project_id: str, key: str, command: TaskCommand) -> Task:
-        if isinstance(command, SendCreate) and command.mode != "live":
-            raise WorkbenchError(422, "send_mode_removed", "当前仅支持真实投递")
+    def create(
+        self, actor: Principal, project_id: str, key: str, command: TaskCommand,
+        *, recovery: PublicationRecovery | None = None,
+    ) -> Task:
         with self.database(write=True) as repository:
             project = require_project(repository, actor, project_id)
             existing = repository.by_key(actor.id, project_id, key)
             if existing:
-                if existing.inputs != command:
+                if existing.inputs != command or (
+                    isinstance(command, SendCreate) and not self._same_send_confirmation(repository, existing, command)
+                ):
                     raise WorkbenchError(409, "idempotency_conflict", "幂等键已用于其他请求")
                 return existing.task
             task_id = uuid4().hex
             run = None
+            reused_results = None
             send_batch = None
             publication = None
             skipped = failed = 0
@@ -79,44 +92,25 @@ class Tasks:
                     raise WorkbenchError(404, "snapshot_not_found", "找不到弹幕快照")
                 if snapshot.state != "complete":
                     raise WorkbenchError(409, "snapshot_incomplete", "弹幕快照尚未完成")
-                chinese = command.subtitle_version_id
-                japanese = command.japanese_subtitle_version_id
-                if not command.skip_analysis and chinese is None and japanese is None:
-                    raise WorkbenchError(422, "subtitle_required", "请至少选择一份中文或日语字幕")
-                if chinese is not None and chinese == japanese:
-                    raise WorkbenchError(422, "subtitle_versions_match", "请选择不同的日语原文和中文字幕")
-                for version_id in (chinese, japanese):
-                    if version_id is None:
-                        continue
-                    subtitle = repository.subtitle(project_id, version_id)
-                    if subtitle is None:
-                        raise WorkbenchError(404, "subtitle_not_found", "找不到字幕版本")
-                    if not command.skip_analysis and not subtitle.cue_count:
-                        raise WorkbenchError(422, "subtitle_empty", "所选字幕需要包含对白")
-                if repository.has_active_project_tasks(project_id, "classify"):
-                    raise WorkbenchError(409, "analysis_active", "当前项目已有分析任务正在处理")
-                config, prompt_version, strategy = None, None, "skipped"
-                if not command.skip_analysis:
-                    assert command.llm_config_version is not None
-                    config = require_config(repository, actor.id, command.llm_config_version)
-                    if command.reasoning_effort is not None:
-                        if not config.supports_reasoning_effort:
-                            raise WorkbenchError(422, "reasoning_effort_unsupported", "当前模型配置无法设置思考强度")
-                        config = config.model_copy(update={"reasoning_effort": command.reasoning_effort})
-                    prompt_version = PROMPT_VERSION
-                    strategy = "bilingual" if chinese and japanese else "single_subtitle"
-                run = AnalysisInput(
-                    id=task_id, project_id=project_id, snapshot_id=snapshot.id,
-                    subtitle_version_id=chinese, japanese_subtitle_version_id=japanese,
-                    config=config, prompt_version=prompt_version, strategy=strategy,
+                if command.reuse_run_id is None:
+                    run = self._prepare_analysis(repository, actor, project_id, task_id, snapshot, command)
+                else:
+                    run, reused_results = self._prepare_reused_analysis(
+                        repository, actor, project_id, task_id, snapshot, command.reuse_run_id,
+                    )
+                checkpoint = AnalysisCheckpoint(
+                    run_id=task_id, analysis_skipped=command.skip_analysis, analysis_reused=reused_results is not None,
+                    completed_batches=int(reused_results is not None),
                 )
-                checkpoint = AnalysisCheckpoint(run_id=task_id, analysis_skipped=command.skip_analysis)
                 total = snapshot.item_count
             elif isinstance(command, SendCreate):
-                send_batch, deliveries = self.sending.prepare(repository, actor, project_id, task_id, command)
-                publication = repository.publication(project_id)
-                if publication is not None and publication.account_id != send_batch.account_id:
-                    raise WorkbenchError(409, "bilibili_account_changed", "请切回创建预装项目时使用的主账号")
+                if command.replaces is not None:
+                    prior = require_send_reconfirmation(repository, actor, command.replaces)
+                    if prior.task.project_id != project_id or repository.send_batch(prior.task.id).run_id != command.run_id:
+                        raise WorkbenchError(409, "publication_queue_changed", "原批次与当前投递预览不符")
+                    self.sending.withdraw(repository, prior)
+                publication = publication_for_send(repository, project_id, recovery)
+                send_batch, deliveries = self.sending.prepare(repository, actor, project_id, task_id, command, publication)
                 roles = {row.item.account_role for row in deliveries if row.status == "pending"}
                 checkpoint = SendCheckpoint(batch_id=task_id, publication="pending" if publication else None, accounts={
                     role: SendAccountProgress(state="ready" if role in roles else "finished")
@@ -134,11 +128,15 @@ class Tasks:
             source_page = project.source_page or project.target_page
             if isinstance(command, TaskCreate) and command.source_bvid is not None and command.source_page is not None:
                 source_bvid, source_page = command.source_bvid, command.source_page
-            review_only = run is not None and run.strategy == "skipped"
+            if isinstance(command, TaskCreate) and command.mode == "bilibili":
+                source = (DownloadSource(source_cid=command.source_cid) if command.source_cid is not None
+                          else DownloadSource(source_bvid=source_bvid, source_page=source_page))
+                checkpoint = DownloadCheckpoint(source=source)
+            immediate = run is not None and (run.strategy == "skipped" or reused_results is not None)
             task = Task(
                 id=task_id, project_id=project.id, creation_order=0, kind=command.kind, version=1,
-                state="succeeded" if review_only else "queued",
-                progress=TaskProgress(total=total, done=(total or 0) if review_only else skipped + failed,
+                state="succeeded" if immediate else "queued",
+                progress=TaskProgress(total=total, done=(total or 0) if immediate else skipped + failed,
                                       skipped=skipped, failed=failed),
                 checkpoint=checkpoint,
             )
@@ -147,20 +145,110 @@ class Tasks:
                 source_bvid=source_bvid, source_page=source_page,
             ))
             if run is not None:
-                repository.add_run(run)
                 assert isinstance(command, ClassifyCreate)
-                workflow = repository.workflow(project_id) or Workflow()
-                repository.save_workflow(project_id, Workflow(
-                    snapshot_id=run.snapshot_id, chinese_subtitle_id=run.subtitle_version_id,
-                    japanese_subtitle_id=run.japanese_subtitle_version_id, analysis_id=run.id,
-                    reasoning_effort=(command.reasoning_effort if run.config and run.config.supports_reasoning_effort
-                                      else workflow.reasoning_effort),
-                ))
+                self._save_created_analysis(repository, project_id, run, command, reused_results)
             if send_batch is not None:
                 repository.add_send_batch(send_batch, deliveries)
                 if publication is not None:
                     repository.save_publication(replace(publication, task_id=task.id))
             return task
+
+    @staticmethod
+    def _same_send_confirmation(repository: Repository, existing: TaskRecord, command: SendCreate) -> bool:
+        explicit = command.confirmation.explicit_secondary
+        if existing.secondary_confirmation_explicit is not None:
+            return explicit == existing.secondary_confirmation_explicit
+        assert isinstance(existing.inputs, SendCreate)
+        saved = existing.inputs.confirmation
+        if saved.secondary_account_id is not None or saved.secondary_level is not None:
+            return explicit
+        if not explicit:
+            return True
+        # Legacy rows serialized omitted secondary fields as null. The creation event is
+        # immutable, while subsequent dual-account upgrades can change the batch accounts.
+        initial = repository.events(existing.task.id, 0, 1)
+        return bool(initial and initial[0].version == 1 and isinstance(initial[0].checkpoint, SendCheckpoint)
+                    and "secondary" not in initial[0].checkpoint.accounts)
+
+    def _prepare_reused_analysis(
+        self, repository: Repository, actor: Principal, project_id: str, task_id: str, snapshot: Snapshot,
+        reuse_run_id: str,
+    ) -> tuple[AnalysisInput, list[dict]]:
+        self._require_analysis_slot(repository, project_id)
+        reuse = find_reusable_analysis(repository, actor.id, snapshot, reuse_run_id)
+        if reuse is None:
+            raise WorkbenchError(409, "analysis_reuse_unavailable", "该分析结果已不可复用，请刷新后重试")
+        source = reuse.run
+        run = source.model_copy(update={
+            "id": task_id, "project_id": project_id, "snapshot_id": snapshot.id,
+            "subtitle_version_id": repository.copy_subtitle(
+                source.project_id, project_id, source.subtitle_version_id,
+            ),
+            "japanese_subtitle_version_id": repository.copy_subtitle(
+                source.project_id, project_id, source.japanese_subtitle_version_id,
+            ),
+            "reused_from_run_id": source.id,
+        })
+        return run, reuse.classifications
+
+    @staticmethod
+    def _save_created_analysis(
+        repository: Repository, project_id: str, run: AnalysisInput, command: ClassifyCreate,
+        reused_results: list[dict] | None,
+    ) -> None:
+        repository.add_run(run)
+        if reused_results is not None:
+            repository.copy_classifications(run, reused_results)
+        workflow = repository.workflow(project_id) or Workflow()
+        repository.save_workflow(project_id, Workflow(
+            snapshot_id=run.snapshot_id, chinese_subtitle_id=run.subtitle_version_id,
+            japanese_subtitle_id=run.japanese_subtitle_version_id, analysis_id=run.id,
+            # Compatibility for clients that still use the deprecated project override.
+            reasoning_effort=(command.reasoning_effort if reused_results is None and run.config
+                              and run.config.supports_reasoning_effort else workflow.reasoning_effort),
+        ))
+
+    @staticmethod
+    def _require_analysis_slot(repository: Repository, project_id: str) -> None:
+        if repository.has_active_project_tasks(project_id, "classify"):
+            raise WorkbenchError(409, "analysis_active", "当前项目已有分析任务正在处理")
+
+    @staticmethod
+    def _prepare_analysis(
+        repository: Repository, actor: Principal, project_id: str, task_id: str, snapshot: Snapshot,
+        command: ClassifyCreate,
+    ) -> AnalysisInput:
+        chinese = command.subtitle_version_id
+        japanese = command.japanese_subtitle_version_id
+        if not command.skip_analysis and chinese is None and japanese is None:
+            raise WorkbenchError(422, "subtitle_required", "请至少选择一份中文或日语字幕")
+        if chinese is not None and chinese == japanese:
+            raise WorkbenchError(422, "subtitle_versions_match", "请选择不同的日语原文和中文字幕")
+        for version_id in (chinese, japanese):
+            if version_id is None:
+                continue
+            subtitle = repository.subtitle(project_id, version_id)
+            if subtitle is None:
+                raise WorkbenchError(404, "subtitle_not_found", "找不到字幕版本")
+            if not command.skip_analysis and not subtitle.cue_count:
+                raise WorkbenchError(422, "subtitle_empty", "所选字幕需要包含对白")
+        Tasks._require_analysis_slot(repository, project_id)
+        config, prompt_version, strategy = None, None, "skipped"
+        if not command.skip_analysis:
+            assert command.llm_config_version is not None
+            config = require_config(repository, actor.id, command.llm_config_version)
+            # Compatibility for clients that still send the deprecated task override.
+            if command.reasoning_effort is not None:
+                if not config.supports_reasoning_effort:
+                    raise WorkbenchError(422, "reasoning_effort_unsupported", "当前模型配置无法设置思考强度")
+                config = config.model_copy(update={"reasoning_effort": command.reasoning_effort})
+            prompt_version = PROMPT_VERSION
+            strategy = "bilingual" if chinese and japanese else "single_subtitle"
+        return AnalysisInput(
+            id=task_id, project_id=project_id, snapshot_id=snapshot.id,
+            subtitle_version_id=chinese, japanese_subtitle_version_id=japanese,
+            config=config, prompt_version=prompt_version, strategy=strategy,
+        )
 
     def get(self, actor: Principal, task_id: str) -> Task:
         with self.database() as repository:
@@ -182,20 +270,22 @@ class Tasks:
             if task.state in {"running", "pausing", "cancelling"}:
                 raise WorkbenchError(409, "task_active", "请先暂停任务，或等待任务结束后再删除")
             if repository.task_in_use(task):
-                message = ("请先删除引用此快照的分析任务" if task.kind == "download"
+                message = ("请先删除引用此快照的拉取记录或分析任务" if task.kind == "download"
                            else "请先删除引用此分析结果的投递任务")
                 raise WorkbenchError(409, "task_in_use", message)
             repository.delete_task(task)
 
     def list(
         self, actor: Principal, project_id: str, cursor: str | None, limit: int,
-        state: TaskState | None, kind: str | None,
+        state: TaskState | None, kind: str | None, view: TaskView | None = None,
     ) -> Page[Task]:
         scope = ["tasks-by-creation", actor.id, project_id, state or "", kind or ""]
+        if view is not None:
+            scope.append(view)
         with self.database() as repository:
             require_project(repository, actor, project_id)
             after = decode_cursor(scope, cursor, valid_id=_valid_task_cursor)
-            tasks = repository.tasks(project_id, after, limit + 1, state, kind)
+            tasks = repository.tasks(project_id, after, limit + 1, state, kind, view)
         next_cursor = encode_cursor(scope, str(tasks[limit - 1].creation_order)) if len(tasks) > limit else None
         return Page(items=tasks[:limit], next_cursor=next_cursor)
 
@@ -208,6 +298,8 @@ class Tasks:
             if action == "pause" and state in {"pausing", "paused"}:
                 return record.task
             if action == "resume" and (state == "queued" or (state == "backoff" and record.task.kind == "send")):
+                if self.sending.waiting_for_publication_receipt(record.task):
+                    raise WorkbenchError(409, UNKNOWN.code, UNKNOWN.message)
                 return record.task
             if record.task.version != expected_version:
                 raise WorkbenchError(409, "version_conflict", "任务版本已更新")
@@ -233,7 +325,8 @@ class Tasks:
         return [
             (record, before_pause)
             for record, before_pause in repository.paused_sends_with_history(actor.id, INTERRUPTED.code)
-            if before_pause.state in {"queued", "running", "backoff"}
+            if (before_pause.state in {"queued", "running", "backoff"}
+                and not Sending.waiting_for_publication_receipt(record.task))
         ]
 
     def interrupted_send_count(self, actor: Principal) -> int:
@@ -277,10 +370,10 @@ class Tasks:
 
     def recover(self) -> None:
         with self.database(write=True) as repository:
-            for record in repository.retired_send_tasks():
-                advance(repository, record, state="failed", next_attempt_at=None, error=ErrorInfo(
-                    code="send_mode_removed", message="模拟投递已停用，任务记录已保留",
-                ))
+            legacy_receipts = repository.legacy_publication_receipts()
+            for record, delivery_id, _ in legacy_receipts:
+                if delivery_id is None:
+                    self.sending.restore_legacy_publication_checkpoint(repository, record, None, error=record.task.error)
             send_owners = set()
             for record in repository.interrupted():
                 if record.task.kind == "send":
@@ -302,31 +395,33 @@ class Tasks:
                 if record.task.kind == "classify":
                     error = error.model_copy(update={"message": "服务中断，恢复后会重新请求完整分析"})
                 advance(repository, record, state="paused", error=record.task.error if record.terminal_batch_error else error)
+            for previous, delivery_id, was_pausing in legacy_receipts:
+                if delivery_id is None:
+                    continue
+                record = repository.task(previous.task.id)
+                if record is None or record.task.state != "paused":
+                    continue
+                error = record.task.error
+                if error and error.code in {UNKNOWN.code, INTERRUPTED.code}:
+                    error = None if was_pausing else UNKNOWN
+                self.sending.restore_legacy_publication_checkpoint(repository, record, delivery_id, error=error)
             for owner_id in send_owners:
                 self.sending.apply_queue_upgrades(repository, owner_id)
 
-    def _due(self, repository: Repository, sending: bool, kind: TaskKind | None) -> TaskRecord | None:
-        now = self.clock()
-        record = repository.due(now, sending=sending, ignore_deadline=sending, kind=kind)
-        return record if record is None or not sending or self._send_due(repository, record) else None
-
-    def claim(self, sending: bool = False, kind: TaskKind | None = None) -> TaskRecord | None:
+    def claim(self, kind: TaskKind | None = None) -> TaskRecord | None:
         # Idle polling shares a read lock. Recheck after acquiring the write lock.
         with self.database() as repository:
-            if self._due(repository, sending, kind) is None:
+            if repository.due(self.clock(), kind=kind) is None:
                 return None
         with self.database(write=True) as repository:
-            record = self._due(repository, sending, kind)
+            record = repository.due(self.clock(), kind=kind)
             if record is None:
                 return None
-            if record.task.state == "backoff" and not sending:
+            if record.task.state == "backoff":
                 advance(repository, record, state="queued", next_attempt_at=None)
                 return None
-            if sending:
-                self._claim_send(repository, record)
-            else:
-                error = record.task.error if record.terminal_batch_error else None
-                advance(repository, record, state="running", next_attempt_at=None, error=error)
+            error = record.task.error if record.terminal_batch_error else None
+            advance(repository, record, state="running", next_attempt_at=None, error=error)
             return record
 
     def next_send_work(self, active: tuple[SendWork, ...]) -> SendWork | None:
@@ -335,6 +430,10 @@ class Tasks:
             if not queue or queue[0].task.state in {"paused", "cancelling"}:
                 return None
             head = queue[0]
+            if not self._send_account_available(repository, head.created_by):
+                return None
+            if self.sending.waiting_for_publication_receipt(head.task):
+                return None
             checkpoint = head.task.checkpoint
             assert isinstance(checkpoint, SendCheckpoint)
             active_here = any(work.task_id == head.task.id for work in active)
@@ -361,15 +460,21 @@ class Tasks:
             if not queue:
                 return None
             head = queue[0]
+            if not self._send_account_available(repository, head.created_by):
+                return None
             if head.task.state == "pausing" and not repository.count_deliveries(head.task.id, "in_flight"):
                 advance(repository, head, state="paused")
                 return None
             if head.task.state not in {"queued", "running", "backoff"}:
                 return None
+            if self.sending.waiting_for_publication_receipt(head.task):
+                return None
             # A settlement may have committed while its worker is still returning the receipt.
             if head.task.state != "running" and any(work.task_id == head.task.id for work in active):
                 return None
             batch = repository.send_batch(head.task.id)
+            if self.sending.pause_unverified_uploader_batch(repository, head, batch):
+                return None
             idle = (self.sending.idle_dual_role(repository, head, batch)
                     if head.task.state in {"running", "backoff"} else None)
             if head.task.state == "queued" and self._send_due(repository, head):
@@ -389,6 +494,10 @@ class Tasks:
             if len(queue) == 2 and idle is not None and head.task.state in {"running", "backoff"}:
                 return self._start_send_ahead(repository, head, queue[1], idle, batch.accounts()[idle], active)
             return None
+
+    def _send_account_available(self, repository: Repository, owner_id: str) -> bool:
+        return (not (self.primary_logout_in_progress and self.primary_logout_in_progress(owner_id))
+                and repository.bilibili_account(owner_id) is not None)
 
     def _send_due(self, repository: Repository, record: TaskRecord) -> bool:
         deadline = record.task.next_attempt_at
@@ -415,12 +524,14 @@ class Tasks:
                 or any(work.account_id == account_id for work in active)):
             return None
         batch = repository.send_batch(task.id)
-        if batch.mode != "live" or batch.accounts().get(role) != account_id:
+        if batch.accounts().get(role) != account_id:
             return None
         if role == "secondary" and (checkpoint.primary_only or self.sending.needs_primary_fallback(repository, following)):
             return None
         cooldown = repository.live_cooldown(account_id)
         if cooldown is not None and cooldown.deadline > self.clock():
+            return None
+        if self.sending.pause_unverified_uploader_batch(repository, following, batch):
             return None
         return self.sending.start(repository, following, only_role=role, active=active)
 
@@ -493,6 +604,35 @@ class Tasks:
                 progress=record.task.progress.model_copy(update={"done": completed * ITEMS_PER_BATCH}),
             )
 
+    def recover_settlement(self, claimed: BatchWork, result: BatchResult) -> Task | None:
+        with self.database(write=True) as repository:
+            task_id = claimed.task_id if isinstance(claimed, SendWork) else claimed.task.id
+            record = repository.task(task_id)
+            if record is None:
+                return None
+            task = record.task
+            if isinstance(claimed, SendWork):
+                delivery = repository.delivery(task_id, claimed.delivery_id)
+                if delivery is None or delivery.status != "in_flight":
+                    return task
+                if delivery.attempts[-1].number != claimed.attempt:
+                    return task
+                send_result = result if isinstance(result, SendResult) else None
+                if send_result is not None and send_result.outcome == "limited":
+                    self.sending.preserve_rate_limit_wait(repository, record.created_by, claimed, delivery, send_result)
+                if send_result is None or send_result.outcome not in {"deferred", "not_sent"}:
+                    send_result = SendResult(
+                        outcome="unknown", post_attempted=send_result is None or send_result.post_attempted,
+                    )
+                self.sending.settle(repository, record, claimed, send_result)
+                self.sending.apply_queue_upgrades(repository, record.created_by, record)
+                return record.task
+            if task.state not in {"running", "pausing"} or task.checkpoint != claimed.task.checkpoint:
+                return task
+            return advance(repository, record, state="paused", next_attempt_at=None, error=ErrorInfo(
+                code="task_settlement_failed", message="任务进度保存失败，可从上次保存的位置继续", retryable=True,
+            ))
+
     def _save_download(self, repository: Repository, record: TaskRecord, result: SourceBatch) -> Task:
         task = record.task
         snapshot = repository.snapshot(task.project_id, task.id)
@@ -502,6 +642,7 @@ class Tasks:
                 range_kind="synthetic" if record.inputs.mode == "mock" else "current_segments",
             )
             repository.save_snapshot(snapshot)
+        source_snapshot_id = None
         assert result.part == snapshot.part and result.segment_count == snapshot.segment_count
         if result.segment is not None:
             assert result.segment == snapshot.completed_segments < snapshot.segment_count
@@ -512,19 +653,26 @@ class Tasks:
             snapshot.covered_until_ms = coverage if duration is None else min(duration, coverage)
             if snapshot.completed_segments == snapshot.segment_count:
                 snapshot.state = "complete"
-                snapshot.sequence = repository.next_snapshot_sequence(task.project_id)
-            repository.save_snapshot(snapshot)
             if snapshot.state == "complete" and snapshot.mode == "bilibili":
-                repository.add_repost_notice(snapshot.id)
+                source_snapshot_id = repository.finish_source_pull(
+                    snapshot, task.project_id, record.created_by, self.clock(),
+                )
+            else:
+                if snapshot.state == "complete":
+                    snapshot.sequence = repository.next_snapshot_sequence(task.project_id)
+                    snapshot.content_hash = repository.snapshot_content_hash(snapshot.id)
+                repository.save_snapshot(snapshot)
         record.attempts = 0
         state: TaskState = "running"
-        if task.state == "pausing":
-            state = "paused"
-        elif snapshot.state == "complete":
+        if snapshot.state == "complete":
             state = "succeeded"
+        elif task.state == "pausing":
+            state = "paused"
         updated = advance(
             repository, record, state=state, error=None,
-            checkpoint=DownloadCheckpoint(completed_batches=snapshot.completed_segments),
+            checkpoint=task.checkpoint.model_copy(update={
+                "completed_batches": snapshot.completed_segments, "source_snapshot_id": source_snapshot_id,
+            }),
             progress=TaskProgress(done=snapshot.item_count, total=(
                 snapshot.item_count if snapshot.state == "complete" else task.progress.total
             )),
@@ -550,6 +698,9 @@ class Tasks:
     def _settle_failure(self, repository: Repository, record: TaskRecord, failure: BatchError) -> Task:
         if failure.info.code in CREDENTIAL_BLOCKS:
             return advance(repository, record, state="paused", error=failure.info)
+        if record.task.kind == "classify":
+            error = failure.info.model_copy(update={"retryable": False})
+            return advance(repository, record, state="failed", error=error, next_attempt_at=None)
         record.attempts += 1
         if not failure.info.retryable or record.attempts >= MAX_ATTEMPTS:
             error = failure.info.model_copy(update={"retryable": False})

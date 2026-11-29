@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError, BilibiliSettings, createSend, getBilibiliSettings, getSendPreview, SendItem,
-  SendPreview as Preview, Task,
+  SendPreview as Preview, SendReplacement, Task,
 } from "../api/workbench";
 import { useQuestion } from "../components/QuestionDialog";
 import { formatDuration } from "../formatDuration";
@@ -22,10 +22,16 @@ export function SendAttributes({ item, accountRole = item.account_role }: {
   </span>;
 }
 
-export function SendPreview({ projectId, runId, revision, csrf, sendInQueue, publishAt, onSendConflict, onCreated, onUnauthorized, onStale }: {
+export function SendPreview({
+  projectId, runId, revision, reviewConfirmation, csrf, sendInQueue, publishAt, replaces,
+  onSendConflict, onCreated, onUnauthorized, onStale, onReplacementConflict,
+}: {
   projectId: string; runId: string; revision: number; csrf: string;
+  reviewConfirmation: string | null;
   sendInQueue: boolean; onSendConflict: () => void;
   publishAt?: number | null;
+  replaces?: SendReplacement;
+  onReplacementConflict: () => void;
   onCreated: (task: Task) => void; onUnauthorized: () => void; onStale: () => void;
 }) {
   const { confirm } = useQuestion();
@@ -34,7 +40,10 @@ export function SendPreview({ projectId, runId, revision, csrf, sendInQueue, pub
   const [confirmed, setConfirmed] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [settingsError, setSettingsError] = useState("");
+  const [settingsLoading, setSettingsLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
+  const [settingsRefresh, setSettingsRefresh] = useState(0);
   const mounted = useRef(false);
 
   useEffect(() => {
@@ -47,7 +56,7 @@ export function SendPreview({ projectId, runId, revision, csrf, sendInQueue, pub
     let pageCursor: string | undefined;
     async function loadPreview() {
       const first = await getSendPreview(projectId, runId, undefined, controller.signal);
-      if (first.revision !== revision) return first;
+      if (first.revision !== revision || first.review_confirmation !== reviewConfirmation) return first;
 
       const items = [...first.items];
       let nextCursor = first.next_cursor;
@@ -68,30 +77,50 @@ export function SendPreview({ projectId, runId, revision, csrf, sendInQueue, pub
       else setError(error instanceof Error ? error.message : "读取投递预览失败");
     });
     return () => controller.abort();
-  }, [projectId, runId, revision, refresh, onUnauthorized]);
+  }, [projectId, runId, revision, reviewConfirmation, refresh, onUnauthorized]);
 
   useEffect(() => {
     const controller = new AbortController();
+    setSettingsLoading(true);
+    setSettingsError("");
     getBilibiliSettings(controller.signal).then((result) => {
-      if (!controller.signal.aborted) setSettings(result);
+      if (!controller.signal.aborted) {
+        setSettings(result);
+        setSettingsLoading(false);
+      }
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
+      setSettingsLoading(false);
       if (error instanceof ApiError && error.status === 401) onUnauthorized();
-      else setError(error instanceof Error ? error.message : "读取 B 站账号设置失败");
+      else setSettingsError(error instanceof Error ? error.message : "读取 B 站账号设置失败");
     });
     return () => controller.abort();
-  }, [refresh, onUnauthorized]);
+  }, [settingsRefresh, onUnauthorized]);
 
   const accountId = settings?.configured ? settings.account_id : null;
-  const canSubmit = !sendInQueue && !!preview && preview.revision === revision &&
-    !!preview.selected_count && !preview.outside_count && preview.live_target && !!accountId && confirmed;
+  const reviewCurrent = !!reviewConfirmation && !!preview && preview.revision === revision &&
+    preview.review_confirmation === reviewConfirmation;
+  const canSubmit = !sendInQueue && reviewCurrent && !!preview &&
+    !!preview.selected_count && !preview.outside_count && !preview.uploader_owner_unknown
+    && preview.live_target && !!accountId && confirmed;
 
   useEffect(() => {
     if (sendInQueue) setConfirmed(false);
   }, [sendInQueue]);
 
+  function reload() {
+    setPreview(undefined);
+    setSettings(undefined);
+    setSettingsLoading(true);
+    setConfirmed(false);
+    setError("");
+    setSettingsError("");
+    setRefresh((value) => value + 1);
+    setSettingsRefresh((value) => value + 1);
+  }
+
   async function submit(primaryOnly: boolean) {
-    if (!canSubmit || !preview || !accountId || pending) return;
+    if (!canSubmit || !preview || !reviewConfirmation || !accountId || pending) return;
     if (preview.duration_mismatch_message && !await confirm({
       title: "是否继续真实投递？", message: preview.duration_mismatch_message, confirmLabel: "继续投递",
     })) return;
@@ -100,16 +129,18 @@ export function SendPreview({ projectId, runId, revision, csrf, sendInQueue, pub
       secondary_account_id: primaryOnly ? null : preview.secondary_account_id ?? null,
       secondary_level: primaryOnly ? null : preview.secondary_level ?? null,
       ...(primaryOnly ? { primary_only: true } : {}),
+      ...(preview.uploader_skip_count ? { skip_uploader_comments: true } : {}),
+      ...(preview.preload_uses_saved_time ? { allow_saved_publication_time: true } : {}),
     };
     setPending(true);
     setError("");
     const accountKey = primaryOnly ? `${accountId}:primary-only` : confirmation.secondary_account_id
       ? `${accountId}:${confirmation.secondary_account_id}:${confirmation.secondary_level}` : accountId;
-    const storageKey = `danmaku:send:${projectId}:${runId}:${revision}:live:${accountKey}`;
+    const storageKey = `danmaku:send:${projectId}:${runId}:${revision}:${reviewConfirmation}:live:${accountKey}`;
     try {
       const key = sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
       sessionStorage.setItem(storageKey, key);
-      const task = await createSend(projectId, runId, revision, key, csrf, confirmation);
+      const task = await createSend(projectId, runId, revision, reviewConfirmation, key, csrf, confirmation, replaces);
       sessionStorage.removeItem(storageKey);
       if (mounted.current) onCreated(task);
     } catch (error) {
@@ -118,20 +149,23 @@ export function SendPreview({ projectId, runId, revision, csrf, sendInQueue, pub
         sessionStorage.removeItem(storageKey);
         setConfirmed(false);
         if (mounted.current) onSendConflict();
-      } else if (error instanceof ApiError && error.code === "revision_conflict") {
+      } else if (error instanceof ApiError && ["revision_conflict", "review_confirmation_changed"].includes(error.code ?? "")) {
         sessionStorage.removeItem(storageKey);
         onStale();
+      } else if (error instanceof ApiError && error.code === "publication_queue_changed" && replaces) {
+        sessionStorage.removeItem(storageKey);
+        if (mounted.current) onReplacementConflict();
       } else if (error instanceof ApiError && error.code === "target_confirmation_mismatch") {
         setError("目标分 P 与投递记录不符，请刷新页面后重新确认。");
       } else {
-        setError(error instanceof Error ? error.message : "创建投递失败");
-        if (error instanceof ApiError && ["bilibili_account_changed", "send_accounts_changed"].includes(error.code ?? "")) {
+        if (error instanceof ApiError && [
+          "bilibili_account_changed", "send_accounts_changed", "send_publication_confirmation_changed",
+          "send_uploader_confirmation_changed", "send_uploader_owner_unknown",
+        ].includes(error.code ?? "")) {
           sessionStorage.removeItem(storageKey);
-          setPreview(undefined);
-          setSettings(undefined);
-          setConfirmed(false);
-          setRefresh((value) => value + 1);
+          reload();
         }
+        setError(error instanceof Error ? error.message : "创建投递失败");
       }
     } finally {
       setPending(false);
@@ -171,18 +205,40 @@ export function SendPreview({ projectId, runId, revision, csrf, sendInQueue, pub
         </li>)}
       </ul>}
       <div className="w-full shrink-0 space-y-2">
-        {preview.revision !== revision && <p role="alert" className="text-warning">审核版本已更新，请重新核对。
+        {!reviewCurrent && <p role="alert" className="text-warning">审核确认已过期，请重新核对。
           <button className="secondary ml-2" onClick={onStale}>刷新审核</button>
         </p>}
         {!preview.live_target && <p>真实投递需要已解析的 B 站目标分 P。</p>}
+        {preview.uploader_owner_unknown && <p role="alert" className="text-warning">
+          暂时无法核实稿件所有者。请重查归属或返回审核取消勾选 UP 主弹幕。
+          <button type="button" className="secondary ml-2" disabled={pending} onClick={reload}>重查归属</button>
+          <button type="button" className="secondary ml-2" disabled={pending} onClick={onStale}>返回审核</button>
+        </p>}
+        {settingsError && <p role="alert" className="text-danger">{settingsError}
+          <button type="button" className="secondary ml-2" disabled={pending} onClick={() => {
+            setSettings(undefined);
+            setSettingsLoading(true);
+            setSettingsError("");
+            setConfirmed(false);
+            setSettingsRefresh((value) => value + 1);
+          }}>重试读取账号设置</button>
+        </p>}
         {sendInQueue ? <p role="status" className="text-warning">投递任务正在进行，请先取消该投递</p>
           : preview.live_target && (accountId ? <label className="flex items-start gap-2">
           <input type="checkbox" checked={confirmed} disabled={pending} onChange={(event) => setConfirmed(event.currentTarget.checked)} />
           <span>我确认使用 UID {accountId}
             {preview.secondary_account_id && ` 和次账号 UID ${preview.secondary_account_id}`}
             {" "}向 {preview.target.bvid} P{preview.target.page} 发送已选弹幕。</span>
-        </label> : <p>{settings ? "请在右上角登录 B 站。" :
-          "正在读取 B 站账号设置…"}</p>)}
+          {preview.uploader_skip_count > 0 && <strong className="text-warning">
+            {preview.preload_uses_saved_time
+              ? "当前登录的主账号非该计划任务的账号，UP主弹幕不会被发送"
+              : "当前登录的主账号不是目标稿件的所有者，UP主弹幕不会被发送"}。
+          </strong>}
+        </label> : <p>{settingsLoading ? "正在读取 B 站账号设置…" :
+          settings ? "请在右上角登录 B 站。" : "无法读取 B 站账号设置。"}</p>)}
+        {preview.preload_uses_saved_time && <p role="status" className="font-semibold text-warning">
+          当前账号无法核对原稿件的定时公开信息，软件无法自动感知稿件改期。
+        </p>}
         <div className="flex flex-wrap gap-2">
           <button className="primary" disabled={pending || !canSubmit}
             onClick={() => void submit(false)}>{pending ? "正在创建…" : publishAt ? "确认预装弹幕" : "确认并发送"}</button>
@@ -190,7 +246,9 @@ export function SendPreview({ projectId, runId, revision, csrf, sendInQueue, pub
             onClick={() => void submit(true)}>{publishAt ? "使用主账号预装" : "使用主账号发送"}</button>
         </div>
         <p className="text-ink-muted">{publishAt
-          ? `预计 ${new Date(publishAt * 1000).toLocaleString("zh-CN")} 公开，公开时间前 10 秒核对计划，公开时间后 5 秒开始投递。`
+          ? `预计 ${new Date(publishAt * 1000).toLocaleString("zh-CN")} 公开，${preview.preload_uses_saved_time
+            ? "按原定时间晚 5 秒开始投递。"
+            : "公开时间前 10 秒核对计划，公开时间后 5 秒开始投递。"}`
           : "投递默认按提交顺序执行。队首暂停时，排队批次仍可插队。"}</p>
       </div>
     </>}

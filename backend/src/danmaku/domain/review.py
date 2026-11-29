@@ -7,7 +7,9 @@ from danmaku.domain.inputs import Cue
 from danmaku.domain.workbench import Page, ResourceId
 
 class ReviewFilter(BaseModel):
-    category: Category | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    category: Category | Literal["needs_review"] | None = None
     selected: bool | None = None
     q: str = Field(default="", max_length=200)
 
@@ -32,6 +34,7 @@ class ReviewRow(BaseModel):
 class ReviewPage(Page[ReviewRow]):
     revision: int
     selected_count: int
+    has_needs_review: bool
 
 
 class ReviewRevision(BaseModel):
@@ -43,6 +46,11 @@ class ReviewRevision(BaseModel):
 
 class ReviewChange(ReviewRevision):
     item_ids: list[str] = Field(min_length=1, max_length=500)
+    selected: bool = Field(strict=True)
+
+
+class ReviewBulkChange(ReviewRevision):
+    filters: ReviewFilter
     selected: bool = Field(strict=True)
 
 

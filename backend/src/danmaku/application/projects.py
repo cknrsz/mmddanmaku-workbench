@@ -4,7 +4,11 @@ from uuid import uuid4
 
 from danmaku.application.ports import Repository, UnitOfWork
 from danmaku.application.pagination import decode_cursor, encode_cursor, valid_creation_cursor
-from danmaku.domain.inputs import ProjectInputs, ProjectParts, ReviewReady, Snapshot, SnapshotItem, SnapshotMerge, SourcePart, VideoPart, Workflow
+from danmaku.domain.analysis import REVIEWABLE_RUN_STATES
+from danmaku.domain.inputs import (
+    ProjectInputs, ProjectParts, ReviewConfirmation, ReviewReady, Snapshot, SnapshotItemPage, SnapshotMerge,
+    SourcePart, VideoPart, Workflow,
+)
 from danmaku.domain.publication import Publication
 from danmaku.domain.workbench import (
     TERMINAL_STATES, DownloadCheckpoint, Page, Principal, Project, ProjectActivity, ProjectCompletion, ProjectCreate, ProjectDetail,
@@ -68,7 +72,8 @@ def project_activity(states: set[ProjectTaskState], review_ready: bool) -> Proje
                 return ProjectActivity(stage=stage, running=running, active=active)
 
     latest_delivery_step = max(
-        (task for task in states if task.kind == "send" or (task.kind == "classify" and task.state == "succeeded")),
+        (task for task in states if task.kind == "send" or
+         (task.kind == "classify" and task.state in REVIEWABLE_RUN_STATES)),
         key=lambda task: task.creation_order, default=None,
     )
     if review_ready or (latest_delivery_step and latest_delivery_step.kind == "send"):
@@ -94,22 +99,24 @@ def with_project_status(repository: Repository, projects: list[Project]) -> list
     results = []
     for project in projects:
         states = states_by_project.get(project.id, set())
-        live_tasks = [task for task in states if task.live and task.state != "cancelled"]
+        send_tasks = [task for task in states if task.kind == "send" and task.state != "cancelled"]
         needs_review = any(task.send_needs_review for task in states)
         publication = publications.get(project.id)
         publication_status = "blocked" if project.id in queued_publications else None
         if publication is not None and publication.task_id is not None:
             publication_status = (
+                "awaiting_decision" if publication.release_state == "awaiting_decision" else
+                "blocked" if publication.release_state == "ready" else
                 "checking" if publication.checking and not publication.overdue else
                 "waiting" if publication.publish_at > now or publication.time_checked and not publication.overdue
                 else "blocked"
             )
         results.append(project.model_copy(update={
             "completed": overrides.get(
-                project.id, bool(live_tasks) and not needs_review and all(task.send_complete for task in live_tasks),
+                project.id, bool(send_tasks) and not needs_review and all(task.send_complete for task in send_tasks),
             ),
             "send_needs_review": needs_review,
-            "send_partial_failure": any(task.send_partial_failure for task in live_tasks),
+            "send_partial_failure": any(task.send_partial_failure for task in send_tasks),
             "activity": project_activity(states, project.id in ready_projects),
             "send_queue": queue_by_project.get(project.id),
             "publication_status": publication_status,
@@ -150,7 +157,9 @@ class Projects:
                     actor.id, {command.target_bvid},
                 ):
                     raise WorkbenchError(409, "preload_project_exists", "项目已创建")
-            project = repository.add_project(actor.id, project)
+            settings = repository.sending_settings(actor.id)
+            notice_text = settings.repost_notice_text if settings.repost_notice_enabled else None
+            project = repository.add_project(actor.id, project, repost_notice_text=notice_text)
             if parts:
                 repository.save_video_parts(project.id, parts)
             if preload is not None:
@@ -172,37 +181,54 @@ class Projects:
         with self.database() as repository:
             require_project(repository, actor, project_id)
             workflow = repository.workflow(project_id)
-            if workflow and workflow.review and workflow.review.revision != repository.review_revision(project_id):
-                workflow.review = None
+            snapshots = repository.snapshots(project_id)
+            subtitles = repository.subtitles(project_id)
+            if workflow is not None:
+                if workflow.snapshot_id is not None and all(s.id != workflow.snapshot_id for s in snapshots):
+                    workflow.snapshot_id = None
+                subtitle_ids = {subtitle.subtitle_version_id for subtitle in subtitles}
+                if workflow.japanese_subtitle_id not in subtitle_ids:
+                    workflow.japanese_subtitle_id = None
+                if workflow.chinese_subtitle_id not in subtitle_ids:
+                    workflow.chinese_subtitle_id = None
+                if workflow.analysis_id is not None and repository.run(project_id, workflow.analysis_id) is None:
+                    workflow.analysis_id = None
+                if workflow.review is not None and project_id not in repository.projects_with_current_review([project_id]):
+                    workflow.review = None
             return ProjectInputs(
                 parts=repository.video_parts(project_id),
-                snapshots=repository.snapshots(project_id),
-                subtitles=repository.subtitles(project_id),
+                snapshots=snapshots,
+                merge_snapshot_ids=[snapshot.id for snapshot in repository.merge_sources(project_id, snapshots)],
+                subtitles=subtitles,
                 send_in_queue=repository.has_project_send_in_queue(project_id),
                 workflow=workflow,
             )
 
     def snapshot_items(
         self, actor: Principal, project_id: str, snapshot_id: str, cursor: str | None, limit: int,
-    ) -> Page[SnapshotItem]:
+        page_number: int | None = None,
+    ) -> SnapshotItemPage:
+        if cursor is not None and page_number is not None:
+            raise WorkbenchError(422, "invalid_pagination", "不能同时指定页码和游标")
         scope = ["snapshot-items", project_id, snapshot_id]
         after = decode_cursor(scope, cursor, valid_id=_valid_item_cursor)
         with self.database() as repository:
             require_project(repository, actor, project_id)
-            require_snapshot(repository, project_id, snapshot_id)
-            items = repository.snapshot_items(snapshot_id, tuple(loads(after)) if after else None, limit + 1)
+            snapshot = require_snapshot(repository, project_id, snapshot_id)
+            total = repository.snapshot_item_count(snapshot.id)
+            last_page = max(1, (total + limit - 1) // limit)
+            offset = (min(page_number or 1, last_page) - 1) * limit
+            items = repository.snapshot_items(snapshot.id, tuple(loads(after)) if after else None, limit + 1,
+                                              offset=offset)
         shown = items[:limit]
         next_cursor = encode_cursor(scope, dumps([shown[-1].time_ms, shown[-1].id])) if len(items) > limit else None
-        return Page(items=shown, next_cursor=next_cursor)
+        return SnapshotItemPage(items=shown, next_cursor=next_cursor, total_count=total)
 
     def merge_snapshots(self, actor: Principal, project_id: str, command: SnapshotMerge) -> Snapshot:
         with self.database(write=True) as repository:
             project = require_project(repository, actor, project_id)
             snapshots = repository.snapshots(project_id)
-            sources = sorted(
-                (snapshot for snapshot in snapshots if snapshot.state == "complete" and snapshot.range_kind != "merged"),
-                key=lambda snapshot: snapshot.sequence or 0,
-            )
+            sources = repository.merge_sources(project_id, snapshots)
             members = [snapshot.id for snapshot in sources]
             if len(command.snapshot_ids) != len(members) or set(command.snapshot_ids) != set(members):
                 raise WorkbenchError(409, "snapshot_set_changed", "可合并的原始快照已更新，请刷新后重试")
@@ -228,7 +254,8 @@ class Projects:
             snapshot = Snapshot(
                 id=task_id, mode=mode, part=representative.part, range_kind="merged", state="complete",
                 merged_name="合并" + "+".join(f"{source.sequence:02d}" for source in sources),
-                members=members, segment_count=0, item_count=count, covered_until_ms=coverage,
+                members=members, member_parts={source.id: source.part for source in sources},
+                segment_count=0, item_count=count, covered_until_ms=coverage,
             )
             repository.save_task(TaskRecord(
                 task=Task(id=task_id, project_id=project_id, creation_order=0, kind="download", state="succeeded",
@@ -240,31 +267,40 @@ class Projects:
             repository.save_snapshot(snapshot)
             for source in sources:
                 repository.copy_snapshot_items(snapshot.id, source.id)
+            snapshot.content_hash = repository.snapshot_content_hash(snapshot.id)
+            repository.save_snapshot(snapshot)
             if mode == "bilibili":
-                repository.add_repost_notice(snapshot.id)
+                notice_text = repository.project_repost_notice_text(project_id)
+                if notice_text is not None:
+                    repository.add_repost_notice(snapshot.id, notice_text)
             return snapshot
 
     def select_snapshot(self, actor: Principal, project_id: str, snapshot_id: str) -> Workflow:
         with self.database(write=True) as repository:
             require_project(repository, actor, project_id)
-            require_snapshot(repository, project_id, snapshot_id)
+            snapshot_id = require_snapshot(repository, project_id, snapshot_id).id
             workflow = repository.workflow(project_id) or Workflow()
             if workflow.snapshot_id != snapshot_id:
-                workflow = workflow.model_copy(update={"snapshot_id": snapshot_id, "analysis_id": None, "review": None})
+                workflow = workflow.with_inputs(snapshot_id=snapshot_id)
                 repository.save_workflow(project_id, workflow)
             return workflow
 
     def mark_review_ready(self, actor: Principal, project_id: str, ready: ReviewReady) -> Workflow:
         with self.database(write=True) as repository:
-            require_project(repository, actor, project_id)
-            run = repository.run(project_id, ready.run_id)
-            if run is None or run.state != "succeeded":
-                raise WorkbenchError(409, "analysis_required", "请先完成分析")
-            if ready.revision != repository.review_revision(project_id):
-                raise WorkbenchError(409, "revision_conflict", "审核版本已更新，请重新核对")
-            workflow = (repository.workflow(project_id) or Workflow()).model_copy(update={"review": ready})
-            repository.save_workflow(project_id, workflow)
-            return workflow
+            return self.confirm_review(repository, actor, project_id, ready)
+
+    @staticmethod
+    def confirm_review(repository: Repository, actor: Principal, project_id: str, ready: ReviewReady) -> Workflow:
+        require_project(repository, actor, project_id)
+        run = repository.run(project_id, ready.run_id)
+        if run is None or run.state not in REVIEWABLE_RUN_STATES:
+            raise WorkbenchError(409, "analysis_required", "请先完成分析")
+        if ready.revision != repository.review_revision(project_id):
+            raise WorkbenchError(409, "revision_conflict", "审核版本已更新，请重新核对")
+        review = ReviewConfirmation(run_id=ready.run_id, revision=ready.revision, token=uuid4().hex)
+        workflow = (repository.workflow(project_id) or Workflow()).model_copy(update={"review": review})
+        repository.save_workflow(project_id, workflow)
+        return workflow
 
     def get(self, actor: Principal, project_id: str) -> ProjectDetail:
         with self.database() as repository:

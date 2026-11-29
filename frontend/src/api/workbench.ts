@@ -1,3 +1,6 @@
+import { diagnosticFetch, diagnosticJson, report } from "./diagnostics";
+import { fetchWithCsrfRecovery } from "./localCsrf";
+
 export type Session = { csrf_token: string };
 
 export type ProjectInput = {
@@ -25,11 +28,13 @@ export const publicationLabels = {
   waiting: "正在等待稿件公开",
   checking: "核对计划公开时间",
   blocked: "等待进一步操作",
+  awaiting_decision: "稿件已公开，等待确认装填",
 };
 
 export type TaskState =
   | "queued" | "running" | "backoff" | "pausing" | "paused" | "cancelling" | "cancelled" | "succeeded" | "failed" | "needs_review";
 export type TaskKind = "download" | "classify" | "send";
+export type TaskView = "attention" | "history";
 
 export type SendAccountProgress = {
   state: "ready" | "sending" | "waiting" | "finished";
@@ -47,11 +52,15 @@ export type Task = {
   progress: { done: number; total: number | null; failed: number; skipped: number; unknown: number; withdrawn: number };
   checkpoint: {
     automatic_retry_started?: boolean;
+    source?: DownloadSource;
     completed_batches?: number; run_id?: string; batch_id?: string; started?: boolean;
+    source_snapshot_id?: string | null; analysis_reused?: boolean;
     next_send_task_id?: string | null; waiting_after_priority?: boolean; primary_only?: boolean; secondary_upgrade_id?: string | null; analysis_skipped?: boolean;
     share_count?: number;
     publication?: "pending" | "dispatch" | "returned" | null;
     publication_first_pending?: boolean;
+    publication_first_delivery_id?: string;
+    publication_first_needs_review?: boolean;
     publication_retry_at?: string | null;
     accounts?: Partial<Record<BilibiliAccountRole, SendAccountProgress>>;
   };
@@ -68,13 +77,15 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/v1${path}`, init);
+  const response = await fetchWithCsrfRecovery((options) => diagnosticFetch("api", `/api/v1${path}`, options), init);
   if (!response.ok) {
-    const body = await response.json().catch(() => undefined);
-    throw new ApiError(response.status, body?.error?.message ?? "请求失败", body?.error?.code);
+    const body = await diagnosticJson("api", response).catch(() => undefined);
+    const error = new ApiError(response.status, body?.error?.message ?? "请求失败", body?.error?.code);
+    if (!response.headers?.get("X-Request-ID") || response.status >= 500) report("http", "api", error, response);
+    throw error;
   }
   if (response.status === 204) return undefined as T;
-  return response.json();
+  return diagnosticJson("api", response);
 }
 
 function write(method: string, body?: object, csrf?: string, key?: string): RequestInit {
@@ -98,14 +109,26 @@ export function openLocalSession(signal?: AbortSignal) {
 
 export const listProjects = (cursor?: string, signal?: AbortSignal) =>
   request<Page<Project>>(withCursor("/projects", cursor), { signal });
+export type SendReplacement = { task_id: string; expected_version: number };
+export type OverduePublicationDetails = { task: SendReplacement; project_id: string; account_id: string };
+export type SendReconfirmation = { task: SendReplacement; project_id: string; workflow: Workflow };
 export type PreloadPart = { part: VideoPart; publish_at: number; already_created: boolean };
 export const listPreloadParts = () => request<PreloadPart[]>("/preload/parts", { cache: "no-store" });
 export const createPreloadProject = (part: VideoPart, csrf: string) =>
   request<Project>("/preload/projects", write("POST", { bvid: part.bvid, page: part.page }, csrf));
 export const getOverduePublication = (signal?: AbortSignal) =>
   request<string | null>("/preload/overdue", { signal, cache: "no-store" });
+export const getOverduePublicationDetails = (signal?: AbortSignal) =>
+  request<OverduePublicationDetails | null>("/preload/overdue-details", { signal, cache: "no-store" });
+export const reconfirmSend = ({ task_id, expected_version }: SendReplacement, csrf: string) =>
+  request<SendReconfirmation>(`/tasks/${task_id}/send-reconfirmation`, write("POST", { expected_version }, csrf));
 export const decideOverduePublication = (taskId: string, send: boolean, csrf: string) =>
   request<void>("/preload/overdue", write("POST", { task_id: taskId, send }, csrf));
+export type PublicationRefresh = { task: Task; publish_at: number; outcome: "unchanged" | "rescheduled" | "published" };
+export const refreshPublication = (task: Task, csrf: string) =>
+  request<PublicationRefresh>(`/tasks/${task.id}/publication-refresh`, write("POST", { expected_version: task.version }, csrf));
+export const decidePublicationRefresh = (task: Task, send: boolean, csrf: string) =>
+  request<Task>(`/tasks/${task.id}/publication-decision`, write("POST", { expected_version: task.version, send }, csrf));
 export function createProject(
   project: ProjectInput, csrf: string, source?: DownloadMode, confirmDurationMismatch = false,
 ): Promise<Project> {
@@ -124,10 +147,13 @@ export const deleteProject = (projectId: string, csrf: string) =>
 export const setProjectCompletion = (projectId: string, completed: boolean, csrf: string) =>
   request<Project>(`/projects/${projectId}/completion`, write("PATCH", { completed }, csrf));
 
-export function listTasks(projectId: string, cursor?: string, kind?: TaskKind, signal?: AbortSignal): Promise<Page<Task>> {
+export function listTasks(
+  projectId: string, cursor?: string, kind?: TaskKind, signal?: AbortSignal, view?: TaskView,
+): Promise<Page<Task>> {
   const params = new URLSearchParams();
   if (cursor) params.set("cursor", cursor);
   if (kind) params.set("kind", kind);
+  if (view) params.set("view", view);
   const query = params.toString();
   return request<Page<Task>>(`/projects/${projectId}/tasks${query ? `?${query}` : ""}`, { signal });
 }
@@ -139,26 +165,64 @@ export const createTask = (
   request<Task>(`/projects/${projectId}/tasks`, write("POST",
     mode === "mock" ? { kind: "download", ...source } : { kind: "download", mode, ...source }, csrf, key));
 
-export const deleteTask = (taskId: string, csrf: string) =>
-  request<void>(`/tasks/${taskId}`, write("DELETE", undefined, csrf));
-
-export type ModelProvider = "mock" | "openai_compatible";
+export type ModelProvider = "mock" | "openai_compatible" | "chatgpt_subscription";
 export const DEEPSEEK_MODEL = "deepseek-flash";
 export const DEEPSEEK_MODEL_LABEL = "DeepSeek V4.1 Flash";
 export const DEEPSEEK_ENDPOINT = "https://api.deepseek.com";
 export type ReasoningEffort = "low" | "high" | "max";
+export type ChatGPTEffort = ReasoningEffort | "none" | "minimal" | "medium" | "xhigh";
 export type ModelConfig = {
   provider: ModelProvider; base_url: string | null; model: string; version: number;
   thinking_enabled: boolean; reasoning_effort: ReasoningEffort; extra_requirements: string;
+  chatgpt_account_id?: string | null; chatgpt_effort?: ChatGPTEffort | null;
 };
-export type ModelSettings = ModelConfig & { configured: boolean; can_set_reasoning_effort: boolean };
+export type ModelSettings = ModelConfig & {
+  configured: boolean; can_set_reasoning_effort: boolean; deepseek_key_endpoint?: string | null;
+};
 export type ModelInput = Pick<ModelConfig, "provider" | "base_url" | "model">
-  & Partial<Pick<ModelConfig, "thinking_enabled" | "reasoning_effort" | "extra_requirements">>
+  & Partial<Pick<ModelConfig, "thinking_enabled" | "reasoning_effort" | "extra_requirements" |
+    "chatgpt_account_id" | "chatgpt_effort">>
   & { api_key?: string; remove_api_key?: boolean };
-export type AnalysisInput = {
-  snapshot_id: string; subtitle_version_id?: string | null; japanese_subtitle_version_id?: string | null;
-} & ({ skip_analysis?: false; llm_config_version: number; reasoning_effort?: ReasoningEffort | null }
-  | { skip_analysis: true; llm_config_version?: never; reasoning_effort?: never });
+
+export type ChatGPTStatus = {
+  accounts: { id: string; label: string; connected: boolean; sharing: boolean }[];
+  active_account: string | null;
+  login: "idle" | "pending" | "succeeded" | "failed";
+  login_message: string;
+  first_use: boolean;
+};
+export type ChatGPTModel = {
+  slug: string; display_name: string; efforts: ChatGPTEffort[]; default_effort: ChatGPTEffort | null;
+};
+export type ChatGPTCatalog = {
+  account_id: string | null; state: "idle" | "loading" | "ready" | "failed"; models: ChatGPTModel[]; message: string;
+};
+const chatGPTSettingsPath = "/settings/llm/chatgpt";
+export const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
+export const getChatGPTStatus = (signal?: AbortSignal) =>
+  request<ChatGPTStatus>(`${chatGPTSettingsPath}/status`, { signal, cache: "no-store" });
+export const getChatGPTModels = (signal?: AbortSignal) =>
+  request<ChatGPTCatalog>(`${chatGPTSettingsPath}/models`, { signal, cache: "no-store" });
+export const refreshChatGPTModels = (csrf: string, signal?: AbortSignal) =>
+  request<ChatGPTCatalog>(`${chatGPTSettingsPath}/models`, { ...write("POST", undefined, csrf), signal });
+export const startChatGPTLogin = (csrf: string, account_id: string | null, consent: boolean, new_registration = false) =>
+  request<ChatGPTStatus>(`${chatGPTSettingsPath}/login`, write("POST", { account_id, consent, new_registration }, csrf));
+export const cancelChatGPTLogin = (csrf: string) =>
+  request<ChatGPTStatus>(`${chatGPTSettingsPath}/login`, write("DELETE", undefined, csrf));
+export const acknowledgeChatGPT = (csrf: string) =>
+  request<ChatGPTStatus>(`${chatGPTSettingsPath}/welcome`, write("POST", undefined, csrf));
+export const selectChatGPTAccount = (csrf: string, account_id: string) =>
+  request<ChatGPTStatus>(`${chatGPTSettingsPath}/account`, write("PUT", { account_id }, csrf));
+export const logoutChatGPT = (csrf: string, account_id: string) =>
+  request<{ status: ChatGPTStatus; revocation_confirmed: boolean }>(
+    `${chatGPTSettingsPath}/logout`, write("POST", { account_id }, csrf),
+  );
+
+type AnalysisSubtitles = { subtitle_version_id?: string | null; japanese_subtitle_version_id?: string | null };
+export type AnalysisInput = { snapshot_id: string } & (
+  | (AnalysisSubtitles & { skip_analysis?: false; llm_config_version: number })
+  | (AnalysisSubtitles & { skip_analysis: true })
+);
 export type AnalysisRun = {
   name: string;
   id: string; project_id: string; snapshot_id: string; subtitle_version_id: string | null;
@@ -185,12 +249,16 @@ export const saveSendTiming = (input: SendTiming, csrf: string) =>
   request<SendTiming>("/settings/sending", write("PUT", input, csrf));
 export const createAnalysis = (projectId: string, key: string, csrf: string, input: AnalysisInput) =>
   request<Task>(`/projects/${projectId}/tasks`, write("POST", { kind: "classify", ...input }, csrf, key));
-export const listAnalysisRuns = (projectId: string, cursor?: string, signal?: AbortSignal) =>
-  request<Page<AnalysisRun>>(withCursor(`/projects/${projectId}/runs`, cursor), { signal });
+export function listReviewableRuns(projectId: string, cursor?: string, signal?: AbortSignal, limit?: number) {
+  const params = new URLSearchParams({ reviewable: "true" });
+  if (cursor) params.set("cursor", cursor);
+  if (limit !== undefined) params.set("limit", String(limit));
+  return request<Page<AnalysisRun>>(`/projects/${projectId}/runs?${params}`, { signal });
+}
+
+export const analysisReviewable = (state: TaskState) => state === "succeeded";
 export const getAnalysisRun = (projectId: string, runId: string, signal?: AbortSignal) =>
   request<AnalysisRun>(`/projects/${projectId}/runs/${runId}`, { signal });
-export const listClassifications = (projectId: string, runId: string, cursor?: string) =>
-  request<Page<Classification>>(withCursor(`/projects/${projectId}/runs/${runId}/classifications`, cursor));
 export const getTask = (id: string, signal?: AbortSignal) =>
   request<Task>(`/tasks/${id}`, { signal });
 export const stopAnalysis = (taskId: string, csrf: string) =>
@@ -227,6 +295,7 @@ export type SourceSnapshot = {
   id: string; name: string; mode: DownloadMode; part: SourcePart; range_kind: "current_segments" | "synthetic" | "merged";
   state: "draft" | "complete"; segment_count: number; completed_segments: number;
   covered_until_ms: number; item_count: number;
+  last_pull?: { task_id: string; completed_at: string | null; previous_completed_at: string | null; unchanged: boolean } | null;
 };
 export type SnapshotItem = {
   id: string; time_ms: number; text: string; font_size: number; color_rgb: number | null; mode: number;
@@ -238,8 +307,7 @@ export type Workflow = {
   japanese_subtitle_id: string | null;
   chinese_subtitle_id: string | null;
   analysis_id: string | null;
-  reasoning_effort: ReasoningEffort | null;
-  review: ReviewReady | null;
+  review: (ReviewReady & { token: string | null }) | null;
 };
 export type SubtitleVersion = {
   subtitle_version_id: string; filename: string | null; format: "ass" | "srt" | "txt"; encoding: string;
@@ -249,6 +317,7 @@ export type SubtitleVersion = {
 export type ProjectInputs = {
   parts: { mode: DownloadMode; source: VideoPart | null; target: VideoPart } | null;
   snapshots: SourceSnapshot[]; subtitles: SubtitleVersion[];
+  merge_snapshot_ids: string[];
   send_in_queue: boolean;
   workflow: Workflow | null;
 };
@@ -257,8 +326,11 @@ export const getVideoParts = (bvid: string, source: DownloadMode) =>
   request<VideoPart[]>(`/videos/${encodeURIComponent(bvid)}/parts?source=${source}`);
 export const getProjectInputs = (id: string, signal?: AbortSignal) =>
   request<ProjectInputs>(`/projects/${id}/inputs`, { signal });
-export const listSnapshotItems = (projectId: string, snapshotId: string, cursor?: string, signal?: AbortSignal) =>
-  request<Page<SnapshotItem>>(withCursor(`/projects/${projectId}/snapshots/${snapshotId}/items`, cursor), { signal });
+export function listSnapshotItems(projectId: string, snapshotId: string, position?: string | number, signal?: AbortSignal) {
+  const path = `/projects/${projectId}/snapshots/${snapshotId}/items`;
+  const url = typeof position === "number" ? `${path}?page=${position}` : withCursor(path, position);
+  return request<Page<SnapshotItem> & { total_count: number }>(url, { signal });
+}
 export const mergeSnapshots = (projectId: string, snapshotIds: string[], csrf: string, confirmed = false) =>
   request<SourceSnapshot>(`/projects/${projectId}/snapshots/merge`,
     write("POST", { snapshot_ids: snapshotIds, confirm_duration_mismatch: confirmed }, csrf));
@@ -282,7 +354,7 @@ export const uploadSubtitle = (
 );
 
 export type ReviewFilters = {
-  category?: "translation" | "other";
+  category?: "translation" | "needs_review" | "other";
   selected?: boolean;
   q?: string;
 };
@@ -297,7 +369,7 @@ export type ReviewRow = {
   classification: Classification | null; nearby_cues: ReviewCue[]; evidence_cues: ReviewCue[];
   selected: boolean; selection_source: "suggestion" | "manual";
 };
-export type ReviewPage = Page<ReviewRow> & { revision: number; selected_count: number };
+export type ReviewPage = Page<ReviewRow> & { revision: number; selected_count: number; has_needs_review: boolean };
 export type ReviewResults = Omit<ReviewPage, "next_cursor">;
 export type ReviewCommit = { revision: number; changed_count: number; selected_count: number };
 
@@ -318,7 +390,7 @@ export async function loadReviewResults(
 ): Promise<ReviewResults> {
   const limit = 500;
   const first = await listReview(projectId, runId, filters, undefined, limit, signal);
-  const { revision, selected_count } = first;
+  const { revision, selected_count, has_needs_review } = first;
   const items = first.items.slice();
   let cursor = first.next_cursor;
   while (cursor) {
@@ -329,13 +401,20 @@ export async function loadReviewResults(
     items.push(...page.items);
     cursor = page.next_cursor;
   }
-  return { items, revision, selected_count };
+  return { items, revision, selected_count, has_needs_review };
 }
 
 export const updateReview = (
   projectId: string, runId: string, expectedRevision: number, itemIds: string[], selected: boolean, csrf: string,
 ) => request<ReviewCommit>(`/projects/${projectId}/review`, write("PATCH", {
   run_id: runId, expected_revision: expectedRevision, item_ids: itemIds, selected,
+}, csrf));
+
+export const updateReviewSelection = (
+  projectId: string, runId: string, expectedRevision: number, filters: ReviewFilters,
+  selected: boolean, csrf: string,
+) => request<ReviewCommit>(`/projects/${projectId}/review/selection`, write("PATCH", {
+  run_id: runId, expected_revision: expectedRevision, filters, selected,
 }, csrf));
 
 export const updateReviewOffset = (
@@ -357,15 +436,18 @@ export const resetReview = (projectId: string, runId: string, expectedRevision: 
     run_id: runId, expected_revision: expectedRevision,
   }, csrf));
 
-export type SendMode = "mock" | "live";
 export type SendConfirmation = {
   target_cid: string; account_id: string; secondary_account_id?: string | null; secondary_level?: number | null;
   primary_only?: boolean;
+  skip_uploader_comments?: boolean;
+  allow_saved_publication_time?: boolean;
 };
 export type BilibiliSettings = {
   configured: boolean; version: number; account_id: string | null;
 };
-export type SendingSettings = SendTiming & { dual_account_enabled: boolean };
+export type SendingSettings = SendTiming & {
+  dual_account_enabled: boolean; repost_notice_enabled: boolean; repost_notice_text: string;
+};
 export type ReviewSettings = { uncheck_small_by_default: boolean };
 export type SettingsView = { bilibili: BilibiliSettings; llm: ModelSettings; review: ReviewSettings; sending: SendingSettings };
 export type SettingsUpdate = { llm?: ModelInput; review?: ReviewSettings; sending?: Partial<SendingSettings> };
@@ -407,8 +489,23 @@ export const pollBilibiliLogin = (id: string, csrf: string, signal?: AbortSignal
     { ...write("POST", undefined, csrf), signal });
 export const cancelBilibiliLogin = (id: string, csrf: string, role: BilibiliAccountRole = "primary") =>
   request<void>(bilibiliLoginPath(`qr/${encodeURIComponent(id)}`, role), write("DELETE", undefined, csrf));
-export const logoutBilibili = (csrf: string, role: BilibiliAccountRole = "primary") =>
-  request<void>(bilibiliLoginPath("", role), write("DELETE", undefined, csrf));
+type SecondaryLogoutImpact = "takeover" | "wait_for_primary";
+export type BilibiliLogoutImpact = {
+  account_confirmation: string | null;
+  preload_confirmation: string | null;
+  pause_required: boolean;
+  secondary_impact: SecondaryLogoutImpact | null;
+};
+type BilibiliLogout = {
+  account_confirmation?: string;
+  preload_confirmation?: string;
+  pause_active?: boolean;
+  secondary_confirmation?: SecondaryLogoutImpact;
+};
+export const getBilibiliLogoutImpact = (role: BilibiliAccountRole) =>
+  request<BilibiliLogoutImpact>(bilibiliLoginPath("logout-impact", role), { cache: "no-store" });
+export const logoutBilibili = (csrf: string, role: BilibiliAccountRole = "primary", command?: BilibiliLogout) =>
+  request<void>(bilibiliLoginPath("", role), write("DELETE", command, csrf));
 export type SendItem = {
   item_id: string; text: string; time_ms: number; font_size: number; color_rgb: number | null; mode: number;
   checkbox_type: 0 | 4;
@@ -416,11 +513,13 @@ export type SendItem = {
   effect_differences: ("unsupported_mode" | "unsupported_color" | "unsupported_font_size")[];
 };
 export type SendPreview = Page<SendItem> & {
+  review_confirmation: string | null;
   revision: number; selected_count: number; outside_count: number; unsupported_count: number;
   source: SourcePart; source_parts?: SourcePart[]; target: VideoPart; cues: ReviewCue[];
   mode: "live"; live_target: boolean; duplicate_count: number; unstable_count: number;
   duration_mismatch_message: string | null;
   secondary_account_id: string | null; secondary_level: number | null;
+  uploader_skip_count: number; uploader_owner_unknown: boolean; preload_uses_saved_time: boolean;
 };
 export type DeliveryStatus = "pending" | "in_flight" | "confirmed" | "failed" | "skipped" | "unknown" | "withdrawn";
 export type DeliveryFilter = DeliveryStatus | "active";
@@ -435,13 +534,13 @@ export type DeliveryAttempt = {
   resolution: DeliveryResolution | null; resolved_by: string | null; resolved_at: string | null;
 };
 export type Delivery = {
-  id: string; item: SendItem; status: DeliveryStatus; resending: boolean; error_code: string | null;
+  id: string; item: SendItem; status: DeliveryStatus; resending: boolean; can_resend: boolean; error_code: string | null;
   bilibili_error: BilibiliSendDiagnostic | null;
   receipt: string | null; delivered_at: string | null; attempts: DeliveryAttempt[];
 };
 export type DeliveryPage = Page<Delivery> & {
   batch: {
-    id: string; run_id: string; review_revision: number; mode: SendMode; target: VideoPart; account_id: string | null;
+    id: string; run_id: string; review_revision: number; mode: "live"; target: VideoPart; account_id: string;
     secondary_account_id?: string | null;
   };
   task_version: number;
@@ -456,10 +555,11 @@ export function getSendPreview(projectId: string, runId: string, cursor?: string
 }
 
 export const createSend = (
-  projectId: string, runId: string, revision: number, key: string, csrf: string, confirmation: SendConfirmation,
+  projectId: string, runId: string, revision: number, reviewConfirmation: string, key: string,
+  csrf: string, confirmation: SendConfirmation, replaces?: SendReplacement,
 ) =>
   request<Task>(`/projects/${projectId}/tasks`, write("POST", {
-    kind: "send", run_id: runId, expected_review_revision: revision, confirmation,
+    kind: "send", run_id: runId, expected_review_revision: revision, review_confirmation: reviewConfirmation, confirmation, replaces,
   }, csrf, key));
 
 export function listDeliveries(
@@ -524,7 +624,10 @@ export const prioritizeSendTask = (task: Task, csrf: string, confirmedPreloadTas
 export const usePrimarySendAccount = (task: Task, csrf: string) =>
   request<Task>(`/tasks/${task.id}/send-primary-only`, write("POST", undefined, csrf));
 
-export const cancelSendTask = (task: Task, csrf: string) =>
+export const useDualSendAccounts = (task: Task, csrf: string) =>
+  request<Task>(`/tasks/${task.id}/send-dual`, write("POST", undefined, csrf));
+
+export const cancelSendTask = (task: Pick<Task, "id" | "version">, csrf: string) =>
   request<Task>(`/tasks/${task.id}/send-cancel`, write("POST", { expected_version: task.version }, csrf));
 
 export const awaitingSendDecision = (task: Task) => task.kind === "send" && task.state === "paused" &&
@@ -532,6 +635,6 @@ export const awaitingSendDecision = (task: Task) => task.kind === "send" && task
 
 export const resolveDelivery = (
   taskId: string, deliveryId: string, version: number, outcome: DeliveryResolution, csrf: string,
-) => request<Delivery>(`/tasks/${taskId}/deliveries/${deliveryId}/resolve`, write("POST", {
+) => request<Omit<Delivery, "can_resend">>(`/tasks/${taskId}/deliveries/${deliveryId}/resolve`, write("POST", {
   expected_version: version, outcome,
 }, csrf));

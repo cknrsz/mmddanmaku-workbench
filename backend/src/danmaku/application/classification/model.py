@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import SecretStr
@@ -7,6 +8,23 @@ from danmaku.domain.analysis import ModelConfig, Operation
 
 ModelText = Literal["reasoning", "output"]
 PublishText = Callable[[ModelText, str], None]
+SummaryKey = tuple[str, int]
+
+
+@dataclass(frozen=True)
+class SummaryTextEvent:
+    key: SummaryKey
+    kind: Literal["added", "delta", "done"]
+    text: str | None
+    sequence: int | None = None
+
+
+@dataclass(frozen=True)
+class ReasoningItemEnded:
+    item_id: str
+
+
+PublishSummary = Callable[[SummaryTextEvent | ReasoningItemEnded | None], None]
 
 
 class ModelFailure(Exception):
@@ -17,6 +35,10 @@ class ModelFailure(Exception):
         self.code = code
         self.http_status = http_status
         self.detail = detail
+
+
+class SummaryParameterRejected(ModelFailure):
+    """The HTTP request was rejected before streaming because it requested a summary."""
 
 
 class ModelProvider(Protocol):
@@ -36,3 +58,11 @@ class StreamingModelProvider(ModelProvider, Protocol):
     ) -> object:
         """Publish provisional text from the same request and return its decoded final JSON."""
         ...
+
+
+@runtime_checkable
+class SummaryStreamingModelProvider(StreamingModelProvider, Protocol):
+    async def generate_summary_stream(
+        self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
+        instructions: str, data: dict, publish: PublishText, publish_summary: PublishSummary,
+    ) -> object: ...

@@ -59,9 +59,9 @@ class Subtitles:
             version = repository.save_subtitle(project_id, version, original, parsed.cues)
             if language:
                 workflow = repository.workflow(project_id) or Workflow()
-                repository.save_workflow(project_id, workflow.model_copy(update={
-                    f"{language}_subtitle_id": version.subtitle_version_id, "analysis_id": None, "review": None,
-                }))
+                repository.save_workflow(
+                    project_id, workflow.with_inputs(**{f"{language}_subtitle_id": version.subtitle_version_id}),
+                )
         return version
 
     def clear_language(self, actor: Principal, project_id: str, language: SubtitleLanguage) -> Workflow:
@@ -70,7 +70,7 @@ class Subtitles:
             workflow = repository.workflow(project_id) or Workflow()
             field = f"{language}_subtitle_id"
             if getattr(workflow, field) is not None:
-                workflow = workflow.model_copy(update={field: None, "analysis_id": None, "review": None})
+                workflow = workflow.with_inputs(**{field: None})
                 repository.save_workflow(project_id, workflow)
             return workflow
 
@@ -83,3 +83,11 @@ class Subtitles:
             if repository.subtitle_in_use(project_id, version_id):
                 raise WorkbenchError(409, "subtitle_in_use", "该字幕已被分析任务引用，需保留供历史审核使用")
             repository.delete_subtitle(project_id, version_id)
+            workflow = repository.workflow(project_id)
+            if workflow is not None:
+                cleared = {
+                    field: None for field in ("japanese_subtitle_id", "chinese_subtitle_id")
+                    if getattr(workflow, field) == version_id
+                }
+                if cleared:
+                    repository.save_workflow(project_id, workflow.with_inputs(**cleared))

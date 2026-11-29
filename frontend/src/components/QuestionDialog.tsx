@@ -4,6 +4,7 @@ type Question = {
   title: string;
   message?: string;
   confirmLabel: string;
+  danger?: boolean;
   alternativeLabel?: string;
   cancelLabel?: string | null;
   initialValue?: string;
@@ -58,7 +59,9 @@ function QuestionDialog({ question, onAnswer }: { question: Question; onAnswer: 
           onClick={() => onAnswer(null)}>{question.cancelLabel ?? "取消"}</button>}
         {question.alternativeLabel && <button type="button" className="secondary"
           onClick={() => onAnswer("alternative")}>{question.alternativeLabel}</button>}
-        <button type="submit" className="primary">{question.confirmLabel}</button>
+        <button type="submit" className={question.danger
+          ? "secondary border-danger-line text-danger hover:bg-danger-tint"
+          : "primary"}>{question.confirmLabel}</button>
       </div>
     </form>
   </dialog>;

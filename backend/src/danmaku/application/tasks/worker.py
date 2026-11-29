@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import logging
 
+from danmaku.diagnostics import context, event
 from danmaku.application.sending.connection import SendConnection
 from danmaku.application.tasks.service import BatchError, BatchResult, BatchWork, Tasks
 from danmaku.domain.sending import SendResult, SendWork
@@ -10,7 +11,7 @@ from danmaku.domain.workbench import ErrorInfo, TaskRecord, WorkbenchError
 BatchExecutor = Callable[[TaskRecord], Awaitable[BatchResult]]
 WorkExecutor = Callable[[BatchWork], Awaitable[BatchResult]]
 PARALLEL_DOWNLOADS = 4
-logger = logging.getLogger(__name__)
+SETTLEMENT_DATABASE_ATTEMPTS = 3
 
 
 class Worker:
@@ -21,21 +22,22 @@ class Worker:
         self.poll_interval = poll_interval
         self.connection = connection if connection is not None else SendConnection()
 
-    async def _database(self, action, *args):
+    async def _database(self, action, *args, attempts: int | None = None):
         while True:
             transaction = asyncio.create_task(asyncio.to_thread(action, *args))
             try:
                 return await asyncio.shield(transaction)
             except asyncio.CancelledError:
-                try:
-                    await transaction
-                except WorkbenchError as exc:
-                    if exc.info.code != "database_busy":
-                        raise
+                await asyncio.gather(transaction, return_exceptions=True)
                 raise
             except WorkbenchError as exc:
                 if exc.info.code != "database_busy":
                     raise
+                if attempts is not None:
+                    attempts -= 1
+                    if attempts == 0:
+                        raise
+                event("worker", "database_retry", logging.WARNING, repeat=True, error=exc, code=exc.info.code)
                 await asyncio.sleep(self.poll_interval)
 
     async def run(self) -> None:
@@ -47,7 +49,7 @@ class Worker:
 
     async def _run_download_queue(self) -> None:
         while True:
-            record = await self._database(self.tasks.claim, False, "download")
+            record = await self._database(self.tasks.claim, "download")
             if record is None:
                 await asyncio.sleep(self.poll_interval)
                 continue
@@ -56,7 +58,7 @@ class Worker:
     async def _run_analysis_queue(self) -> None:
         async with asyncio.TaskGroup() as group:
             while True:
-                record = await self._database(self.tasks.claim, False, "classify")
+                record = await self._database(self.tasks.claim, "classify")
                 if record is None:
                     await asyncio.sleep(self.poll_interval)
                     continue
@@ -93,6 +95,16 @@ class Worker:
                     del active[worker]
 
     async def _execute_batch(self, batch: BatchWork):
+        if isinstance(batch, SendWork):
+            fields = {"kind": "send", "task_id": batch.task_id, "batch": batch.attempt,
+                      "delivery_id": batch.delivery_id, "cid": batch.target_cid}
+        else:
+            fields = {"kind": batch.task.kind, "task_id": batch.task.id, "project_id": batch.task.project_id,
+                      "batch": batch.task.checkpoint.completed_batches}
+        with context(**fields):
+            return await self._execute_and_settle(batch)
+
+    async def _execute_and_settle(self, batch: BatchWork):
         failure = None
         result = None
         try:
@@ -102,9 +114,22 @@ class Worker:
                 result = await self.execute(batch)
         except BatchError as exc:
             failure = exc
-        except Exception:
-            kind, task_id = ("send", batch.task_id) if isinstance(batch, SendWork) else (batch.task.kind, batch.task.id)
-            logger.error("%s batch execution failed for task %s", kind, task_id)
+            if exc.info.code != "analysis_stopped":
+                event("worker", "batch_error", logging.WARNING, error=exc, repeat=True,
+                      code=exc.info.code, retryable=exc.info.retryable)
+        except Exception as exc:
+            event("worker", "batch_exception", logging.ERROR, error=exc)
             failure = BatchError(ErrorInfo(code="batch_failed", message="任务批次执行失败"))
-        return await self._database(self.tasks.settle, batch, failure, result)
+        if isinstance(result, SendResult) and result.outcome in {"unknown", "limited", "rejected", "blocked", "not_sent"}:
+            detail = result.bilibili_error
+            event("worker", "delivery_error", logging.WARNING, repeat=True, outcome=result.outcome,
+                  code=result.error_code, status=detail.http_status if detail else None,
+                  upstream_code=detail.code if detail else None)
+        try:
+            return await self._database(self.tasks.settle, batch, failure, result,
+                                        attempts=SETTLEMENT_DATABASE_ATTEMPTS)
+        except Exception as exc:
+            event("worker", "settlement_failed", logging.ERROR, error=exc)
+            return await self._database(self.tasks.recover_settlement, batch, result,
+                                        attempts=SETTLEMENT_DATABASE_ATTEMPTS)
 

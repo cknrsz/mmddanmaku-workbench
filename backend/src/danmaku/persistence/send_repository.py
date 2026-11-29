@@ -4,17 +4,20 @@ from sqlalchemy import (
     JSON, ForeignKey, ForeignKeyConstraint, Index, case, delete, func, literal_column, null, or_, select, tuple_, update,
 )
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, aliased, mapped_column
 
 from danmaku.domain.sending import (
     Attempt, BilibiliAccount, BilibiliAccountRole, Delivery, DeliveryFilter, LiveSendCooldown, SendBatch, SendTiming,
 )
 from danmaku.domain.settings import SendingSettings
-from danmaku.domain.workbench import Task
+from danmaku.domain.workbench import Task, TaskRecord
 from danmaku.persistence.analysis_repository import AnalysisBatchRow, AnalysisRunRow, ClassificationRow
-from danmaku.persistence.input_rows import CueRow, ProjectPartsRow, SnapshotRow, SourceItemRow, SubtitleRow
+from danmaku.persistence.input_rows import CueRow, ProjectPartsRow, SnapshotRow, SourceItemRow, SourcePullRow, SubtitleRow
 from danmaku.persistence.repository import Base, ProjectRow, SendQueueRow, TaskEventRow, TaskRow
 from danmaku.persistence.review_repository import ReviewDecisionRow, ReviewRepository
+
+
+GLOBAL_SEND_COOLDOWN_KEY = "rate-limit:global"
 
 
 class SendBatchRow(Base):
@@ -35,11 +38,7 @@ class DeliveryRow(Base):
     data: Mapped[dict] = mapped_column(JSON)
 
 
-def delivery_status_matches(status: DeliveryFilter, *, include_resending: bool):
-    if include_resending and status in {"withdrawn", "skipped", "failed"}:
-        resending = DeliveryRow.data["resending"].as_boolean().is_(True)
-        origin = func.coalesce(DeliveryRow.data["resend_from"].as_string(), "withdrawn")
-        return (DeliveryRow.status == status) | (resending & (origin == status))
+def delivery_status_matches(status: DeliveryFilter):
     if status == "active":
         return DeliveryRow.status.in_(("pending", "in_flight"))
     return DeliveryRow.status == status
@@ -54,7 +53,7 @@ priority_resend_index = Index(
 
 def delivery_data(delivery: Delivery) -> dict:
     return delivery.model_dump(mode="json", exclude={"attempts"}) | {
-        "resend_from": delivery.resend_from, "resend_priority": delivery.resend_priority,
+        "resend_priority": delivery.resend_priority,
         "resend_wait_for": list(delivery.resend_wait_for),
     }
 
@@ -128,7 +127,7 @@ class SendRepository(ReviewRepository):
         return set(self.session.scalars(query))
 
     def send_timing(self, owner_id: str) -> SendTiming:
-        return SendTiming.model_validate(self.sending_settings(owner_id).model_dump(exclude={"dual_account_enabled"}))
+        return SendTiming.model_validate(self.sending_settings(owner_id).model_dump(include=set(SendTiming.model_fields)))
 
     def save_send_timing(self, owner_id: str, timing: SendTiming) -> None:
         current = self.sending_settings(owner_id)
@@ -144,6 +143,10 @@ class SendRepository(ReviewRepository):
     def task_in_use(self, task: Task) -> bool:
         if task.kind == "download":
             dependency = select(AnalysisRunRow.id).where(AnalysisRunRow.snapshot_id == task.id)
+            other_pulls = select(SourcePullRow.task_id).where(
+                SourcePullRow.snapshot_id == task.id, SourcePullRow.task_id != task.id,
+            )
+            return self.session.scalar(select(dependency.exists() | other_pulls.exists()))
         elif task.kind == "classify":
             dependency = select(SendBatchRow.id).where(SendBatchRow.run_id == task.id)
         else:
@@ -153,6 +156,7 @@ class SendRepository(ReviewRepository):
     def delete_task(self, task: Task) -> None:
         task_id = task.id
         if task.kind == "send":
+            self.detach_publication(task_id)
             self.session.execute(delete(AttemptRow).where(AttemptRow.batch_id == task_id))
             self.session.execute(delete(DeliveryRow).where(DeliveryRow.batch_id == task_id))
             self.session.execute(delete(SendBatchRow).where(SendBatchRow.id == task_id))
@@ -161,9 +165,26 @@ class SendRepository(ReviewRepository):
             self.session.execute(delete(ClassificationRow).where(ClassificationRow.run_id == task_id))
             self.session.execute(delete(AnalysisBatchRow).where(AnalysisBatchRow.run_id == task_id))
             self.session.execute(delete(AnalysisRunRow).where(AnalysisRunRow.id == task_id))
+            workflow = self.workflow(task.project_id)
+            if workflow is not None:
+                clears_analysis = workflow.analysis_id == task_id
+                clears_review = workflow.review is not None and workflow.review.run_id == task_id
+                if clears_analysis or clears_review:
+                    if clears_analysis:
+                        workflow.analysis_id = None
+                    if clears_review:
+                        workflow.review = None
+                    self.save_workflow(task.project_id, workflow)
         else:
+            self.preserve_merge_member_parts(task.project_id, task_id)
+            self.session.execute(delete(SourcePullRow).where(SourcePullRow.task_id == task_id))
             self.session.execute(delete(SourceItemRow).where(SourceItemRow.snapshot_id == task_id))
-            self.session.execute(delete(SnapshotRow).where(SnapshotRow.id == task_id))
+            deleted = self.session.execute(delete(SnapshotRow).where(SnapshotRow.id == task_id))
+            if deleted.rowcount:
+                workflow = self.workflow(task.project_id)
+                if workflow is not None and workflow.snapshot_id == task_id:
+                    self.save_workflow(task.project_id, workflow.with_inputs(snapshot_id=None))
+            self.collect_source_payloads()
         self.session.execute(delete(TaskEventRow).where(TaskEventRow.task_id == task_id))
         self.session.execute(delete(TaskRow).where(TaskRow.id == task_id))
 
@@ -181,6 +202,7 @@ class SendRepository(ReviewRepository):
             (ClassificationRow, ClassificationRow.run_id.in_(runs)),
             (AnalysisBatchRow, AnalysisBatchRow.run_id.in_(runs)),
             (AnalysisRunRow, AnalysisRunRow.project_id == project_id),
+            (SourcePullRow, SourcePullRow.task_id.in_(tasks)),
             (SourceItemRow, SourceItemRow.snapshot_id.in_(tasks)),
             (SnapshotRow, SnapshotRow.id.in_(tasks)),
             (CueRow, CueRow.version_id.in_(subtitles)),
@@ -191,6 +213,7 @@ class SendRepository(ReviewRepository):
             (ProjectRow, ProjectRow.id == project_id),
         ):
             self.session.execute(delete(table).where(scope))
+        self.collect_source_payloads()
 
     def bilibili_account(self, owner_id: str, role: BilibiliAccountRole = "primary") -> BilibiliAccount | None:
         row_type = BilibiliAccountRow if role == "primary" else BilibiliSecondaryAccountRow
@@ -226,7 +249,7 @@ class SendRepository(ReviewRepository):
             DeliveryRow.batch_id == batch_id, DeliveryRow.status == "pending",
         ).values(status="withdrawn", data=func.json_set(
             DeliveryRow.data, "$.status", "withdrawn", "$.resending", func.json("false"),
-            "$.resend_from", null(), "$.resend_priority", func.json("false"),
+            "$.resend_priority", func.json("false"),
             "$.resend_wait_for", func.json("[]"),
             "$.error_code", null(), "$.bilibili_error", null(),
         )))
@@ -239,6 +262,22 @@ class SendRepository(ReviewRepository):
     def save_live_cooldown(self, account_id: str, cooldown: LiveSendCooldown) -> None:
         self.session.merge(LiveCooldownRow(account_id=account_id, deadline=cooldown.deadline.isoformat(),
                                            consecutive_failures=cooldown.consecutive_failures, reason=cooldown.reason))
+
+    def shared_send_cooldown(self, target_cid: str) -> LiveSendCooldown | None:
+        global_wait = self.live_cooldown(GLOBAL_SEND_COOLDOWN_KEY)
+        target_wait = self.live_cooldown(f"rate-limit:cid:{target_cid}")
+        return max((wait for wait in (global_wait, target_wait) if wait is not None),
+                   key=lambda wait: wait.deadline, default=None)
+
+    def save_shared_send_cooldown(self, target_cid: str | None, deadline: datetime) -> LiveSendCooldown:
+        # Shared deadlines use keys disjoint from numeric UIDs.
+        key = GLOBAL_SEND_COOLDOWN_KEY if target_cid is None else f"rate-limit:cid:{target_cid}"
+        previous = self.live_cooldown(key)
+        if previous is not None and previous.deadline >= deadline:
+            return previous
+        cooldown = LiveSendCooldown(deadline, reason="rate_limit")
+        self.save_live_cooldown(key, cooldown)
+        return cooldown
 
     def add_send_batch(self, batch: SendBatch, deliveries: list[Delivery]) -> None:
         self.session.add(SendBatchRow(id=batch.id, run_id=batch.run_id, data=batch.model_dump(mode="json")))
@@ -276,11 +315,77 @@ class SendRepository(ReviewRepository):
         data = attempt.model_dump(mode="json")
         data["account_id"] = attempt.account_id
         data["pacing_wait_seconds"] = attempt.pacing_wait_seconds
+        if attempt.rate_limit_scope is not None:
+            data["rate_limit_scope"] = attempt.rate_limit_scope
+        if not attempt.post_attempted:
+            data["post_attempted"] = False
         self.session.merge(AttemptRow(batch_id=batch_id, delivery_id=delivery_id, number=attempt.number,
                                       data=data))
 
     def discard_unstarted_attempt(self, batch_id: str, delivery_id: str, number: int) -> None:
         self.session.delete(self.session.get(AttemptRow, (batch_id, delivery_id, number)))
+
+    def legacy_publication_receipts(self) -> list[tuple[TaskRecord, str | None, bool]]:
+        before = aliased(TaskEventRow)
+        after = TaskEventRow
+        # Older live settlements cleared the first marker. Older crash recovery left it set.
+        # Both recorded the first unknown without an explicit review marker in the same event.
+        transition = select(after.task_id).join(before, (before.task_id == after.task_id) & (
+            before.seq + 1 == after.seq
+        )).where(
+            after.task_id == TaskRow.id,
+            before.snapshot["checkpoint"]["publication"].as_string() == "dispatch",
+            after.snapshot["checkpoint"]["publication"].as_string() == "dispatch",
+            before.snapshot["checkpoint"]["publication_first_pending"].as_boolean().is_(True),
+            after.snapshot["checkpoint"]["publication_first_needs_review"].as_boolean().is_not(True),
+            before.snapshot["progress"]["unknown"].as_integer() == 0,
+            after.snapshot["progress"]["unknown"].as_integer() == 1,
+        ).correlate(TaskRow)
+        state = TaskEventRow.snapshot["state"].as_string()
+        before_pause = select(state).where(
+            TaskEventRow.task_id == TaskRow.id, TaskEventRow.seq < TaskRow.version, state != "paused",
+        ).order_by(TaskEventRow.seq.desc()).limit(1).correlate(TaskRow).scalar_subquery()
+        rows = self.session.execute(select(TaskRow, before_pause).join(SendQueueRow).where(
+            TaskRow.state.in_(("queued", "running", "backoff", "pausing", "paused")),
+            TaskRow.checkpoint["publication"].as_string() == "dispatch",
+            TaskRow.checkpoint["publication_first_needs_review"].as_boolean().is_not(True),
+            TaskRow.checkpoint["publication_first_delivery_id"].as_string().is_(None),
+            or_(TaskRow.progress["unknown"].as_integer() > 0,
+                TaskRow.checkpoint["publication_first_pending"].as_boolean().is_(True)),
+            transition.exists(),
+        )).all()
+        restored = []
+        for row, before_pause_state in rows:
+            first = self._first_unknown_attempt(row.id)
+            if first is None:
+                continue
+            delivery_id, attempt = first
+            if attempt.resolution in {"confirmed", "skip"} and row.checkpoint.get("publication_first_pending"):
+                # The old crash path never cleared this marker when the user resolved it.
+                restored.append((row.record(), None, False))
+            elif attempt.resolution is None:
+                delivery = self.delivery(row.id, delivery_id)
+                if delivery is not None and delivery.status == "unknown" and delivery.attempts[-1].number == attempt.number:
+                    was_pausing = row.state == "pausing" or (row.state == "paused" and before_pause_state == "pausing")
+                    restored.append((row.record(), delivery.id, was_pausing))
+        return restored
+
+    def _first_unknown_attempt(self, batch_id: str) -> tuple[str, Attempt] | None:
+        started_at = func.rtrim(AttemptRow.data["started_at"].as_string(), "Z")
+        finished_at = func.rtrim(AttemptRow.data["finished_at"].as_string(), "Z")
+        attempts = self.session.scalars(select(AttemptRow).where(
+            AttemptRow.batch_id == batch_id, AttemptRow.data["outcome"].as_string() == "unknown",
+        ).order_by(started_at, finished_at).limit(2)).all()
+        if not attempts:
+            return None
+        first = Attempt.model_validate(attempts[0].data)
+        if first.finished_at is None:
+            return None
+        if len(attempts) > 1:
+            other = Attempt.model_validate(attempts[1].data)
+            if (first.started_at, first.finished_at) == (other.started_at, other.finished_at):
+                return None
+        return attempts[0].delivery_id, first
 
     def recent_send_attempts(self, owner_id: str, account_id: str, limit: int) -> list[Attempt]:
         started = func.rtrim(AttemptRow.data["started_at"].as_string(), "Z")
@@ -296,7 +401,7 @@ class SendRepository(ReviewRepository):
             select(AttemptRow.data).join(SendBatchRow, SendBatchRow.id == AttemptRow.batch_id)
             .join(DeliveryRow, (DeliveryRow.batch_id == AttemptRow.batch_id) & (DeliveryRow.id == AttemptRow.delivery_id))
             .join(TaskRow, TaskRow.id == SendBatchRow.id)
-            .where(TaskRow.created_by == owner_id, SendBatchRow.data["mode"].as_string() == "live",
+            .where(TaskRow.created_by == owner_id,
                    attempt_account_id == account_id)
         )
         confirmed = self.session.execute(
@@ -321,7 +426,7 @@ class SendRepository(ReviewRepository):
         rows = self.session.scalars(
             select(deadline).join(SendBatchRow, SendBatchRow.id == TaskEventRow.task_id)
             .join(TaskRow, TaskRow.id == SendBatchRow.id)
-            .where(TaskRow.created_by == owner_id, SendBatchRow.data["mode"].as_string() == "live",
+            .where(TaskRow.created_by == owner_id,
                    SendBatchRow.data["account_id"].as_string() == account_id,
                    deadline > after.isoformat().removesuffix("+00:00"),
                    deadline <= through.isoformat().removesuffix("+00:00"))
@@ -347,17 +452,17 @@ class SendRepository(ReviewRepository):
         return self._attach_attempts(batch_id, [Delivery.model_validate(row.data)])[0] if row else None
 
     def count_deliveries(self, batch_id: str, status: DeliveryFilter | None, *, role: BilibiliAccountRole | None = None,
-                         primary_only: bool = False, include_resending: bool = False) -> int:
+                         primary_only: bool = False) -> int:
         query = select(func.count()).select_from(DeliveryRow).where(DeliveryRow.batch_id == batch_id)
         if status is not None:
-            query = query.where(delivery_status_matches(status, include_resending=include_resending))
+            query = query.where(delivery_status_matches(status))
         if role is not None:
             query = query.where(delivery_role_matches(role, primary_only=primary_only))
         return self.session.execute(query).scalar_one()
 
     def deliveries(self, batch_id: str, status: DeliveryFilter | None, after: str, count: int,
                    *, offset: int = 0, role: BilibiliAccountRole | None = None,
-                   primary_only: bool = False, include_resending: bool = False) -> list[Delivery]:
+                   primary_only: bool = False) -> list[Delivery]:
         query = select(DeliveryRow.data).where(DeliveryRow.batch_id == batch_id)
         order = (DeliveryRow.id,)
         if status == "active":
@@ -369,11 +474,20 @@ class SendRepository(ReviewRepository):
         else:
             query = query.where(DeliveryRow.id > after)
         if status is not None:
-            query = query.where(delivery_status_matches(status, include_resending=include_resending))
+            query = query.where(delivery_status_matches(status))
         if role is not None:
             query = query.where(delivery_role_matches(role, primary_only=primary_only))
         rows = self.session.scalars(query.order_by(*order).limit(count).offset(offset))
         return self._attach_attempts(batch_id, [Delivery.model_validate(row) for row in rows])
+
+    def has_pending_uploader_comments(self, batch_id: str) -> bool:
+        return self.session.scalar(select(DeliveryRow.id).where(
+            DeliveryRow.batch_id == batch_id, DeliveryRow.status == "pending",
+            DeliveryRow.data["item"]["checkbox_type"].as_integer() == 4,
+        ).limit(1)) is not None
+
+    def has_send_attempts(self, batch_id: str) -> bool:
+        return self.session.scalar(select(AttemptRow.number).where(AttemptRow.batch_id == batch_id).limit(1)) is not None
 
     def next_pending_delivery(self, batch_id: str, role: BilibiliAccountRole | None) -> Delivery | None:
         query = select(DeliveryRow.data).where(DeliveryRow.batch_id == batch_id, DeliveryRow.status == "pending")

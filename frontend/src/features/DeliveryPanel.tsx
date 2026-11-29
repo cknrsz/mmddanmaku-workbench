@@ -82,14 +82,31 @@ const attemptLabels = {
   in_flight: "发送中", confirmed: "已确认", rejected: "明确拒绝", limited: "限流", blocked: "发送暂停", unknown: "结果未知",
 };
 const resolutionLabels = { confirmed: "人工确认", skip: "人工跳过", retry: "人工允许重发" };
+const accountRoleLabels = { primary: "主账号", secondary: "次账号" };
+const notStartedCodes = new Set(["bilibili_send_not_started", "bilibili_send_connection_retries_exhausted"]);
+
+export function deliveryAccountRole(row: Delivery, primaryOnly = false): BilibiliAccountRole | null {
+  if (row.status === "pending") return primaryOnly ? "primary" : row.item.account_role ?? "primary";
+  return row.attempts.at(-1)?.account_role ?? row.item.account_role ??
+    (row.attempts.length ? "primary" : null);
+}
+
+export function deliveryAttemptRole(attempt: Delivery["attempts"][number], row: Delivery): BilibiliAccountRole {
+  return attempt.account_role ?? row.item.account_role ?? "primary";
+}
+
 const errorLabels: Record<string, string> = {
   delivery_unknown: "回执未确认", delivery_rejected: "发送器明确拒绝", send_rate_limited: "发送限流",
   unsupported_effect: "效果不支持", manual_skip: "人工跳过", duplicate_live_delivery: "已有真实投递记录",
+  send_uploader_not_owner: "发送账号不是稿件所有者，已跳过 UP 主弹幕",
+  send_uploader_owner_unknown: "无法核实稿件所有者",
   unstable_source: "缺少稳定弹幕 ID", bilibili_delivery_rejected: "B 站明确拒绝", bilibili_video_unavailable: "B 站视频不可用",
   bilibili_credential_missing: "登录凭据缺失", bilibili_credential_rejected: "B 站未确认登录",
   bilibili_send_disabled: "真实投递权限已关闭", bilibili_account_changed: "B 站账号已更换",
   credential_store_unavailable: "无法读取 B 站登录凭据", bilibili_access_denied: "B 站拒绝发送或要求验证",
   bilibili_sdk_missing: "缺少 B 站接入依赖",
+  bilibili_send_not_started: "建立发送连接失败，弹幕尚未发出",
+  bilibili_send_connection_retries_exhausted: "多次未能建立发送连接，弹幕尚未发出",
 };
 
 function DeliveryError({ error_code: code, bilibili_error: bilibili }: Pick<Delivery, "error_code" | "bilibili_error">) {
@@ -104,11 +121,9 @@ function DeliveryError({ error_code: code, bilibili_error: bilibili }: Pick<Deli
   </div>;
 }
 
-function deliveryStatusLabel(row: Delivery) {
-  return row.resending && row.status === "pending" ? "等待重发" : statuses[row.status];
-}
-
-function DeliveryDetails({ row, trigger, onClose }: { row: Delivery; trigger: HTMLButtonElement; onClose: () => void }) {
+function DeliveryDetails({ row, trigger, primaryOnly, onClose }: {
+  row: Delivery; trigger: HTMLButtonElement; primaryOnly: boolean; onClose: () => void;
+}) {
   const close = useRef<HTMLButtonElement>(null);
   const content = useRef<HTMLDivElement>(null);
 
@@ -145,10 +160,10 @@ function DeliveryDetails({ row, trigger, onClose }: { row: Delivery; trigger: HT
           className="min-h-0 space-y-4 overflow-y-auto overscroll-contain break-words p-4 text-sm focus-visible:-outline-offset-2 sm:p-6">
           <div className="space-y-2 rounded-lg border border-line bg-canvas px-4 py-3">
             <span className="inline-block rounded-md bg-accent-selected px-2 py-0.5 text-xs font-medium text-accent-strong">
-              {deliveryStatusLabel(row)}
+              {statuses[row.status]}
             </span>
             <p className="whitespace-pre-wrap leading-relaxed">{row.item.text}</p>
-            <p className="text-xs"><SendAttributes item={row.item} /></p>
+            <p className="text-xs"><SendAttributes item={row.item} accountRole={deliveryAccountRole(row, primaryOnly)} /></p>
           </div>
           <DeliveryError error_code={row.error_code} bilibili_error={row.bilibili_error} />
           {row.receipt && <p className="break-all text-ink-secondary">回执 {row.receipt}</p>}
@@ -157,7 +172,9 @@ function DeliveryDetails({ row, trigger, onClose }: { row: Delivery; trigger: HT
             <h3 id="delivery-attempts-title" className="mb-2 font-semibold">尝试记录（{row.attempts.length}）</h3>
             <ol className="divide-y divide-line rounded-lg border border-line">
               {row.attempts.map((attempt) => <li key={attempt.number} className="space-y-1 px-4 py-3">
-                <p className="font-medium">第 {attempt.number} 次 · {attemptLabels[attempt.outcome]}</p>
+                <p className="font-medium">第 {attempt.number} 次 · {
+                  attempt.error_code && notStartedCodes.has(attempt.error_code) ? "尚未发出" : attemptLabels[attempt.outcome]
+                } · {accountRoleLabels[deliveryAttemptRole(attempt, row)]}</p>
                 <p className="text-xs text-ink-muted">
                   {new Date(attempt.started_at).toLocaleString()}
                   {attempt.finished_at && ` → ${new Date(attempt.finished_at).toLocaleTimeString()}`}
@@ -179,7 +196,18 @@ function DeliveryDetails({ row, trigger, onClose }: { row: Delivery; trigger: HT
 
 type DeliveryPanelProps = {
   task: Task; csrf: string; onTask: (task: Task) => void; onRetry: (task: Task) => void; onUnauthorized: () => void;
+  onTaskMissing: (taskId: string) => void;
 };
+
+export function deliveryResendConfirmation(task: Task) {
+  if (task.state === "paused" && task.checkpoint.publication_first_delivery_id) {
+    return { title: "将这条弹幕重新加入待投递队列？", message: "本批次保持暂停，点击恢复后继续发送。", confirmLabel: "加入队列" };
+  }
+  if (task.state === "paused") {
+    return { title: "重新发送这条弹幕并恢复本批次？", message: "本批次其他待投递弹幕也会继续发送。", confirmLabel: "重发并恢复" };
+  }
+  return { title: "重新发送这条弹幕？", confirmLabel: "重新发送" };
+}
 
 export function DeliveryPanel({ dual, ...props }: DeliveryPanelProps & { dual: boolean }) {
   const [pending, setPending] = useState(false);
@@ -191,7 +219,7 @@ export function DeliveryPanel({ dual, ...props }: DeliveryPanelProps & { dual: b
   </div>;
 }
 
-function DeliveryColumn({ task, csrf, onTask, onRetry, onUnauthorized, role, pending, setPending }: DeliveryPanelProps & {
+function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthorized, role, pending, setPending }: DeliveryPanelProps & {
   role?: BilibiliAccountRole; pending: boolean; setPending: (pending: boolean) => void;
 }) {
   const { confirm } = useQuestion();
@@ -225,12 +253,11 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onUnauthorized, role, pen
   const withdrawing = [...motions.values()].some((motion) => motion.kind === "withdrawn");
   const totalCount = page?.total_count;
 
-  const [mode, setMode] = useState<DeliveryPage["batch"]["mode"]>();
   const resendView = status === "withdrawn" || status === "skipped" || status === "failed";
-  const animate = status === "active" || resendView;
+  const animate = status === "active";
   const freshPage = page?.task_version === task.version;
   const needsDecision = awaitingSendDecision(task);
-  const canRetry = needsDecision || (mode === "live" && task.state === "failed" && task.progress.failed > 0);
+  const canRetry = needsDecision || (page && task.state === "failed" && task.progress.failed > 0);
 
   useEffect(() => {
     if (totalCount !== undefined && !withdrawing) {
@@ -279,24 +306,30 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onUnauthorized, role, pen
             result.tracked_items?.find((row) => row.id === current.row.id);
           return row ? { ...current, row } : current;
         });
-        setMode(result.batch.mode);
       }
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && error.status === 401) onUnauthorized();
+      else if (error instanceof ApiError && error.status === 404) onTaskMissing(task.id);
       else setLoadError(error instanceof Error ? error.message : "读取投递明细失败");
     });
     return () => controller.abort();
-  }, [task.id, task.version, status, pageNumber, pageSize, refresh, animate, detailsId, onUnauthorized, role]);
+  }, [task.id, task.version, status, pageNumber, pageSize, refresh, animate, detailsId, onTaskMissing, onUnauthorized, role]);
+
+  function handleActionError(error: unknown, fallback: string) {
+    if (error instanceof ApiError && error.status === 401) onUnauthorized();
+    else setActionError(error instanceof Error ? error.message : fallback);
+    if (error instanceof ApiError && error.status === 409) {
+      return getTask(task.id).catch(() => undefined).then((latest) => {
+        if (latest) onRetry(latest);
+      });
+    }
+  }
 
   async function changePendingDelivery(row: Delivery, action: "withdraw" | "resend") {
     if (pending || !freshPage) return;
     const resend = action === "resend";
-    if (resend && !await confirm({
-      title: task.state === "paused" ? "重新发送这条弹幕并恢复本批次？" : "重新发送这条弹幕？",
-      message: task.state === "paused" ? "本批次其他待投递弹幕也会继续发送。" : undefined,
-      confirmLabel: task.state === "paused" ? "重发并恢复" : "重新发送",
-    })) return;
+    if (resend && !await confirm(deliveryResendConfirmation(task))) return;
     setPending(true);
     setActionError("");
     if (!resend) withdrawingId.current = row.id;
@@ -306,12 +339,8 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onUnauthorized, role, pen
       else onTask(next);
     } catch (error) {
       if (withdrawingId.current === row.id) withdrawingId.current = undefined;
-      if (error instanceof ApiError && error.status === 401) onUnauthorized();
-      else setActionError(error instanceof Error ? error.message : resend ? "重新发送失败" : "撤销发送失败");
-      if (error instanceof ApiError && error.status === 409) {
-        const latest = await getTask(task.id).catch(() => undefined);
-        if (latest) onRetry(latest);
-      }
+      const refreshTask = handleActionError(error, resend ? "重新发送失败" : "撤销发送失败");
+      if (refreshTask) await refreshTask;
     } finally {
       setRefresh((value) => value + 1);
       setPending(false);
@@ -333,14 +362,8 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onUnauthorized, role, pen
       if (resumed) onRetry(next);
       else onTask(next);
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onUnauthorized();
-      else {
-        setActionError(error instanceof Error ? error.message : "保存核对结果失败");
-        if (error instanceof ApiError && error.status === 409) {
-          const latest = await getTask(task.id).catch(() => undefined);
-          if (latest) onRetry(latest);
-        }
-      }
+      const refreshTask = handleActionError(error, "保存核对结果失败");
+      if (refreshTask) await refreshTask;
     } finally {
       setRefresh((value) => value + 1);
       setPending(false);
@@ -360,12 +383,8 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onUnauthorized, role, pen
         onTask(await continueDeliveryQueue(task, csrf));
       }
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onUnauthorized();
-      else setActionError(error instanceof Error ? error.message : "保存投递决定失败");
-      if (error instanceof ApiError && error.status === 409) {
-        const latest = await getTask(task.id).catch(() => undefined);
-        if (latest) onRetry(latest);
-      }
+      const refreshTask = handleActionError(error, "保存投递决定失败");
+      if (refreshTask) await refreshTask;
     } finally {
       setPending(false);
     }
@@ -449,26 +468,23 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onUnauthorized, role, pen
               }}>
               <div className="flex min-w-0 items-center gap-3">
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <p className="truncate" title={row.item.text}><strong>{deliveryStatusLabel(row)}</strong>
+                  <p className="truncate" title={row.item.text}><strong>{statuses[row.status]}</strong>
                     {" · "}{row.item.text}
                     {(motion?.kind === "sent" || motion?.kind === "withdrawn"
                       ? motion.wasDizzy : Boolean(motion) || hasDeliveryError(row)) &&
                       <span className="delivery-dizzy" aria-hidden="true" />}
                   </p>
                   <p className="truncate text-xs"><SendAttributes item={row.item}
-                    accountRole={row.status === "pending"
-                      ? task.checkpoint.primary_only ? "primary" : row.item.account_role ?? "primary"
-                      : row.attempts.at(-1)?.account_role ?? row.item.account_role ??
-                        (row.attempts.length ? "primary" : null)} /></p>
+                    accountRole={deliveryAccountRole(row, task.checkpoint.primary_only)} /></p>
                   {!motion && <button type="button" className="block rounded text-xs leading-5 text-accent hover:underline"
                     aria-haspopup="dialog" onClick={(event) => setDetails({ row, trigger: event.currentTarget })}>
                     详细信息
                   </button>}
                 </div>
-                {!motion && mode === "live" && row.status === "pending" && <button type="button"
+                {!motion && row.status === "pending" && <button type="button"
                   className="secondary shrink-0 px-2.5 py-1.5 text-xs" disabled={pending || !freshPage}
                   onClick={() => void changePendingDelivery(row, "withdraw")}>撤销发送</button>}
-                {!motion && resendView && mode === "live" && row.status === status && <button type="button"
+                {!motion && row.can_resend && resendView && row.status === status && <button type="button"
                   className="primary shrink-0 px-2.5 py-1.5 text-xs"
                   disabled={pending || !freshPage || task.state === "pausing" || task.state === "cancelling" || task.progress.unknown > 0}
                   onClick={() => void changePendingDelivery(row, "resend")}>重新发送</button>}
@@ -484,7 +500,8 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onUnauthorized, role, pen
         </li>)}
       </ul>}
     </div>
-    {details && <DeliveryDetails {...details} onClose={() => setDetails(undefined)} />}
+    {details && <DeliveryDetails {...details} primaryOnly={task.checkpoint.primary_only ?? false}
+      onClose={() => setDetails(undefined)} />}
     <div className="min-h-[1.875rem] shrink-0">
       {totalPages > 0 && <Pagination label={`${title}分页`} page={currentPage} totalPages={totalPages}
         disabled={pending} onPageChange={move} />}

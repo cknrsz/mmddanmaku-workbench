@@ -1,8 +1,11 @@
+from __future__ import annotations
+
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
-from danmaku.domain.workbench import Bvid, Command, NumericId, PageNumber, ReasoningEffort, ResourceId
+from danmaku.domain.workbench import Bvid, Command, NumericId, Page, PageNumber, ReasoningEffort, ResourceId
 
 DownloadMode = Literal["mock", "bilibili"]
 SubtitleEncoding = Literal["utf-8", "utf-16", "gb18030", "shift_jis"]
@@ -19,6 +22,7 @@ class VideoPart(BaseModel):
     duration_ms: Annotated[int, Field(gt=0)]
     title: str
     video_title: str | None = None
+    owner_id: NumericId | None = None
 
 
 class CidPart(Command):
@@ -80,7 +84,10 @@ class Snapshot(BaseModel):
     item_count: int = 0
     sequence: int | None = None
     members: list[str] = Field(default_factory=list)
+    member_parts: dict[str, SourcePart] = Field(default_factory=dict, exclude=True)
     merged_name: str | None = Field(default=None, exclude=True)
+    content_hash: str | None = Field(default=None, exclude=True)
+    last_pull: PullStatus | None = None
 
     @computed_field
     @property
@@ -91,6 +98,13 @@ class Snapshot(BaseModel):
         if isinstance(self.part, CidPart):
             return f"{prefix}CID {self.part.cid}"
         return f"{prefix}{self.part.video_title or self.part.title} P{self.part.page} {self.part.bvid}"
+
+
+class PullStatus(BaseModel):
+    task_id: str
+    completed_at: datetime | None = None
+    previous_completed_at: datetime | None = None
+    unchanged: bool = False
 
 
 class SnapshotMerge(Command):
@@ -107,13 +121,22 @@ class ReviewReady(Command):
     revision: Annotated[int, Field(strict=True, ge=0)]
 
 
+class ReviewConfirmation(ReviewReady):
+    token: ResourceId | None = None
+
+
 class Workflow(BaseModel):
     snapshot_id: str | None = None
     japanese_subtitle_id: str | None = None
     chinese_subtitle_id: str | None = None
     analysis_id: str | None = None
-    reasoning_effort: ReasoningEffort | None = None
-    review: ReviewReady | None = None
+    reasoning_effort: ReasoningEffort | None = Field(
+        default=None, json_schema_extra={"deprecated": True},
+    )
+    review: ReviewConfirmation | None = None
+
+    def with_inputs(self, **changes: str | None) -> "Workflow":
+        return self.model_copy(update={**changes, "analysis_id": None, "review": None})
 
 
 class SnapshotItem(BaseModel):
@@ -123,6 +146,10 @@ class SnapshotItem(BaseModel):
     font_size: int
     color_rgb: int | None
     mode: int
+
+
+class SnapshotItemPage(Page[SnapshotItem]):
+    total_count: int
 
 
 class SourceBatch(BaseModel):
@@ -168,4 +195,5 @@ class ProjectInputs(BaseModel):
     snapshots: list[Snapshot]
     subtitles: list[SubtitleVersion]
     send_in_queue: bool
+    merge_snapshot_ids: list[str] = Field(default_factory=list)
     workflow: Workflow | None = None

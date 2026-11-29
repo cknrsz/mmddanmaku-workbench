@@ -7,7 +7,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, mapped_col
 
 from danmaku.domain.publication import Publication
 from danmaku.domain.workbench import (
-    Project, ProjectTaskState, SendQueueStatus, Task, TaskKind, TaskRecord, TaskState, TERMINAL_STATES, WorkbenchError,
+    DownloadCheckpoint, DownloadSource, Project, ProjectTaskState, SendQueueStatus, Task, TaskKind, TaskRecord,
+    SendCreate, TaskState, TaskView, TASK_HISTORY_STATES, TERMINAL_STATES, WorkbenchError,
 )
 
 
@@ -26,6 +27,7 @@ class ProjectRow(Base):
     target_bvid: Mapped[str]
     source_page: Mapped[int]
     target_page: Mapped[int]
+    repost_notice_text: Mapped[str | None]
 
     def dto(self, creation_order: int) -> Project:
         return Project(id=self.id, creation_order=creation_order, name=self.name,
@@ -82,14 +84,30 @@ class TaskRow(Base):
     error: Mapped[dict | None] = mapped_column(JSON)
 
     def snapshot(self) -> Task:
-        return Task.model_validate(self, from_attributes=True)
+        task = Task.model_validate(self, from_attributes=True)
+        if self.kind == "download" and self.inputs.get("mode") == "bilibili":
+            checkpoint = task.checkpoint
+            assert isinstance(checkpoint, DownloadCheckpoint)
+            if checkpoint.source is None:
+                cid = self.inputs.get("source_cid")
+                checkpoint.source = (DownloadSource(source_cid=cid) if cid is not None
+                                     else DownloadSource(source_bvid=self.source_bvid, source_page=self.source_page))
+        return task
 
     def record(self) -> TaskRecord:
+        inputs = self.inputs
+        explicit_secondary = None
+        if self.kind == "send":
+            inputs = dict(inputs)
+            # Migrations before v34 still load live tasks with their legacy mode field.
+            inputs.pop("mode", None)
+            explicit_secondary = inputs.pop("secondary_confirmation_explicit", None)
         return TaskRecord(
             task=self.snapshot(),
             created_by=self.created_by,
             idempotency_key=self.idempotency_key,
-            inputs=self.inputs,
+            inputs=inputs,
+            secondary_confirmation_explicit=explicit_secondary,
             source_bvid=self.source_bvid,
             source_page=self.source_page,
             attempts=self.attempts,
@@ -125,6 +143,7 @@ class PublicationRow(Base):
     checking: Mapped[bool]
     due_observed: Mapped[bool]
     time_checked: Mapped[bool]
+    release_state: Mapped[str | None]
 
     def dto(self) -> Publication:
         return Publication(**{column.name: getattr(self, column.name) for column in self.__table__.columns})
@@ -134,15 +153,19 @@ class SqliteRepository:
     def __init__(self, session: Session):
         self.session = session
 
-    def add_project(self, owner_id: str, project: Project) -> Project:
+    def add_project(self, owner_id: str, project: Project, *, repost_notice_text: str | None) -> Project:
         self.session.add(ProjectRow(owner_id=owner_id, id=project.id, name=project.name,
                                     source_bvid=project.source_bvid or "", source_page=project.source_page or 0,
-                                    target_bvid=project.target_bvid, target_page=project.target_page))
+                                    target_bvid=project.target_bvid, target_page=project.target_page,
+                                    repost_notice_text=repost_notice_text))
         self.session.flush()
         order = ProjectOrderRow(project_id=project.id)
         self.session.add(order)
         self.session.flush()
         return project.model_copy(update={"creation_order": order.order})
+
+    def project_repost_notice_text(self, project_id: str) -> str | None:
+        return self.session.scalar(select(ProjectRow.repost_notice_text).where(ProjectRow.id == project_id))
 
     def existing_target_parts(self, owner_id: str, bvids: set[str]) -> set[tuple[str, int]]:
         query = select(ProjectRow.target_bvid, ProjectRow.target_page).where(
@@ -162,6 +185,40 @@ class SqliteRepository:
 
     def delete_publication(self, project_id: str) -> None:
         self.session.execute(delete(PublicationRow).where(PublicationRow.project_id == project_id))
+
+    def detach_publication(self, task_id: str) -> None:
+        self.session.execute(update(PublicationRow).where(PublicationRow.task_id == task_id).values(
+            task_id=None, check_after=0, checks=0, overdue=False, checking=False, due_observed=False,
+            time_checked=False, release_state=None,
+        ))
+
+    @staticmethod
+    def _publication_released():
+        checkpoint = TaskEventRow.snapshot["checkpoint"]
+        return or_(checkpoint["publication"].as_string().in_(("dispatch", "returned")),
+                   checkpoint["publication_confirmed_public"].as_boolean().is_(True))
+
+    def unpublished_batch(self, project_id: str) -> str | None:
+        # A reactivated batch keeps its original creation order.
+        released = select(TaskEventRow.task_id).join(TaskRow).where(
+            TaskRow.project_id == project_id,
+            self._publication_released(),
+        ).limit(1)
+        if self.session.scalar(released) is not None:
+            return None
+        pending = select(TaskEventRow.task_id).where(
+            TaskEventRow.task_id == TaskRow.id, TaskEventRow.snapshot["checkpoint"]["publication"].as_string() == "pending",
+        ).exists()
+        return self.session.scalar(select(TaskRow.id).where(
+            TaskRow.project_id == project_id, TaskRow.kind == "send", pending,
+        ).order_by(TaskRow.order.desc()).limit(1))
+
+    def publication_released(self, task_id: str) -> bool:
+        query = select(TaskEventRow.task_id).where(
+            TaskEventRow.task_id == task_id,
+            self._publication_released(),
+        ).limit(1)
+        return self.session.scalar(query) is not None
 
     def pending_publications(self, owner_id: str, *, overdue_only: bool = False,
                              first_only: bool = False) -> list[Publication]:
@@ -212,33 +269,34 @@ class SqliteRepository:
         ).where(ProjectCompletionRow.project_id.in_(project_ids))).all())
 
     def project_task_states(self, project_ids: list[str]) -> dict[str, set[ProjectTaskState]]:
-        live_send = (TaskRow.kind == "send") & (TaskRow.inputs["mode"].as_string() == "live")
+        is_send = TaskRow.kind == "send"
         send_started = (
-            live_send & TaskRow.checkpoint["started"].as_boolean().is_(True)
+            is_send & TaskRow.checkpoint["started"].as_boolean().is_(True)
             & TaskRow.checkpoint["waiting_after_priority"].as_boolean().is_not(True)
         )
         progress = TaskRow.progress
         send_complete = (
-            live_send & (progress["done"].as_integer() == progress["total"].as_integer())
+            is_send & (progress["done"].as_integer() == progress["total"].as_integer())
             & (func.coalesce(progress["failed"].as_integer(), 0) == 0)
             & (func.coalesce(progress["unknown"].as_integer(), 0) == 0)
         )
         unknown = func.coalesce(progress["unknown"].as_integer(), 0)
-        send_needs_review = live_send & (unknown > 0) & (
-            progress["done"].as_integer() + unknown == progress["total"].as_integer()
+        send_needs_review = is_send & (unknown > 0) & (
+            (progress["done"].as_integer() + unknown == progress["total"].as_integer())
+            | TaskRow.checkpoint["publication_first_needs_review"].as_boolean().is_(True)
         )
-        send_partial_failure = live_send & TaskRow.state.in_(("failed", "needs_review")) & (
+        send_partial_failure = is_send & TaskRow.state.in_(("failed", "needs_review")) & (
             func.coalesce(progress["failed"].as_integer(), 0) > 0
         ) & (progress["done"].as_integer() + unknown == progress["total"].as_integer())
-        state_columns = (TaskRow.project_id, TaskRow.kind, TaskRow.state, live_send, send_started,
+        state_columns = (TaskRow.project_id, TaskRow.kind, TaskRow.state, send_started,
                          send_complete, send_needs_review, send_partial_failure)
         rows = self.session.execute(select(*state_columns, func.max(TaskRow.order)).where(
             TaskRow.project_id.in_(project_ids),
         ).group_by(*state_columns))
         states: dict[str, set[ProjectTaskState]] = {}
-        for project_id, kind, state, live, started, complete, needs_review, partial_failure, order in rows:
+        for project_id, kind, state, started, complete, needs_review, partial_failure, order in rows:
             states.setdefault(project_id, set()).add(
-                ProjectTaskState(kind, state, bool(live), bool(started), bool(complete), bool(needs_review), bool(partial_failure), order)
+                ProjectTaskState(kind, state, bool(started), bool(complete), bool(needs_review), bool(partial_failure), order)
             )
         return states
 
@@ -265,6 +323,7 @@ class SqliteRepository:
 
     def tasks(
         self, project_id: str, after: str, count: int, state: TaskState | None, kind: str | None = None,
+        view: TaskView | None = None,
     ) -> list[Task]:
         query = select(TaskRow).where(TaskRow.project_id == project_id)
         if after:
@@ -277,6 +336,10 @@ class SqliteRepository:
             query = query.where(TaskRow.order < cursor_order)
         if state is not None:
             query = query.where(TaskRow.state == state)
+        if view == "attention":
+            query = query.where(TaskRow.state.not_in(TASK_HISTORY_STATES))
+        elif view == "history":
+            query = query.where(TaskRow.state.in_(TASK_HISTORY_STATES))
         if kind is not None:
             query = query.where(TaskRow.kind == kind)
         rows = self.session.scalars(query.order_by(TaskRow.order.desc()).limit(count))
@@ -298,7 +361,10 @@ class SqliteRepository:
         }
         task = record.task
         if task.version == 1:
-            row = TaskRow(**record.model_dump(exclude={"task"}), **values)
+            data = record.model_dump(exclude={"task"})
+            if isinstance(record.inputs, SendCreate):
+                data["inputs"]["secondary_confirmation_explicit"] = record.inputs.confirmation.explicit_secondary
+            row = TaskRow(**data, **values)
             self.session.add(row)
             self.session.flush()
             task = row.snapshot()
@@ -315,33 +381,33 @@ class SqliteRepository:
         ))
         if task.kind == "send":
             if task.state == "queued" and task.checkpoint.publication != "pending":
-                self.session.execute(insert(SendQueueRow).values(task_id=task.id).on_conflict_do_nothing(
-                    index_elements=[SendQueueRow.task_id],
-                ))
+                self.enqueue_send(task.id)
             elif task.state in TERMINAL_STATES:
                 self.session.execute(delete(SendQueueRow).where(SendQueueRow.task_id == task.id))
-                self.session.execute(delete(PublicationRow).where(PublicationRow.task_id == task.id))
+                if task.checkpoint.publication == "returned" or task.checkpoint.publication_confirmed_public:
+                    self.session.execute(delete(PublicationRow).where(PublicationRow.task_id == task.id))
+                else:
+                    self.detach_publication(task.id)
         return task
 
-    def due(
-        self, now: datetime, *, sending: bool, ignore_deadline: bool = False, kind: TaskKind | None = None,
-    ) -> TaskRecord | None:
-        query = select(TaskRow).where(TaskRow.state.in_(("queued", "backoff")))
+    def enqueue_send(self, task_id: str) -> None:
+        self.session.execute(insert(SendQueueRow).values(task_id=task_id).on_conflict_do_nothing(
+            index_elements=[SendQueueRow.task_id],
+        ))
+
+    def due(self, now: datetime, *, kind: TaskKind | None = None) -> TaskRecord | None:
+        active = aliased(TaskRow)
+        busy = select(active.id).where(
+            active.project_id == TaskRow.project_id, active.kind == TaskRow.kind,
+            active.state.in_(("running", "pausing")),
+        ).exists()
+        query = select(TaskRow).where(
+            TaskRow.state.in_(("queued", "backoff")),
+            or_(TaskRow.next_attempt_at.is_(None), TaskRow.next_attempt_at <= schedule_key(now)),
+            TaskRow.kind != "send", ~busy,
+        ).order_by(TaskRow.order)
         if kind is not None:
             query = query.where(TaskRow.kind == kind)
-        if not ignore_deadline:
-            query = query.where(or_(TaskRow.next_attempt_at.is_(None),
-                                    TaskRow.next_attempt_at <= schedule_key(now)))
-        if sending:
-            # A paused, delayed or in-flight head keeps its place until it finishes.
-            query = query.where(TaskRow.id == self._send_queue_head_id())
-        else:
-            active = aliased(TaskRow)
-            busy = select(active.id).where(
-                active.project_id == TaskRow.project_id, active.kind == TaskRow.kind,
-                active.state.in_(("running", "pausing")),
-            ).exists()
-            query = query.where(TaskRow.kind != "send", ~busy).order_by(TaskRow.order)
         row = self.session.scalar(query.limit(1))
         return row.record() if row else None
 
@@ -432,20 +498,12 @@ class SqliteRepository:
             for project_id, position, total in rows
         }
 
-    def retired_send_tasks(self) -> list[TaskRecord]:
-        rows = self.session.scalars(select(TaskRow).where(
-            TaskRow.kind == "send", TaskRow.state.not_in(TERMINAL_STATES),
-            or_(TaskRow.inputs["mode"].as_string() == "mock", TaskRow.inputs["mode"].as_string().is_(None)),
-        ))
-        return [row.record() for row in rows]
-
     def interrupted(self) -> list[TaskRecord]:
         rows = self.session.scalars(select(TaskRow).where(or_(
             TaskRow.state.in_(("running", "pausing", "cancelling")),
             (TaskRow.kind == "classify") & TaskRow.state.in_(("queued", "backoff"))
             & (TaskRow.error["retryable"].as_boolean().is_(True)),
-            (TaskRow.kind == "send") & TaskRow.state.in_(("queued", "backoff"))
-            & (TaskRow.inputs["mode"].as_string() == "live"),
+            (TaskRow.kind == "send") & TaskRow.state.in_(("queued", "backoff")),
         )))
         return [row.record() for row in rows]
 
@@ -462,7 +520,7 @@ class SqliteRepository:
             .join(TaskEventRow, (TaskEventRow.task_id == TaskRow.id) & (TaskEventRow.seq == before_pause))
             .where(
                 ProjectRow.owner_id == owner_id, TaskRow.kind == "send", TaskRow.state == "paused",
-                TaskRow.inputs["mode"].as_string() == "live", TaskRow.error["code"].as_string() == error_code,
+                TaskRow.error["code"].as_string() == error_code,
             ).order_by(SendQueueRow.position)
         )
         return [

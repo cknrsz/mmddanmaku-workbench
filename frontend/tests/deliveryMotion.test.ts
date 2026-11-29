@@ -1,10 +1,10 @@
 import { expect, it } from "vitest";
-import type { Delivery, DeliveryAttempt, DeliveryPage } from "../src/api/workbench";
-import { updateDeliveryView } from "../src/features/DeliveryPanel";
+import type { Delivery, DeliveryAttempt, DeliveryPage, Task } from "../src/api/workbench";
+import { deliveryAccountRole, deliveryAttemptRole, deliveryResendConfirmation, updateDeliveryView } from "../src/features/DeliveryPanel";
 
 const withdrawn: Delivery = {
   id: "000000000001",
-  status: "withdrawn", resending: false, error_code: null, bilibili_error: null, receipt: null, delivered_at: null,
+  status: "withdrawn", resending: false, can_resend: true, error_code: null, bilibili_error: null, receipt: null, delivered_at: null,
   item: {
     item_id: "id:101", time_ms: 1000, text: "合成弹幕", font_size: 25, color_rgb: 0xFFFFFF,
     mode: 1, checkbox_type: 0, effect_differences: [],
@@ -16,6 +16,37 @@ const started: DeliveryAttempt = {
   error_code: null, bilibili_error: null, receipt: null, resolution: null, resolved_by: null, resolved_at: null,
 };
 const sending: Delivery = { ...withdrawn, status: "in_flight", resending: true, attempts: [started] };
+
+it("offers to queue a resend without resuming a paused first publication batch", () => {
+  const task: Task = {
+    id: "synthetic-task", project_id: "synthetic-project", kind: "send", state: "paused", creation_order: 1, version: 4,
+    progress: { done: 1, total: 2, failed: 0, skipped: 1, unknown: 0, withdrawn: 0 },
+    checkpoint: { publication_first_delivery_id: withdrawn.id }, next_attempt_at: null, error: null,
+  };
+  expect(deliveryResendConfirmation(task)).toMatchObject({ confirmLabel: "加入队列", message: "本批次保持暂停，点击恢复后继续发送。" });
+  expect(deliveryResendConfirmation({ ...task, checkpoint: {} }).confirmLabel).toBe("重发并恢复");
+});
+
+it("uses the latest actual attempt role for rows and each attempt, with legacy fallbacks", () => {
+  const secondaryAssignment: Delivery = {
+    ...withdrawn,
+    status: "confirmed",
+    item: { ...withdrawn.item, account_role: "secondary" },
+    attempts: [
+      { ...started, outcome: "rejected", finished_at: "2026-01-01T00:00:01Z", account_role: "secondary" },
+      { ...started, number: 2, outcome: "confirmed", finished_at: "2026-01-01T00:00:02Z", account_role: "primary" },
+    ],
+  };
+  expect(deliveryAccountRole(secondaryAssignment)).toBe("primary");
+  expect(secondaryAssignment.attempts.map((attempt) => deliveryAttemptRole(attempt, secondaryAssignment)))
+    .toEqual(["secondary", "primary"]);
+  expect(deliveryAccountRole({ ...secondaryAssignment, attempts: [] })).toBe("secondary");
+  const pending = { ...secondaryAssignment, status: "pending" as const };
+  expect(deliveryAccountRole(pending)).toBe("secondary");
+  expect(deliveryAccountRole(pending, true)).toBe("primary");
+  expect(deliveryAccountRole({ ...secondaryAssignment, item: { ...secondaryAssignment.item, account_role: undefined }, attempts: [started] }))
+    .toBe("primary");
+});
 
 function page(items: Delivery[], tracked_items: Delivery[] = []): DeliveryPage {
   return {
@@ -31,10 +62,8 @@ it.each([
   ["confirmed", "confirmed", "sent"],
   ["rejected", "failed", "failed"],
   ["unknown", "unknown", "failed"],
-] as const)("keeps the %s resend in the withdrawn view for its exit animation", (outcome, status, kind) => {
-  const previous = updateDeliveryView({ page: page([withdrawn]), motions: new Map() }, page([sending]), true);
-  expect(previous.page?.items).toEqual([sending]);
-  expect(previous.motions.size).toBe(0);
+] as const)("plays the exit animation when a %s resend leaves the active view", (outcome, status, kind) => {
+  const previous = { page: page([sending]), motions: new Map() };
   const finished: Delivery = {
     ...sending, status, resending: false, attempts: [{ ...started, outcome, finished_at: "2026-01-01T00:00:01Z" }],
   };
@@ -45,7 +74,7 @@ it.each([
   expect(updateDeliveryView(previous, page([], [finished]), false).motions.size).toBe(0);
 });
 
-it("rebounds inside the withdrawn view when a resend is rate-limited", () => {
+it("rebounds inside the active view when a resend is rate-limited", () => {
   const queued: Delivery = {
     ...sending, status: "pending",
     attempts: [{ ...started, outcome: "limited", finished_at: "2026-01-01T00:00:01Z" }],
@@ -53,6 +82,13 @@ it("rebounds inside the withdrawn view when a resend is rate-limited", () => {
   const settling = updateDeliveryView({ page: page([sending]), motions: new Map() }, page([queued]), true);
   expect(settling.page?.items).toEqual([queued]);
   expect(settling.motions.get(queued.id)).toMatchObject({ kind: "returned", row: queued, fromSending: true });
+});
+
+it.each(["withdrawn", "skipped", "failed"] as const)("removes a requeued row from the %s view", (status) => {
+  const previous = { page: page([{ ...withdrawn, status }]), motions: new Map() };
+  const updated = updateDeliveryView(previous, page([], [{ ...sending, status: "pending", attempts: [] }]), false);
+  expect(updated.page?.items).toEqual([]);
+  expect(updated.motions.size).toBe(0);
 });
 
 it("retains a successfully withdrawn pending row until it slides out", () => {

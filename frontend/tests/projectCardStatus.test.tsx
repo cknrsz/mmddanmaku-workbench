@@ -27,3 +27,11 @@ it("shows the completion checkmark for an explicitly completed project with a pa
     project={{ ...project, completed: true, send_partial_failure: false }} activity={activity} />);
   expect(markup).toContain('aria-label="迁移完成"');
 });
+
+it("keeps the sending label for a partially delivered batch that has returned to the queue", () => {
+  const activity = { stage: "send", running: true, active: true } as const;
+  const markup = renderToStaticMarkup(<ProjectCardStatus
+    project={{ ...project, send_partial_failure: false, send_queue: { position: 1, total: 1 } }}
+    activity={activity} />);
+  expect(markup).toContain("弹幕发送中");
+});

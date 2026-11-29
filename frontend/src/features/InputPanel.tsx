@@ -1,5 +1,5 @@
 import { Tooltip } from "../components/Tooltip";
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   ApiError, DownloadSource, getVideoParts, listSnapshotItems, mergeSnapshots, Project, SnapshotItem, SourceSnapshot, Task, taskActive,
   VideoPart,
@@ -8,7 +8,9 @@ import { confirmDownloadDuration } from "../confirmDownloadDuration";
 import { useQuestion } from "../components/QuestionDialog";
 import { formatDuration } from "../formatDuration";
 import { DanmakuText, danmakuModeLabel } from "./DanmakuAppearance";
+import { Pagination } from "./Pagination";
 import { VideoPartPicker } from "./VideoPartPicker";
+import { taskStateLabel, taskView } from "./projectTasks";
 
 export function Spinner() {
   return <span aria-hidden="true" className="mr-2 inline-block size-3 animate-spin rounded-full border-2
@@ -18,9 +20,11 @@ export function Spinner() {
 function SnapshotPreview({ projectId, snapshot, onUnauthorized }: {
   projectId: string; snapshot: SourceSnapshot; onUnauthorized: () => void;
 }) {
+  const tableRegion = useRef<HTMLDivElement>(null);
   const [items, setItems] = useState<SnapshotItem[]>([]);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [pages, setPages] = useState(0);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(0);
+  const [retry, setRetry] = useState(0);
   const [pending, setPending] = useState(true);
   const [error, setError] = useState("");
 
@@ -28,10 +32,12 @@ function SnapshotPreview({ projectId, snapshot, onUnauthorized }: {
     const controller = new AbortController();
     setPending(true);
     setError("");
-    listSnapshotItems(projectId, snapshot.id, cursor ?? undefined, controller.signal).then((result) => {
+    setItems([]);
+    if (tableRegion.current) tableRegion.current.scrollTop = 0;
+    listSnapshotItems(projectId, snapshot.id, page, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
-      setItems((current) => pages ? [...current, ...result.items] : result.items);
-      setCursor(result.next_cursor);
+      setItems(result.items);
+      setTotalPages(Math.ceil(result.total_count / 100));
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && error.status === 401) onUnauthorized();
@@ -40,11 +46,11 @@ function SnapshotPreview({ projectId, snapshot, onUnauthorized }: {
       if (!controller.signal.aborted) setPending(false);
     });
     return () => controller.abort();
-  }, [projectId, snapshot.id, pages, onUnauthorized]);
+  }, [projectId, snapshot.id, page, retry, onUnauthorized]);
 
   return <>
     {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-    <div role="region" aria-label="弹幕快照预览" tabIndex={0}
+    <div ref={tableRegion} role="region" aria-label="弹幕快照预览" tabIndex={0}
       className="max-h-[23rem] overflow-auto overscroll-contain rounded-lg border border-line">
       <table className="w-full text-left text-sm">
         <thead className="sticky top-0 bg-panel-muted text-ink-secondary">
@@ -61,19 +67,39 @@ function SnapshotPreview({ projectId, snapshot, onUnauthorized }: {
           </tr>)}
         </tbody>
       </table>
-      <div className="px-3 py-2 text-sm text-ink-muted">
+      {(pending || error || items.length === 0) && <div className="px-3 py-2 text-sm text-ink-muted">
         {pending ? <span role="status">正在读取弹幕…</span>
-          : (cursor || error) ? <button className="secondary" onClick={() => setPages((value) => value + 1)}>
-            {error ? "重试读取" : "加载更多弹幕"}
-          </button> : items.length === 0 ? "此快照没有弹幕" : null}
-      </div>
+          : error ? <button type="button" className="secondary" onClick={() => setRetry((value) => value + 1)}>
+            重试读取
+          </button> : "此快照没有弹幕"}
+      </div>}
     </div>
+    {totalPages > 0 && <Pagination label="弹幕快照分页" page={Math.min(page, totalPages)} totalPages={totalPages}
+      disabled={pending} onPageChange={setPage} />}
   </>;
 }
 
-export function InputPanel({ project, csrf, snapshots, task, downloads, targetPart, onDownload, onMerged, onResume, onUnauthorized }: {
+function pullTime(value: string | null) {
+  if (!value) return "未知";
+  const time = new Date(value);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${time.getFullYear()}年${pad(time.getMonth() + 1)}月${pad(time.getDate())}日${pad(time.getHours())}时${pad(time.getMinutes())}分${pad(time.getSeconds())}秒`;
+}
+
+function downloadTitle(task: Task) {
+  const source = task.checkpoint.source;
+  if (source && "source_cid" in source) return `CID ${source.source_cid}`;
+  if (source) return `${source.source_bvid} P${source.source_page}`;
+  return `下载任务 #${task.creation_order}`;
+}
+
+export function InputPanel({
+  project, csrf, snapshots, mergeSnapshotIds, task, downloads, targetPart, moreAttention, moreHistory,
+  onDownload, onMerged, onResume, onUnauthorized,
+}: {
   project: Project; csrf: string; snapshots: SourceSnapshot[]; task?: Task; downloads: Task[]; targetPart?: VideoPart;
-  onDownload: (source: DownloadSource) => Promise<Task>; onMerged: (snapshot: SourceSnapshot) => void;
+  mergeSnapshotIds: string[]; moreAttention: ReactNode; moreHistory: ReactNode;
+  onDownload: (source: DownloadSource) => Promise<Task | undefined>; onMerged: (snapshot: SourceSnapshot) => void;
   onResume: (task: Task) => Promise<void>; onUnauthorized: () => void;
 }) {
   const { confirm } = useQuestion();
@@ -87,13 +113,19 @@ export function InputPanel({ project, csrf, snapshots, task, downloads, targetPa
     setRows((current) => current.map((row) => row.id === id ? { ...row, ...update } : row));
   }
   const [previewId, setPreviewId] = useState("");
-  const [pending, setPending] = useState(false);
+  const [resuming, setResuming] = useState<string>();
   const [merging, setMerging] = useState(false);
   const [error, setError] = useState("");
   const [dismissedError, setDismissedError] = useState<Task>();
-  const active = pending || (!!task && taskActive(task));
-  const preview = snapshots.find((entry) => entry.id === previewId) ?? snapshots[0];
-  const originals = snapshots.filter((entry) => entry.range_kind !== "merged");
+  const pending = resuming !== undefined;
+  const paused = downloads.filter((entry) => entry.state === "paused");
+  const history = downloads.filter((entry) => taskView(entry) === "history");
+  const latestPull = downloads.find((entry) => entry.state === "succeeded");
+  const latestUnchanged = latestPull?.checkpoint.source_snapshot_id !== latestPull?.id
+    ? latestPull?.checkpoint.source_snapshot_id : null;
+  const previewSnapshotId = (downloads.find((entry) => entry.id === previewId)?.checkpoint.source_snapshot_id ?? previewId)
+    || latestUnchanged;
+  const preview = snapshots.find((entry) => entry.id === previewSnapshotId) ?? snapshots[0];
   const taskError = pending || (task?.id === dismissedError?.id && task?.version === dismissedError?.version)
     ? null : task?.error;
   const errorText = error || (taskError && `${taskError.message}\n错误码 ${taskError.code}`);
@@ -113,7 +145,7 @@ export function InputPanel({ project, csrf, snapshots, task, downloads, targetPa
       : (row?.part ? { source_bvid: row.part.bvid, source_page: row.part.page } : undefined);
     if (!resume && !source) return;
     if (row) setPendingRows((current) => [...current, row.id]);
-    else setPending(true);
+    else setResuming(resume?.id);
     setError("");
     try {
       if (!resume && row?.inputType === "BV" && row.part) {
@@ -130,6 +162,7 @@ export function InputPanel({ project, csrf, snapshots, task, downloads, targetPa
         setPreviewId(resume.id);
       } else if (source) {
         const download = await onDownload(source);
+        if (!download) return;
         if (row) setRowTasks((current) => ({ ...current, [row.id]: download.id }));
         setPreviewId(download.id);
       }
@@ -137,14 +170,14 @@ export function InputPanel({ project, csrf, snapshots, task, downloads, targetPa
       report(error);
     } finally {
       if (row) setPendingRows((current) => current.filter((id) => id !== row.id));
-      else setPending(false);
+      else setResuming(undefined);
     }
   }
 
   async function merge() {
     setMerging(true);
     setError("");
-    const ids = originals.map((entry) => entry.id);
+    const ids = mergeSnapshotIds;
     try {
       let merged: SourceSnapshot;
       try {
@@ -221,7 +254,33 @@ export function InputPanel({ project, csrf, snapshots, task, downloads, targetPa
       className="whitespace-pre-wrap rounded-md border border-danger-line bg-danger-tint p-3 text-sm text-danger [overflow-wrap:anywhere]">
       {errorText}
     </p>}
-    {task?.state === "paused" && <button className="secondary" disabled={active} onClick={() => void download(undefined, task)}>继续下载</button>}
+    {(paused.length > 0 || moreAttention) && <section aria-label="可继续的下载" className="space-y-2">
+      <h3 className="font-semibold">可继续的下载</h3>
+      {paused.map((entry) => <article key={entry.id} className="space-y-1 rounded-md border border-line p-3 text-sm">
+        <h4 className="font-medium">{downloadTitle(entry)}</h4>
+        <p className="text-ink-muted">已下载 {entry.checkpoint.completed_batches ?? 0} 段 · {entry.progress.done} 条弹幕</p>
+        {entry.error && <p className="whitespace-pre-wrap break-words text-danger">
+          {entry.error.message} · 错误码 {entry.error.code}
+        </p>}
+        <button type="button" className="secondary" disabled={pending}
+          onClick={() => void download(undefined, entry)}>{resuming === entry.id ? "正在恢复…" : "继续下载"}</button>
+      </article>)}
+      {moreAttention}
+    </section>}
+    {(history.length > 0 || moreHistory) && <details className="space-y-2 text-sm">
+      <summary className="w-fit cursor-pointer font-medium">下载记录</summary>
+      <ul className="space-y-1">
+        {history.map((entry) => {
+          const snapshotId = entry.checkpoint.source_snapshot_id ?? entry.id;
+          const hasSnapshot = entry.state === "succeeded" && snapshots.some(({ id }) => id === snapshotId);
+          return <li key={entry.id} className="flex flex-wrap items-center gap-2">
+            <span>{downloadTitle(entry)} · {taskStateLabel(entry)} · 已下载 {entry.checkpoint.completed_batches ?? 0} 段</span>
+            {hasSnapshot && <button type="button" className="secondary" onClick={() => setPreviewId(snapshotId)}>查看快照</button>}
+          </li>;
+        })}
+      </ul>
+      {moreHistory}
+    </details>}
     {preview && <>
       <div className="flex flex-wrap items-end justify-between gap-3 border-t border-line-subtle pt-4">
         {snapshots.length > 1 ? <label className="field flex-1">弹幕快照
@@ -232,11 +291,13 @@ export function InputPanel({ project, csrf, snapshots, task, downloads, targetPa
           <h3 className="font-semibold">弹幕快照</h3>
           <p className="break-words text-sm text-ink-muted">{preview.name}</p>
         </div>}
-        {originals.length > 1 && <button className="secondary" disabled={merging} onClick={() => void merge()}>
-          {merging ? "正在合并…" : "合并所有弹幕快照"}
+        {mergeSnapshotIds.length > 1 && <button className="secondary" disabled={merging} onClick={() => void merge()}>
+          {merging ? "正在合并…" : "合并各分 P 最新快照"}
         </button>}
       </div>
-      <p className="text-sm text-ink-muted">共 {preview.item_count} 条弹幕</p>
+      <p className="text-sm text-ink-muted">共 {preview.item_count} 条弹幕
+        {preview.last_pull?.unchanged && ` · 上次拉取时间：${pullTime(preview.last_pull.previous_completed_at)} · 无更新`}
+      </p>
       <SnapshotPreview key={preview.id} projectId={project.id} snapshot={preview} onUnauthorized={onUnauthorized} />
     </>}
   </section>;

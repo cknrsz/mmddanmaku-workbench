@@ -7,11 +7,15 @@ from threading import Barrier, Event
 from time import monotonic, sleep
 from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
 
 from danmaku.application.projects import project_activity
 from danmaku.application.sessions import LocalSession, LocalSessions
-from danmaku.domain.workbench import Principal, ProjectTaskState
+from danmaku.domain.workbench import (
+    DownloadCheckpoint, Principal, ProjectTaskState, SendCheckpoint, SendConfirmation, SendRequest,
+    Task, TaskCreate, TaskProgress, TaskRecord,
+)
 from danmaku.main import create_app
 
 API = "/api/v1"
@@ -78,6 +82,21 @@ def event_frames(response):
     return result
 
 
+@pytest.mark.parametrize("origin", ["http://127.0.0.1:8001", "http://localhost:5174", "http://127.0.0.1"])
+def test_configured_local_session_origins(tmp_path, origin):
+    app = create_app(data_dir=tmp_path, local_ports=(8001, 5174, 80), connection_probe=connected_probe)
+    client = TestClient(app, base_url=origin, client=("127.0.0.1", 50000))
+    with client:
+        headers = connect_session(client)
+        create_project(client, headers)
+        assert client.post(f"{API}/session", headers={
+            "Origin": origin, "Host": "localhost:8001", "X-Danmaku-Local": "1",
+        }).json()["error"]["code"] == "origin_rejected"
+        assert client.post(f"{API}/session", headers={
+            "Origin": "http://127.0.0.1:8000", "Host": "127.0.0.1:8000", "X-Danmaku-Local": "1",
+        }).json()["error"]["code"] == "origin_rejected"
+
+
 def test_local_session_origin_loopback_csrf_and_expiry(tmp_path):
     now = 0.0
     sessions = LocalSessions(clock=lambda: now)
@@ -111,6 +130,28 @@ def test_local_session_origin_loopback_csrf_and_expiry(tmp_path):
         assert connect_session(client) != headers
 
 
+def test_current_session_recovers_a_stale_tab_without_rotation(tmp_path):
+    now = 0.0
+    sessions = LocalSessions(clock=lambda: now)
+    with open_client(tmp_path, sessions=sessions) as browser:
+        stale = connect_session(browser)
+        project = create_project(browser, stale)
+        now += sessions.session_seconds
+        current = connect_session(browser)
+        assert current != stale
+        path = f"{API}/projects/{project}/completion"
+        blocked = browser.patch(path, headers=stale, json={"completed": True})
+        assert blocked.status_code == 403 and blocked.json()["error"]["code"] == "csrf_rejected"
+        assert browser.get(f"{API}/projects/{project}").json()["completed"] is False
+
+        resync = browser.get(f"{API}/session")
+        assert resync.json()["csrf_token"] == current["X-CSRF-Token"]
+        assert resync.headers["Cache-Control"] == "no-store"
+        assert "set-cookie" not in resync.headers
+        assert browser.patch(path, headers=current, json={"completed": True}).json()["completed"] is True
+        assert connect_session(browser) == current
+
+
 def test_project_pagination_validation_and_owner_scope(tmp_path, monkeypatch):
     project_ids = iter(UUID(int=value) for value in (20, 30, 10))
     monkeypatch.setattr("danmaku.application.projects.uuid4", lambda: next(project_ids))
@@ -125,6 +166,7 @@ def test_project_pagination_validation_and_owner_scope(tmp_path, monkeypatch):
             "id": first, "creation_order": 1, **PROJECT, "completed": False,
             "activity": {"stage": "download", "running": False, "active": False},
             "send_queue": None, "send_needs_review": False, "send_partial_failure": False,
+            "preload_publish_at": None, "publication_status": None,
             "snapshot_ids": [], "subtitle_version_ids": [], "run_ids": [],
         }
         first_page = client.get(f"{API}/projects", params={"limit": 1}).json()
@@ -185,6 +227,62 @@ def test_legacy_projects_keep_insertion_order_on_upgrade(tmp_path, monkeypatch):
     assert (tmp_path / "workbench.sqlite3.v15.bak").is_file()
 
 
+def test_task_views_keep_paused_downloads_and_old_sends_reachable(tmp_path):
+    with open_client(tmp_path) as client:
+        headers = connect_session(client)
+        project = create_project(client, headers)
+        endpoint = f"{API}/projects/{project}/tasks"
+
+        def seed(repository, task_id, command, state, checkpoint):
+            return repository.save_task(TaskRecord(
+                task=Task(id=task_id, project_id=project, creation_order=0, kind=command.kind, state=state,
+                          version=1, progress=TaskProgress(total=None), checkpoint=checkpoint),
+                inputs=command, created_by="local-owner", idempotency_key=task_id,
+                source_bvid=PROJECT["source_bvid"], source_page=PROJECT["source_page"],
+            ))
+
+        with client.app.state.tasks.database(write=True) as repository:
+            source = TaskCreate(kind="download", mode="bilibili")
+            seed(repository, "old-paused", source, "paused", DownloadCheckpoint(completed_batches=1))
+            cid_source = TaskCreate(kind="download", mode="bilibili", source_cid="42")
+            seed(repository, "old-cid", cid_source, "paused", DownloadCheckpoint(completed_batches=2))
+            send = SendRequest(
+                kind="send", run_id="synthetic-run", expected_review_revision=0,
+                confirmation=SendConfirmation(target_cid="42", account_id="73"),
+            )
+            seed(repository, "send-needs-review", send, "needs_review", SendCheckpoint(batch_id="synthetic-review"))
+            for index in range(102):
+                seed(repository, f"download-{index}", source, "succeeded", DownloadCheckpoint())
+                seed(repository, f"send-{index}", send, "succeeded", SendCheckpoint(batch_id=f"synthetic-{index}"))
+
+        default = client.get(endpoint, params={"kind": "download"}).json()
+        assert len(default["items"]) == 100 and default["next_cursor"]
+        assert all(item["state"] == "succeeded" for item in default["items"])
+        attention = client.get(endpoint, params={"kind": "download", "view": "attention"}).json()
+        assert attention["next_cursor"] is None
+        assert [(item["id"], item["checkpoint"]["source"], item["checkpoint"]["completed_batches"])
+                for item in attention["items"]] == [
+            ("old-cid", {"source_cid": "42"}, 2),
+            ("old-paused", {"source_bvid": PROJECT["source_bvid"], "source_page": 1}, 1),
+        ]
+        send_attention = client.get(endpoint, params={"kind": "send", "view": "attention"}).json()
+        assert [item["id"] for item in send_attention["items"]] == ["send-needs-review"]
+
+        history = {"kind": "send", "view": "history"}
+        page = client.get(endpoint, params=history).json()
+        assert len(page["items"]) == 100 and page["items"][0]["id"] == "send-101"
+        cursor = page["next_cursor"]
+        assert client.get(endpoint, params={**history, "view": "attention", "cursor": cursor}).status_code == 400
+        assert client.get(endpoint, params={"kind": "send", "cursor": cursor}).status_code == 400
+        next_page = client.get(endpoint, params={**history, "cursor": cursor}).json()
+        assert [item["id"] for item in next_page["items"]] == ["send-1", "send-0"]
+        assert next_page["next_cursor"] is None
+        selected = next_page["items"][-1]
+        assert client.get(f"{API}/tasks/{selected['id']}").json() == selected
+        assert client.delete(f"{API}/tasks/{selected['id']}", headers=headers).status_code == 204
+        assert client.get(f"{API}/tasks/{selected['id']}").status_code == 404
+
+
 def test_project_tasks_paginate_newest_first(tmp_path, monkeypatch):
     task_ids = iter(UUID(int=value) for value in (30, 10, 20, 40))
     monkeypatch.setattr("danmaku.application.tasks.service.uuid4", lambda: next(task_ids))
@@ -214,7 +312,7 @@ def test_project_tasks_paginate_newest_first(tmp_path, monkeypatch):
 
 def test_project_activity_preserves_active_flag_when_falling_back_to_send_stage():
     task = ProjectTaskState(
-        kind="send", state="cancelling", live=True, send_started=True, send_complete=False,
+        kind="send", state="cancelling", send_started=True, send_complete=False,
         send_needs_review=True, send_partial_failure=False, creation_order=1,
     )
     assert project_activity({task}, False).model_dump() == {"stage": "send", "running": False, "active": True}

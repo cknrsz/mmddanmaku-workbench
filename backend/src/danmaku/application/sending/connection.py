@@ -1,5 +1,8 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+import logging
+
+from danmaku.diagnostics import event
 
 ConnectionProbe = Callable[[], Awaitable[bool]]
 
@@ -25,7 +28,11 @@ class SendConnection:
         loop = asyncio.get_running_loop()
         while True:
             started = loop.time()
+            previous = self.connected
             self.connected = await self.probe()
+            if self.connected != previous:
+                event("network", "probe_changed", logging.INFO if self.connected else logging.WARNING,
+                      provider="bilibili", connected=self.connected)
             if self.connected:
                 self.ready.set()
             else:

@@ -1,4 +1,4 @@
-"""Decode the CID-only view and segment responses used by the Bilibili adapter."""
+"""Decode the view and segment responses used by the Bilibili adapter."""
 
 from collections.abc import Iterator
 

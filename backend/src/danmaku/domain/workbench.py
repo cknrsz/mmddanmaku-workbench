@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal, NamedTuple
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
 
 ResourceId = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 Bvid = Annotated[str, StringConstraints(pattern=r"^BV[0-9A-Za-z]{10}$")]
@@ -12,12 +12,13 @@ TaskState = Literal[
 ]
 TaskKind = Literal["download", "classify", "send"]
 TERMINAL_STATES = {"succeeded", "failed", "cancelled", "needs_review"}
+TaskView = Literal["attention", "history"]
+TASK_HISTORY_STATES = TERMINAL_STATES - {"needs_review"}
 
 
 class ProjectTaskState(NamedTuple):
     kind: TaskKind
     state: TaskState
-    live: bool
     send_started: bool
     send_complete: bool
     send_needs_review: bool
@@ -74,7 +75,7 @@ class Project(ProjectVideos):
     send_partial_failure: bool = False
     activity: ProjectActivity = Field(default_factory=ProjectActivity)
     send_queue: SendQueueStatus | None = None
-    publication_status: Literal["waiting", "checking", "blocked"] | None = None
+    publication_status: Literal["waiting", "checking", "blocked", "awaiting_decision"] | None = None
     preload_publish_at: int | None = None
 
 
@@ -117,11 +118,22 @@ class ClassifyCreate(Command):
     subtitle_version_id: ResourceId | None = None
     japanese_subtitle_version_id: ResourceId | None = None
     skip_analysis: Annotated[bool, Field(strict=True)] = False
+    # Deprecated analysis reuse command retained for existing API callers.
+    reuse_run_id: ResourceId | None = Field(default=None, json_schema_extra={"deprecated": True})
     llm_config_version: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)] | None = None
-    reasoning_effort: ReasoningEffort | None = None
+    reasoning_effort: ReasoningEffort | None = Field(
+        default=None, json_schema_extra={"deprecated": True},
+    )
 
     @model_validator(mode="after")
     def check_model_version(self):
+        if self.reuse_run_id is not None:
+            if self.skip_analysis or any(value is not None for value in (
+                self.llm_config_version, self.reasoning_effort, self.subtitle_version_id,
+                self.japanese_subtitle_version_id,
+            )):
+                raise ValueError("reusing analysis uses the source run's subtitles and model")
+            return self
         if self.skip_analysis and self.llm_config_version is not None:
             raise ValueError("skipping analysis does not accept a model version")
         if self.skip_analysis and self.reasoning_effort is not None:
@@ -139,7 +151,9 @@ class LegacyClassifyCreate(Command):
     analyze_harm: Annotated[bool, Field(strict=True)] = False
 
 
-SendMode = Literal["mock", "live"]
+class SendReplacement(Command):
+    task_id: ResourceId
+    expected_version: Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)]
 
 
 class SendConfirmation(Command):
@@ -148,29 +162,28 @@ class SendConfirmation(Command):
     secondary_account_id: NumericId | None = None
     secondary_level: Annotated[int, Field(strict=True, ge=1)] | None = None
     primary_only: bool = False
+    skip_uploader_comments: bool = Field(default=False, strict=True)
+    allow_saved_publication_time: bool = Field(default=False, strict=True)
+
+    @property
+    def explicit_secondary(self) -> bool:
+        return bool({"secondary_account_id", "secondary_level"} & self.model_fields_set)
 
 
 class SendCreate(Command):
     kind: Literal["send"]
     run_id: ResourceId
     expected_review_revision: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
-    mode: SendMode = "mock"
-    confirmation: SendConfirmation | None = None
-
-    @model_validator(mode="after")
-    def check_confirmation(self):
-        if (self.confirmation is not None) != (self.mode == "live"):
-            raise ValueError("live delivery requires target and account confirmation")
-        return self
+    review_confirmation: ResourceId | None = None
+    replaces: SendReplacement | None = None
+    confirmation: SendConfirmation
 
 
-# Existing task rows can still contain a historical simulation command.
 TaskCommand = Annotated[TaskCreate | ClassifyCreate | SendCreate, Field(discriminator="kind")]
 
 
 class SendRequest(SendCreate):
     mode: Literal["live"] = "live"
-    confirmation: SendConfirmation
 
 
 TaskRequest = Annotated[TaskCreate | ClassifyCreate | SendRequest, Field(discriminator="kind")]
@@ -211,13 +224,33 @@ class TaskProgress(BaseModel):
     withdrawn: int = 0
 
 
+class DownloadSource(BaseModel):
+    source_bvid: Bvid | None = None
+    source_page: PageNumber | None = None
+    source_cid: NumericId | None = None
+
+
 class DownloadCheckpoint(BaseModel):
     completed_batches: int = 0
+    source_snapshot_id: str | None = None
+    source: DownloadSource | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        checkpoint = handler(self)
+        if self.source_snapshot_id is None:
+            checkpoint.pop("source_snapshot_id", None)
+        if self.source is None:
+            checkpoint.pop("source", None)
+        else:
+            checkpoint["source"] = self.source.model_dump(exclude_none=True)
+        return checkpoint
 
 
 class AnalysisCheckpoint(DownloadCheckpoint):
     run_id: str
     analysis_skipped: bool = False
+    analysis_reused: bool = False
 
 
 class SendAccountProgress(BaseModel):
@@ -231,6 +264,7 @@ class SendCheckpoint(BaseModel):
     started: bool = False
     automatic_retry_started: bool = False
     next_send_task_id: str | None = None
+    priority_source: Literal["publication"] | None = None
     waiting_after_priority: bool = False
     priority_ready: bool = False
     primary_only: bool = False
@@ -238,8 +272,25 @@ class SendCheckpoint(BaseModel):
     secondary_upgrade_id: NumericId | None = None
     accounts: dict[Literal["primary", "secondary"], SendAccountProgress] = Field(default_factory=dict)
     publication: Literal["pending", "dispatch", "returned"] | None = None
+    publication_confirmed_public: bool = False
     publication_first_pending: bool = False
+    # Identifies the first delivery during adjudication and any subsequent explicit resume or retry.
+    publication_first_delivery_id: str | None = None
+    publication_first_needs_review: bool = False
     publication_retry_at: datetime | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        checkpoint = handler(self)
+        if self.priority_source is None:
+            checkpoint.pop("priority_source", None)
+        if not self.publication_confirmed_public:
+            checkpoint.pop("publication_confirmed_public", None)
+        if self.publication_first_delivery_id is None:
+            checkpoint.pop("publication_first_delivery_id", None)
+        if not self.publication_first_needs_review:
+            checkpoint.pop("publication_first_needs_review", None)
+        return checkpoint
 
 
 class Task(BaseModel):
@@ -262,6 +313,7 @@ class TaskRecord(BaseModel):
     inputs: TaskCommand | LegacyClassifyCreate
     source_bvid: Bvid
     source_page: PageNumber
+    secondary_confirmation_explicit: bool | None = Field(default=None, exclude=True)
     attempts: int = 0
     terminal_batch_error: bool = False
 

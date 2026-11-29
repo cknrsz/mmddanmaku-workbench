@@ -1,14 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AnalysisConsoleUpdate, ConsoleConnection, watchAnalysisConsole } from "../api/taskEvents";
+import { Connection, ConsoleSummaries, watchTask } from "../api/taskEvents";
 import { analysisStopped, Task, taskActive } from "../api/workbench";
 
-const empty = { reasoning: "", output: "" };
+const empty: { reasoning: string; output: string; summaries?: ConsoleSummaries } = { reasoning: "", output: "" };
 
 function statusText(task: Task | undefined, text: typeof empty) {
   if (analysisStopped(task)) return "已停止";
   switch (task?.state) {
     case "queued": return "排队中";
-    case "running": return text.output ? "接收输出" : text.reasoning ? "模型思考中" : "等待模型响应";
+    case "running": return text.output ? "接收输出" :
+      text.reasoning || text.summaries?.parts.length ? "模型思考中" : "等待模型响应";
     case "backoff": return "等待重试";
     case "pausing": return "正在暂停";
     case "paused": return "已暂停";
@@ -18,23 +19,47 @@ function statusText(task: Task | undefined, text: typeof empty) {
   }
 }
 
-export function AnalysisTerminal({ task }: { task?: Task }) {
+export function AnalysisTerminal({ task, onTask, onTaskMissing, onUnauthorized }: {
+  task?: Task; onTask: (task: Task, reset?: true) => void;
+  onTaskMissing: (taskId: string) => void; onUnauthorized: () => void;
+}) {
   const [text, setText] = useState(empty);
-  const [connection, setConnection] = useState<ConsoleConnection>("connecting");
+  const [connection, setConnection] = useState<Connection>("connecting");
   const [follow, setFollow] = useState(true);
   const scroll = useRef<HTMLDivElement>(null);
   const running = !task || taskActive(task);
-  const hasText = !!(text.reasoning || text.output);
+  const parts = text.summaries?.parts.filter((part) => part.title || part.body);
+  const hasText = !!(text.reasoning || text.output || parts?.length);
+  const active = connection === "live" && task?.state === "running" && !text.output && !analysisStopped(task)
+    ? text.summaries?.active : null;
   const taskId = task?.id;
+  const handlers = useRef({ onTask, onTaskMissing, onUnauthorized });
 
+  useLayoutEffect(() => {
+    handlers.current = { onTask, onTaskMissing, onUnauthorized };
+  }, [onTask, onTaskMissing, onUnauthorized]);
   useEffect(() => {
-    if (!taskId) return;
-    return watchAnalysisConsole(taskId, (update: AnalysisConsoleUpdate) => {
-      setText((previous) => ({
-        reasoning: (update.replace ? "" : previous.reasoning) + update.reasoning,
-        output: (update.replace ? "" : previous.output) + update.output,
-      }));
-    }, setConnection);
+    if (!task) return;
+    function clearActiveSummary() {
+      setText((previous) => previous.summaries?.active
+        ? { ...previous, summaries: { ...previous.summaries, active: null } } : previous);
+    }
+    return watchTask(task, (next, reset) => {
+      if (next.state !== "running") clearActiveSummary();
+      handlers.current.onTask(next, reset);
+    }, (next) => {
+      setConnection(next);
+      if (next === "polling" || next === "finished") clearActiveSummary();
+    }, () => handlers.current.onUnauthorized(), {
+      onMissing: (taskId) => handlers.current.onTaskMissing(taskId),
+      onConsole: (update) => {
+        setText((previous) => ({
+          reasoning: (update.replace ? "" : previous.reasoning) + update.reasoning,
+          output: (update.replace ? "" : previous.output) + update.output,
+          summaries: update.summaries ?? (update.replace ? undefined : previous.summaries),
+        }));
+      },
+    });
   }, [taskId]);
 
   useLayoutEffect(() => {
@@ -47,7 +72,7 @@ export function AnalysisTerminal({ task }: { task?: Task }) {
       <h3 className="text-sm font-semibold text-ink">分析终端</h3>
       <p role="status" className="flex shrink-0 items-center gap-2 text-xs text-ink-muted">
         <span aria-hidden="true" className={`size-2 rounded-full ${task?.state === "failed" && !analysisStopped(task) ? "bg-danger-dot" :
-          task?.state === "succeeded" ? "bg-success-dot" : running && connection !== "disconnected" ?
+          task?.state === "succeeded" ? "bg-success-dot" : running && connection !== "polling" ?
           "bg-accent-dot" : "bg-idle"}`} />
         {statusText(task, text)}
       </p>
@@ -60,6 +85,18 @@ export function AnalysisTerminal({ task }: { task?: Task }) {
       {text.reasoning && <div>
         <h4 className="analysis-terminal-label">思考文本</h4>
         <div className="analysis-terminal-text text-ink-secondary">{text.reasoning}</div>
+      </div>}
+      {!!parts?.length && <div>
+        <h4 className="analysis-terminal-label">推理摘要</h4>
+        <div className="space-y-3">
+          {parts.map((part) => <div key={JSON.stringify([part.item_id, part.summary_index])}>
+            {part.title && <h5 className="analysis-terminal-text font-semibold text-ink">
+              <span className={active?.[0] === part.item_id && active[1] === part.summary_index
+                ? "analysis-summary-shimmer" : undefined}>{part.title}</span>
+            </h5>}
+            {part.body && <div className="analysis-terminal-text text-ink-secondary">{part.body}</div>}
+          </div>)}
+        </div>
       </div>}
       {text.output && <div>
         <h4 className="analysis-terminal-label">输出文本</h4>

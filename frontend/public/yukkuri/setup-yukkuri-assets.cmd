@@ -16,8 +16,13 @@ set "YUKKURI_DIR=%~dp0frontend\public\yukkuri"
 if not exist "%YUKKURI_DIR%\" set "YUKKURI_DIR=%~dp0."
 
 echo Input directory: "%YUKKURI_DIR%"
-if not exist "%YUKKURI_DIR%\ゆっくりチルノ.psd" goto :missing
-if not exist "%YUKKURI_DIR%\ゆっくり大妖精.psd" goto :missing
+where powershell >nul 2>nul
+if errorlevel 1 goto :powershell_missing
+
+rem Keep this entire file ASCII so CMD can parse LF lines in any code page.
+rem Check the Japanese filenames in PowerShell without putting them in batch commands.
+powershell -NoProfile -Command "$prefix=-join [char[]](0x3086,0x3063,0x304f,0x308a); $names=($prefix+(-join [char[]](0x30c1,0x30eb,0x30ce))),($prefix+(-join [char[]](0x5927,0x5996,0x7cbe))); $missing=$false; foreach ($name in $names) { $file=$name+'.psd'; if (-not [IO.File]::Exists([IO.Path]::Combine($env:YUKKURI_DIR,$file))) { Write-Host ('Missing: '+$file); $missing=$true } }; if ($missing) { exit 1 }"
+if errorlevel 1 goto :missing
 
 rem Find any Python 3.12+ interpreter; the py launcher is optional.
 rem Prefer an explicitly registered Python 3.12 when available.
@@ -44,8 +49,6 @@ if not defined PYTHON_CMD (
 )
 if not defined PYTHON_CMD goto :python_missing
 echo Using Python: %PYTHON_CMD%
-where powershell >nul 2>nul
-if errorlevel 1 goto :powershell_missing
 
 set "WORK_DIR=%TEMP%\yukkuri-export-%RANDOM%-%RANDOM%"
 if exist "%WORK_DIR%" goto :temp_failure
@@ -90,8 +93,6 @@ goto :cleanup
 :missing
 echo.
 echo ERROR: Both PSD files are required in the input directory.
-echo   - ゆっくりチルノ.psd
-echo   - ゆっくり大妖精.psd
 goto :failed
 
 :python_missing
@@ -149,7 +150,7 @@ from pathlib import Path
 from psd_tools import PSDImage
 
 
-CHARACTERS = ("ゆっくりチルノ", "ゆっくり大妖精")
+CHARACTERS = ("\u3086\u3063\u304f\u308a\u30c1\u30eb\u30ce", "\u3086\u3063\u304f\u308a\u5927\u5996\u7cbe")
 INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 PRENUMBERED = re.compile(r"^\d{3,4}_.+")
 

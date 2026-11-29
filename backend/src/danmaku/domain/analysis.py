@@ -1,11 +1,13 @@
+from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, SecretStr, StringConstraints, computed_field, field_validator
 
+from danmaku.domain.chatgpt import ChatGPTEffort
 from danmaku.domain.workbench import Command, ErrorInfo, ReasoningEffort, TaskState
 
-Provider = Literal["mock", "openai_compatible"]
+Provider = Literal["mock", "openai_compatible", "chatgpt_subscription"]
 Strategy = Literal["full", "segmented", "bilingual", "single_subtitle", "skipped"]
 Category = Literal["translation", "other"]
 Operation = Literal["classify"]
@@ -17,6 +19,7 @@ ANALYSIS_STOPPED = ErrorInfo(code="analysis_stopped", message="分析已停止")
 class ModelOptions(BaseModel):
     thinking_enabled: bool = Field(default=True, strict=True)
     reasoning_effort: ReasoningEffort = "high"
+    chatgpt_effort: ChatGPTEffort | None = None
     extra_requirements: Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)] = ""
 
 
@@ -25,6 +28,7 @@ class ModelConfig(ModelOptions):
     base_url: str | None
     model: str
     version: int
+    chatgpt_account_id: str | None = None
 
     @property
     def uses_deepseek_thinking(self) -> bool:
@@ -44,7 +48,8 @@ MOCK_CONFIG = ModelConfig(provider="mock", base_url=None, model="synthetic-v1", 
 class ModelConfigInput(Command, ModelOptions):
     provider: Provider
     base_url: Annotated[str, StringConstraints(max_length=500)] | None = None
-    model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    chatgpt_account_id: Annotated[str, StringConstraints(min_length=1, max_length=32)] | None = None
     api_key: Annotated[SecretStr, Field(min_length=1, max_length=1024, json_schema_extra={"writeOnly": True})] | None = None
     remove_api_key: bool = Field(default=False, strict=True)
 
@@ -79,8 +84,9 @@ class ModelConfigInput(Command, ModelOptions):
 
 class ModelSettings(ModelConfig):
     configured: bool
+    deepseek_key_endpoint: str | None = None
 
-    @computed_field
+    @computed_field(json_schema_extra={"deprecated": True})
     @property
     def can_set_reasoning_effort(self) -> bool:
         return self.supports_reasoning_effort
@@ -95,11 +101,25 @@ class AnalysisInput(BaseModel):
     config: ModelConfig | None
     prompt_version: str | None = "1"
     strategy: Strategy | None = None
+    reused_from_run_id: str | None = None
+
+
+REVIEWABLE_RUN_STATES = frozenset({"succeeded"})
 
 
 class AnalysisRun(AnalysisInput):
     name: str = ""
     state: TaskState
+
+
+class ReusableAnalysis(BaseModel):
+    run_id: str
+    project_name: str
+    chinese_subtitle: str | None
+    japanese_subtitle: str | None
+    model: str | None
+    thinking_enabled: bool | None
+    reasoning_effort: ReasoningEffort | None
 
 
 class Classification(BaseModel):
@@ -112,3 +132,24 @@ class Classification(BaseModel):
 
 class AnalysisOutput(BaseModel):
     classifications: list[Classification] = Field(default_factory=list)
+
+ConsoleStatus = Literal["succeeded", "failed", "cancelled"]
+
+
+class ReasoningSummary(BaseModel):
+    item_id: str
+    summary_index: int
+    title: str | None = None
+    body: str
+    done: bool
+
+
+class AnalysisConsole(BaseModel):
+    id: int
+    run_id: str
+    reasoning: str
+    output: str
+    summaries: list[ReasoningSummary] | None = None
+    model: str
+    status: ConsoleStatus
+    created_at: datetime

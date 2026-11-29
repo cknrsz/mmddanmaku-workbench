@@ -33,7 +33,7 @@ docs/                   架构契约、分期验收
 |---|---|---|---|
 |下载 DownloadSource.parts / fetch|BV 号，或固定 VideoPart、从 0 起的分段索引和计划段数|分 P 列表，或仅含白名单字段的 SourceBatch|分 P 不明要求选择。权限、限流、接口不可用分别报告。瞬态错误重试同一分段，部分下载保持草稿|
 |字幕 SubtitleParser / Subtitles.upload|ASS/SRT/TXT 文本（TXT 按内容识别 ASS 或 SRT）、格式、可用时的片长上界，或至多 2 MiB 的文件字节及编码|识别后的格式、按起点排序的 Cue 列表、跳过项及警告、文件指纹|解码失败可指定编码后重试，空文件单独报告，非法时间段报告行号，相同输入复用版本|
-|分类 Analyze / ModelProvider.generate|已完成快照、至少一种语言的字幕版本、模型配置。一次发送所选完整字幕与弹幕，使用匿名 ID 和相对时间|分析 run、逐 ID 的类别、可选理由及字幕引用|严格校验后整次写入。限流及瞬态网络故障整次退避，超限和格式错误直接结束，凭据问题暂停|
+|分类 Analyze / ModelProvider.generate|已完成快照、至少一种语言的字幕版本、模型配置。一次发送所选完整字幕与弹幕，使用匿名 ID 和相对时间|分析 run、逐 ID 的类别、可选理由及字幕引用|严格校验后整次写入。模型请求失败时结束当前运行，用户可重新发起分析。凭据、授权或订阅用量阻塞时暂停|
 |审核 ReviewService.list / apply|项目、已结束的分析运行、筛选及游标，或预期审核修订、ID 集、勾选值、操作者|审核分页及整运行已选数，或提交修订、变更数和整运行已选数|资源不可见返回 404。版本冲突整批回滚，重新读取后由用户核对再提交。数据库繁忙可重试|
 |发送 Sender.send|固定目标 CID、投递项、账号引用、显示属性|确认回执、明确拒绝或结果未知|不支持效果给出明细；不可确认结果转人工核对|
 |调度 TaskService / Worker|命令、版本、持久化游标、时钟|任务快照、进度事件、下次执行时间|非法转换返回冲突；重启按下述规则恢复|
@@ -52,14 +52,14 @@ pysubs2 的事件起止为毫秒；可用 plaintext 去除 ASS 覆盖标签，is
 |实体|关键字段与约束|
 |---|---|
 |Project / VideoPart|owner_id、source/target 的 bvid、page（从 1 起）、cid、duration_ms；快照固定 CID|
-|SourceSnapshot / SourceItem|抓取参数、覆盖范围、状态、计数；快照内存源条目 ID、原始文本、时间、RGB、字号、平台模式。允许相同时间和文字的不同弹幕|
+|SourceSnapshot / SourceItem / SourcePull|快照保存覆盖范围、状态、计数和内容标识。条目引用共享的原始数据与标准化内容，保留快照内条目 ID 和原始投递键。独立拉取记录保存抓取参数、完成时间、上次拉取和逐条变化。允许相同时间和文字的不同弹幕|
 |NormalizedItem|source_item_id、text、time_ms ≥ 0、color_rgb 0..16777215、font_size、mode、normalizer_version、稳定来源键。分段重试优先使用平台弹幕 ID，缺失时使用同一快照内固定分段与序号；不确定的跨快照匹配需核对|
 |SubtitleVersion / Cue|原始文件字节、SHA-256、编码、解析器版本；cue_id、start_ms、end_ms、plaintext、style、原顺序|
 |AnalysisRun / Classification|源快照、所选日语和中文字幕版本（至少一项）、模型及服务商配置版本、提示模板版本、上下文策略、状态；唯一 (run_id,item_id)，category、reason、cue_ids 和诊断码|
 |ReviewDecision|run_id、item_id、selected、项目审核修订、操作者、修改时间；追加记录，每项最新修订生效|
 |ReviewText|按 run_id、item_id 保存改写文本，沿用项目审核修订。审核搜索、投递预览和新投递批次使用改写文本，恢复原文时删除改写记录|
 |Task / TaskEvent|kind、project_id、creation_order、state、version、输入引用、checkpoint、done、total（未知为 null）、next_attempt_at、error；事件按 task_id、seq 唯一|
-|SendBatch / Delivery / Attempt|review_revision、run_id、目标 CID、mock/live、冻结的条目和显示参数；投递状态、尝试序号、脱敏回执、错误码、发送时间|
+|SendBatch / Delivery / Attempt|review_revision、run_id、目标 CID、冻结的账号、条目和显示参数；投递状态、尝试序号、脱敏回执、错误码、发送时间|
 |Settings / SecretRef|owner_id、provider、model、endpoint、配置版本、secret_ref；数据库只存引用|
 
 源快照保存进入处理前的原始业务字段。用户标识、发送日期、Cookie、完整网络响应在适配器入口丢弃。字幕原文件随版本存入私有 SQLite 数据库。重新分类生成新 run，可并排查看旧分类与终选。翻译、18 号小字号、证据不足或没有分类结果的弹幕默认不勾选。人工决定优先。重新分类后如需沿用旧选择，显式按同一源条目复制成新修订。
@@ -71,6 +71,8 @@ pysubs2 的事件起止为毫秒；可用 plaintext 去除 ASS 覆盖标签，is
 `translation` 表示主要在翻译日语台词，包含意译、部分翻译和明显的误译。`other` 包含讨论、吐槽、玩梗、问候、纯标点和引述台词以发表评论。提示模板第 5、6 版将涉及字幕或翻译话题的 `other` 条目标记为 `subtitle_or_translation_topic`，包括只在部分内容中谈及该话题的弹幕。第 4 版使用 `translation_request` 标记因缺少字幕而求翻译、呼唤字幕提供者或感叹的弹幕。第 4 至 6 版均在存在具体翻译迹象、结合字幕和语境后仍难以判断时标记 `needs_review`，并由后端将纯标点弹幕归为普通 `other`。带有诊断标记的条目默认取消勾选。
 
 第 6 版要求把一组弹幕按时间顺序对照多句台词，并独立判断同一句台词的各份译稿。请求准备时，后端用已选中文字幕检查同位置、同字号、同色的固定弹幕。文字经 NFKC 归一化、大小写折叠并保留字母和数字后，至少 5 字且完全匹配、弹幕与字幕起点相差不超过 1.25 秒的条目参与检查。45 秒内至少匹配三个不同起点和三段不同文本的序列时，通过 `subtitle_track_cue_id` 提供对应中文对白。模型仍判为普通 `other` 时，后端保留类别并加上 `needs_review`、原因和对应字幕。此检查使用已有输入，无额外请求或重试。审核页用琥珀色整行突出待核对条目。
+
+第 4 至 6 版的待核对结果应尽可能引用本次输入中的相关字幕。后端丢弃未知引用并按原顺序去重，缺少引用时使用可用的固定弹幕轨迹。若仍无引用，保留待核对结果，并在 `workbench.jsonl` 记录 `review_cues_missing` 警告及受影响条目数。审核列表和详情根据实际可解析的分类依据字幕提示缺失，同期字幕单独供人工参考。
 
 单行审核数据如下。
 
@@ -92,43 +94,53 @@ pysubs2 的事件起止为毫秒；可用 plaintext 去除 ASS 覆盖标签，is
 
 |方法和路径|请求|成功响应|
 |---|---|---|
-|GET /health|无|200 {"status":"ok","api_version":"v1"}|
+|GET /health|无|worker 可用时返回 200 {"status":"ok","api_version":"v1"}。worker 未启动、已退出或正在取消时返回 503|
 |POST /session、GET /session、DELETE /session|无正文。POST 需要同源 Origin、回环来源和 `X-Danmaku-Local: 1`。DELETE 需要 CSRF|POST 201 打开或复用会话并返回 csrf_token，GET 200 返回现有 csrf_token，DELETE 204 撤销会话|
-|PUT /settings、GET /settings|GET 无正文。设置页只提交有改动的 llm、review、sending。`review.uncheck_small_by_default` 默认为 true。关闭后，字号 18 的弹幕按原有分类建议勾选，人工选择优先，跳过分析时仍默认全选。变更设置会更新审核修订，旧预览需重新确认。`sending.dual_account_enabled` 默认为 false，单独提交开关时保留发送间隔，省略开关时保留原值。兼容客户端仍可传只写 bilibili|200 {bilibili,llm,review,sending}，含配置和主账号凭据状态|
+|PUT /settings、GET /settings|GET 无正文。设置页只提交有改动的 llm、review、sending。`review.uncheck_small_by_default` 默认为 true。关闭后，字号 18 的弹幕按原有分类建议勾选，人工选择优先，跳过分析时仍默认全选。更新此审核设置会更新审核修订，旧预览需重新确认。`sending.dual_account_enabled` 默认为 false。`sending.repost_notice_enabled` 默认为 true，`sending.repost_notice_text` 默认为现有转载声明。提交新文案时须含有非空白字符，最多 100 个 Unicode 码点。投递设置的部分更新保留省略字段。兼容客户端仍可传只写 bilibili|200 {bilibili,llm,review,sending}，含配置和主账号凭据状态|
 |PUT /settings/bilibili、GET /settings/bilibili|GET 无正文。兼容客户端可用 PUT 传只写 credential（sessdata、bili_jct、可选 buvid3）|200 {configured,version,account_id}|
 |POST /settings/bilibili/check-credential|兼容客户端验证已保存登录，无正文|200 {status}，值为 unconfigured、valid 或 renewal_required。验证受阻返回 403，服务或凭据存储异常返回 503|
 |POST /bilibili/login/status|本机会话与 CSRF，无正文。所有登录接口都接受 `role=primary` 或 `role=secondary` 查询参数，默认 primary。工作台定期检查主账号，并在双账号投递启用或在设置中勾选时检查次账号。次账号首次检查使用 `force=true` 跳过缓存，仅在存在已保存凭据时请求 B 站|200 {status,profile,auto_refresh}。status 为 unconfigured、valid、renewal_required 或 unavailable。profile 提供 UID、头像、昵称和 `level`，等级未知时为 `null`|
 |POST /bilibili/login/qr|本机会话与 CSRF，无正文。创建或替换指定账号角色的扫码票据|201 {id,image}，image 为 PNG data URL，id 为本地轮询引用|
 |POST /bilibili/login/qr/{attempt_id}/poll|本机会话与 CSRF，无正文，最长等待 3 分钟。轮询须使用创建票据时的角色|200 {status,login}。等待、已扫码、过期、登录成功分别为 waiting、scanned、expired、authenticated。成功时附登录状态。同一 UID 不能同时绑定两个角色，返回 409 `bilibili_duplicate_account`，换账号后重新扫码。临时上游故障返回 503，客户端可稍后轮询|
-|DELETE /bilibili/login/qr/{attempt_id}、DELETE /bilibili/login/|本机会话与 CSRF，无正文。取消指定角色的票据或注销指定角色的账号|204，重复请求成功。后端会尝试撤销该 B 站会话，本地绑定已清除时无需等上游恢复|
+|DELETE /bilibili/login/qr/{attempt_id}|本机会话与 CSRF，无正文，取消指定角色的票据|204，重复取消成功|
+|GET /bilibili/login/logout-confirmation|本机会话|200 主账号退出确认令牌或 `null`。令牌与当前主账号和等待公开的投递批次绑定|
+|GET /bilibili/login/logout-impact|本机会话，可选 `role=secondary`|200 返回 `account_confirmation`、`preload_confirmation`、`pause_required` 和 `secondary_impact`。次账号影响为 `takeover`、`wait_for_primary` 或 `null`|
+|DELETE /bilibili/login/|本机会话与 CSRF，可选 `role=secondary`。正文可提交 `account_confirmation`、`preload_confirmation`、`pause_active` 和 `secondary_confirmation`|204 完成退出，撤销经确认的待公开批次，并清除本地绑定后尝试退出 B 站会话。主账号已确认暂停时先提交暂停，禁止领取新弹幕并在同一请求内等待在途回执结算。账号或投递影响需重新确认时返回 409 `bilibili_logout_confirmation`，待公开批次需确认时返回 409 `preload_logout_confirmation`，重复启动正在进行的主账号退出返回 409 `bilibili_logout_busy`。换绑主账号遇到待公开批次时，扫码和凭据保存接口返回 409 `preload_rebind_requires_cancel`|
 |GET /send-capabilities|无正文|200 以 live 字段返回模式、字号、RGB、特殊颜色和平台实测状态|
-|PUT /settings/llm；GET /settings/llm|PUT 传 provider、base_url、model，可选 thinking_enabled、reasoning_effort（low/high/max）、extra_requirements、只写 api_key 或 remove_api_key。GET 无正文|200 模型配置、configured、version、can_set_reasoning_effort，无密钥。can_set_reasoning_effort 表示当前配置支持调整思考强度，且已启用思考|
-|PUT /settings/sending；GET /settings/sending|PUT 传 item_min_seconds、item_max_seconds、rate_limit_seconds，均为 0–86400 的整数秒，下限不能超过上限。省略字段用默认值 5、7、180。GET 无正文|200 返回当前三个字段，格式错误返回 422，数据库繁忙返回 503，可重试|
+|PUT /settings/llm；GET /settings/llm|PUT 传 provider、base_url、model，可选 thinking_enabled、extra_requirements。兼容服务接受 reasoning_effort（low/high/max）、只写 api_key 或 remove_api_key。ChatGPT 订阅使用 `chatgpt_subscription`、空 base_url、目录 slug、`chatgpt_account_id` 和 `chatgpt_effort`|200 返回模型配置、configured、version，以及已弃用的 can_set_reasoning_effort。可以返回 DeepSeek 已保存的密钥端点，凭据始终留在后端|
+|GET /settings/llm/chatgpt/status|无正文|200 返回账户、活动账户、登录进度和首次使用提示状态|
+|POST、DELETE /settings/llm/chatgpt/login|POST 可传 account_id、consent 和 new_registration，DELETE 取消待完成的登录|POST 202 启动系统浏览器登录。DELETE 200。均返回账户和进度|
+|PUT /settings/llm/chatgpt/account；POST /settings/llm/chatgpt/logout；POST /settings/llm/chatgpt/welcome|选择账户和退出使用 account_id，确认首次提示无正文|200 返回账户状态。退出响应另含 revocation_confirmed|
+|GET、POST /settings/llm/chatgpt/models|GET 读取目录状态，POST 为活动账户后台刷新|200 或 202。返回 account_id、state、models、message。每个模型含官方 slug、display_name、已确认的 efforts 和 default_effort|
+|PUT /settings/sending；GET /settings/sending|PUT 的 item_min_seconds、item_max_seconds 为 5–86400 的整数秒，下限不能超过上限。统一设置 PUT /settings 的投递间隔字段也遵循同一范围。rate_limit_seconds 为 0–86400 的整数秒。省略字段用默认值 5、7、180。GET 无正文|200 返回当前三个字段，格式错误返回 422，数据库繁忙返回 503，可重试|
 |GET /videos/{bvid}/parts|source 为 mock（默认）或 bilibili|200 VideoPart 数组，含 P、CID、毫秒片长 `duration_ms`、分 P 标题 `title` 和视频标题 `video_title`（可为 null）。B 站片长取对应 CID 的播放地址响应 `timelength`|
 |POST /projects；GET /projects；GET /projects/{p}|工作台创建只传 `target_bvid`、`target_page`，使用查询参数 `source=bilibili` 冻结目标分 P。兼容已有客户端传入成对的 `source_bvid`、`source_page`，以及可选的 `name`|201 Project。单分 P 默认名称为目标视频标题，多分 P 默认名称为 `目标视频标题 - 目标分 P 标题`。缺失标题时用 BV 号和分 P 序号。只提供目标时，返回的源 BV 和分 P 为 null。兼容模式下，已解析的两侧分 P 时长差超过 1000 ms 时返回 409 `project_duration_mismatch`，可带 `confirm_duration_mismatch=true` 重试。GET 返回 200 项目列表或详情|
 |PATCH /projects/{p}|{name}，去除首尾空白后须为 1–120 字符，需项目所有者会话与 CSRF 校验|200 更新后的 Project；404 项目不存在或不属于当前用户；422 名称无效；503 数据库繁忙时可重试，重复提交同一名称结果相同|
 |DELETE /projects/{p}|项目 ID，需会话与 CSRF 校验|204 单事务永久删除项目及其本地分 P、快照、字幕、任务、分析、审核和投递记录；404 项目不存在、已删除或属于其他用户；409 `project_tasks_active`，等待活动任务结束或暂停后重试；503 数据库繁忙时可重试。已发到平台的弹幕仍保留|
-|GET /projects/{p}/inputs|无|200 {parts,snapshots,subtitles,workflow,send_in_queue}。分 P 元数据可以为空。快照含名称、状态、覆盖范围和合并来源。workflow 保存已选快照、日中字幕版本、当前分析和已确认的审核修订。当前项目有批次占用投递队列时，`send_in_queue` 为 true，包括排队、暂停、退避和取消结算期间。工作台据此禁用发送预览的提交操作|
-|GET /projects/{p}/snapshots/{s}/items|可选 cursor、limit|200 按时间与条目键稳定分页，条目含时间、原文、RGB、字号和模式。404 快照不存在，409 快照未完成，400 游标无效或用于另一快照|
-|POST /projects/{p}/snapshots/merge|{snapshot_ids,confirm_duration_mismatch}，必须包含当前所有已完成的原始快照，至少两份|200 新快照或相同来源组合已有的合并快照。原始快照和重复弹幕保留。来源集合改变时返回 409 `snapshot_set_changed`，刷新后重试。最大和最小时长相差超过 1000 ms 时返回 409 `snapshot_duration_mismatch`，确认后带相同成员重试|
+|GET /projects/{p}/inputs|无|200 {parts,snapshots,subtitles,workflow,send_in_queue,merge_snapshot_ids}。分 P 元数据可以为空。B 站快照的 `last_pull` 含 `task_id`、`completed_at`、`previous_completed_at` 和 `unchanged`。时间为 UTC，未知时为 null。workflow 保存已选快照、日中字幕版本、当前分析和已确认的审核修订。当前项目有批次占用投递队列时，`send_in_queue` 为 true，包括排队、暂停、退避和取消结算期间。工作台据此禁用发送预览的提交操作|
+|GET /projects/{p}/snapshots/{s}/items|可选 limit（默认 100），cursor 与从 1 开始的 page 二选一，也可均省略|200 {items,next_cursor,total_count}，按时间与条目键稳定分页，条目含时间、原文、RGB、字号和模式。总数为预览可见弹幕数，page 超出范围时返回最后一页。404 快照不存在，409 快照未完成，400 游标无效或用于另一快照，422 同时指定页码和游标|
+|POST /projects/{p}/snapshots/merge|{snapshot_ids,confirm_duration_mismatch}，必须包含 `merge_snapshot_ids` 中的所有快照，至少两份|200 新快照或相同来源组合已有的合并快照。每个 CID 选最新提交且已完成的拉取所对应的快照。来源集合改变时返回 409 `snapshot_set_changed`，刷新后重试。最大和最小时长相差超过 1000 ms 时返回 409 `snapshot_duration_mismatch`，确认后带相同成员重试|
+|GET /projects/{p}/snapshots/{s}/reusable-analysis|已弃用，无请求正文|200 返回同一用户最近创建、内容完全匹配且分类完整的成功分析。含 `run_id`、`project_name`、`chinese_subtitle`、`japanese_subtitle`、`model`、`thinking_enabled` 和 `reasoning_effort`。没有合格分析时返回 null|
 |PUT /projects/{p}/workflow/snapshot|{snapshot_id}，选择本项目的完整快照|200 Workflow。改选快照会重置当前分析与审核确认。404 快照不存在，409 快照未完成|
-|PUT /projects/{p}/workflow/review|{run_id,revision}，确认已完成分析或已跳过分析的当前审核修订|200 Workflow。运行未完成时返回 409 `analysis_required`，版本变化时返回 409 `revision_conflict`，刷新审核后重新确认|
+|PUT /projects/{p}/workflow/review|{run_id,revision}，确认分析成功或已跳过分析的当前审核修订|200 Workflow，在 `review.token` 返回当次确认令牌。运行缺失或状态不符合审核条件时返回 409 `analysis_required`，版本变化时返回 409 `revision_conflict`，刷新审核后重新确认|
 |DELETE /projects/{p}/workflow/subtitles/{language}|language 为 japanese 或 chinese|200 Workflow。清除该语言已选字幕时重置当前分析与审核确认。重复请求返回当前 Workflow，字幕历史版本仍供既有分析引用|
 |POST /projects/{p}/subtitles|application/octet-stream 原始文件，查询参数 format 为 ass、srt 或 txt（TXT 须包含 ASS 或 SRT 字幕），可选 encoding、filename、language（japanese 或 chinese）。SRT 与 TXT 在默认 UTF-8 选项下识别 UTF-16 BOM|201 SubtitleVersion，encoding 为实际使用的编码。含 SRT 字幕的 TXT 返回 format=srt，保留原文件名和字节。SRT 对白移除常见样式标签并保留换行。对白可在片尾后结束，保留原结束时间。指定语言时，原子保存字幕版本及该语言的当前选择，并重置当前分析与审核确认|
 |DELETE /projects/{p}/subtitles/{v}|项目 ID 和字幕版本 ID，需项目所有者会话与 CSRF 校验|204 原子删除未被分析引用的字幕原文件和对白；404 项目不属于当前用户或项目/版本不存在（包括重复删除）；409 `subtitle_in_use`，版本被任一日中字幕分析引用；503 数据库繁忙时可重试|
 |POST /projects/{p}/tasks|见下方判别联合，Idempotency-Key 必填|202 Task；Location 指向状态 URL。同一项目已有批次占用投递队列时，新投递请求返回 409 `send_active`，批次退出队列后可重试。匹配幂等键和原请求的重放仍返回原任务|
-|GET /projects/{p}/tasks；GET /tasks/{t}|可按 kind、state 过滤列表|200 按创建顺序倒序分页或 Task|
+|GET /projects/{p}/tasks；GET /tasks/{t}|可按 kind、state 过滤列表；view 可选 attention（进行中、暂停及待核对）或 history（成功、失败及取消），游标与筛选条件绑定|200 按创建顺序倒序分页或 Task。真实下载任务的 `checkpoint.source` 保留提交时的 BV/P 或 CID|
 |DELETE /tasks/{t}|任务 ID，需会话与 CSRF 校验|204 单事务删除任务、事件和关联的本地结果；404 任务不存在、已删除或不可见；409 `task_active`（运行中、正在暂停或正在取消投递）或 `task_in_use`（被下游任务引用），解除冲突后可重试；503 数据库繁忙时可重试。已确认投递保留去重键|
-|GET /projects/{p}/runs；GET /projects/{p}/runs/{r}|列表支持分页；详情传 run ID|200 分页或 AnalysisRun，含名称、固定快照、字幕、模型配置、上下文策略、提示版本和任务状态。跳过分析返回 `strategy=skipped`，模型配置和提示版本均为 `null`|
-|GET /projects/{p}/runs/{r}/classifications|cursor、limit|200 按源条目键排序的结果分页。每条含 id、category、reason、cue_ids、diagnostic|
-|GET /projects/{p}/review|run_id、category、selected、q、cursor、limit|200 {items,next_cursor,revision,selected_count}；每行含条目、text_edited（是否有已保存的改写）、offset_ms（默认 0）、checkbox_type、classification、相邻 cue、模型引用 cue、selected、选择来源|
+|GET /projects/{p}/runs；GET /projects/{p}/runs/{r}|列表支持分页；`reviewable=true` 按创建顺序倒序分页，仅返回状态为 `succeeded` 的运行（含跳过分析），使用独立游标；详情传 run ID|200 分页或 AnalysisRun，含名称、固定快照、字幕、模型配置、上下文策略、提示版本和任务状态。跳过分析返回 `strategy=skipped`，模型配置和提示版本均为 `null`|
+|GET /projects/{p}/runs/{r}/classifications|cursor、limit|200 按源条目键排序的结果分页，支持合并快照的条目键。每条含 id、category、reason、cue_ids、diagnostic。游标绑定用户、项目和分析运行，无效时返回 400 `invalid_cursor`|
+|GET /projects/{p}/review|run_id、category（translation、needs_review、other）、selected、q、cursor、limit|200 {items,next_cursor,revision,selected_count,has_needs_review}。has_needs_review 表示当前运行是否有待人工核对结果，与筛选及分页无关。分类筛选优先按 needs_review 诊断标记归类。每行含条目、text_edited（是否有已保存的改写）、offset_ms（默认 0）、checkbox_type、classification、相邻 cue、模型引用 cue、selected、选择来源|
 |PATCH /projects/{p}/review|{run_id,expected_revision,item_ids,selected}，单条亦传数组；每批上限 500|200 {revision,changed_count,selected_count}|
+|PATCH /projects/{p}/review/selection|{run_id,expected_revision,filters:{category?,selected?,q?},selected}。筛选与审核列表一致，覆盖所有页。`filters.selected` 匹配操作前的选择状态，外层 `selected` 为目标状态|200 {revision,changed_count,selected_count}，匹配条目的人工选择在一次事务内保存，修订冲突返回 409|
 |PATCH /projects/{p}/review/offset|{run_id,expected_revision,item_id,offset_ms,apply_to_following}，offset_ms 为带符号的安全整数毫秒|200 {revision,changed_count,selected_count}，未知条目返回 404，修订冲突返回 409|
 |PATCH /projects/{p}/review/text|{run_id,expected_revision,item_id,text}，字符串须含非空白字符，null 表示撤销改写并恢复源文本|200 {revision,changed_count,selected_count}，未知条目返回 404，修订冲突返回 409，空白文本返回 422。冲突后重新读取审核数据，核对后可重试|
 |POST /projects/{p}/review/reset|{run_id,expected_revision}，恢复该运行所有条目的默认建议|200 {revision,changed_count,selected_count}|
 |GET /projects/{p}/send-preview|run_id、mode（默认 live，仅接受 live）、cursor、limit（默认 5）|200 含审核修订、源和目标分 P、整运行已选数、越界数、效果不支持数（`unsupported_count`）、真实投递记录数、缺少稳定 ID 的数量、条目分页及字幕样例。`source_parts` 按该运行的合并快照成员顺序返回各源分 P，单一快照返回含 `source` 的数组。`source` 提供该运行用于判断时长差的源分 P。分 P 时长差严格超过 1000 ms 时，`duration_mismatch_message` 包含两侧时长及差值，工作台据此在提交前询问是否继续。其他情况该字段为 `null`。条目提供 `checkbox_type` 与 `account_role`。可投递条目的角色为 `primary` 或 `secondary`，预检失败、去重跳过或无法创建批次时为 `null`。启用的次账号通过 `secondary_account_id` 与 `secondary_level` 返回，其余情况两字段为 `null`|
 |POST /tasks/{t}/pause；POST /tasks/{t}/resume|{expected_version}|202 Task；重复请求已达目标返回当前状态|
 |POST /tasks/{t}/send-primary-only|会话和 CSRF，无正文|202 返回最新任务快照。当前批次停止给次账号分配条目，在途请求照常结算，后续按原主账号的冷却调度。重复切换返回已有快照，任务结束或正在取消时返回 409 `send_primary_only_unavailable`|
+|POST /tasks/{t}/send-dual|会话和 CSRF，无正文。实时校验次账号登录和等级，并核对双账号开关及批次主账号|202 返回当前批次任务快照。在途请求结算后，按当前次账号等级重新分配剩余待发条目。重复请求沿用已接受的切换。无法切换时返回具体原因，由发送进度弹窗显示|
 |GET /send-queue/dual-upgrade|会话|200 返回当前可切换为双账号的队列任务数|
 |POST /send-queue/dual-upgrade|会话和 CSRF，`secondary_account_id` 为用户确认的次账号 UID|202 返回本次接受切换的任务数。次账号不再可用时返回 409 `send_accounts_changed`。重复提交已接受的切换不产生新请求|
 |GET /send-queue/active|会话|200 当前会话可发起插队时返回队首任务 ID，否则返回 null。允许状态为 running、backoff、pausing 和 paused。已暂停时可提交新的插队请求，其余状态只接受一个待执行请求|
@@ -136,21 +148,27 @@ pysubs2 的事件起止为毫秒；可用 plaintext 去除 ASS 覆盖标签，is
 |GET /send-queue/connection|会话|200 返回布尔值，表示后端能否经 HTTPS 连接 B 站 API，首次探测完成前返回 null。响应禁止缓存，工作台每秒读取，断线时以警示色显示“网络未连接”|
 |GET /send-queue/rate|会话|200 返回 `{task_id,items_per_hour}` 或 `null`。队首须属于当前主账号且处于 running、backoff 或 pausing，已开始且未被插队挂起的 queued 队首也计入。按仍参与投递的账号分别计算速率并求和，回退至主账号时排除次账号。每个账号使用最近最多 1000 条确认记录，按相邻确认发送的间隔数除以累计的常规等待和限流等待，包含跨项目等待，重叠等待只计一次。样本不足 100 条或等待总量为零时使用配置的每条平均间隔估算。无符合条件的队首、无参与的账号或有账号无法估算（配置间隔为零且无可用历史速率）时返回 `null`。工作台在投递控制成功或进度显示参与账号变化时刷新，并在每次读取完成后等待 5 秒再刷新。页面隐藏时跳过读取，临时失败时下次刷新重试。发送进度以本批次尚待投递和在途的条数除以合计速度，显示预计剩余时间|
 |GET /send-queue/paused-head|会话|200 人为暂停的队首任务，含 `task_id`、`expected_version` 和 `project_name`。没有符合条件的任务时返回 null。点击“恢复所有任务”时读取|
-|POST /send-queue/resume-interrupted|会话和 CSRF，可附已确认队首的 `task_id` 和 `expected_version`|202 本次恢复的投递批次数量。在同一写事务中恢复中断批次和已确认的队首，保留队列位置、回执、进度和冷却期限。取消提示时仍恢复中断批次。已确认的队首或版本变化时返回 409，请重新发起。无正文重复提交返回 0，数据库忙时返回 503，可重试|
+|POST /send-queue/resume-interrupted|会话和 CSRF，可附已确认队首的 `task_id` 和 `expected_version`|202 本次恢复的投递批次数量。在同一写事务中恢复中断批次和已确认的队首，保留队列位置、回执、进度和冷却期限。选择「保留暂停」时只恢复中断批次。关闭提示、点击取消或按 Esc 会取消整次恢复。已确认的队首或版本变化时返回 409，请重新发起。无正文重复提交返回 0，数据库忙时返回 503，可重试|
 |POST /tasks/{t}/send-priority|{expected_version, confirmed_preload_task_id?}，需会话与 CSRF 校验|202 排队批次 Task。该批次与发送中或暂停的队首互换位置。有在途弹幕时，返回后继续等待结算。队首为预装批次时，缺少该批次 ID 的确认返回 409 preload_priority_confirmation。批次不可见返回 404，版本不符返回 409 version_conflict，其他状态冲突返回 409 send_priority_unavailable。数据库忙返回 503，可重试|
 |GET /preload/parts|已建立本机会话且有有效的主账号登录|200，返回 {part, publish_at, already_created} 数组。无符合条件的稿件时为空数组。主账号登录失效返回 409 bilibili_credential_rejected，读取失败返回可重试的 502 或 503|
 |POST /preload/projects|{bvid, page}，需会话与 CSRF 校验|201 Project。后端重新核实稿件、分 P 和公开时间。同一 BV 和分 P 已有项目返回 409 preload_project_exists，稿件或分 P 已更新返回 409 preload_archive_changed|
+|POST /tasks/{t}/publication-refresh|{expected_version}，需会话与 CSRF 校验|200 `{task,publish_at,outcome}`，`outcome` 为 `unchanged`、`rescheduled` 或 `published`。已公开时保存当前批次的确认状态。任务或计划变化返回 409 `publication_queue_changed`，原稿件账号不匹配返回 409 `bilibili_account_changed`，上游无法核实时返回可重试的 502 或 503|
+|POST /tasks/{t}/publication-decision|{expected_version, send}，需会话与 CSRF 校验|200 Task。只处理该已公开批次。确认发送立即放行，有在途请求时等待交接。拒绝后原批次转为普通暂停，保留待投递条目。任务或计划变化返回 409 `publication_queue_changed`|
 |GET /preload/overdue|已建立本机会话|200，返回待确认的最先过期任务 ID 或 null|
-|POST /preload/overdue|{task_id, send}，需会话与 CSRF 校验|204。确认发送前重新核实主账号登录，拒绝则撤销全部等待公开的计划批次。待确认队首变化返回 409 publication_queue_changed，已处理的决定可重放|
+|GET /preload/overdue-details|已建立本机会话|200，返回最先过期批次的 `{task:{task_id,expected_version},project_id,account_id}` 或 `null`，`account_id` 是批次冻结的发送主账号|
+|POST /preload/overdue|{task_id, send}，需会话与 CSRF 校验|204。确认发送时重新核验主账号，并在写事务内仅解除与该 UID 匹配的过期计划。账号不一致返回 409 `bilibili_account_changed`，队首更换返回 409 `publication_queue_changed`。旧客户端的 `send=false` 沿用整组撤销，工作台通过单批取消入口撤销指定任务|
+|POST /tasks/{t}/send-reconfirmation|{expected_version}，需会话与 CSRF 校验|200 返回 `{task:{task_id,expected_version},project_id,workflow}`，为原分析运行生成新审核确认令牌。适用于过期预装或等待稿件归属确认的旧批次。批次状态或版本有变时返回 409 `publication_queue_changed`|
 |POST /tasks/{t}/send-cancel|{expected_version}，需会话与 CSRF 校验|202 Task。原子撤销批次内全部待投递条目。若仍有在途弹幕，先进入 `cancelling`，结算回执后进入 `cancelled` 并释放队列位置。重复取消直接返回当前状态，其他版本冲突返回 409 `version_conflict`，刷新后可重试。不可见或非投递任务返回 404，已结束或非真实批次返回 409 `send_cancel_unavailable`。数据库忙返回 503，可重试|
 |POST /tasks/{t}/stop|仅用于分类任务，需 CSRF，无正文|202 Task。未提交结果的运行标记为 failed（error.code 为 analysis_stopped），重复停止返回当前记录；非分类任务返回 404|
-|GET /tasks/{t}/deliveries|status、account_role（可选 `primary` 或 `secondary`）、limit，cursor 与从 1 开始的 page 二选一，也可均省略。`status=active` 筛选所有待投递和发送中条目，按发送中、已错过原位置的重发、其余待投递分组，每组按原顺序排列。`status=withdrawn`、`status=skipped` 和 `status=failed` 各自包含从对应分类重新排队或正在发送的条目。可重复传入 `track`（最多 10 个 12 位明细 ID）|200 {items,next_cursor,batch,task_version,total_count,tracked_items}，total_count 为当前状态和账号筛选的总条数，page 超出范围时返回最后一页。游标按批次、状态和账号角色限定。待投递条目按当前分配角色筛选，批次切至仅主账号后，待投递条目均归主账号。其余条目优先使用最近一次实际尝试的角色，再使用条目分配角色。无角色的条目归主账号。`batch.account_id` 和 `batch.secondary_account_id` 为冻结的主次账号 UID，单账号批次的次账号 UID 为 `null`。`tracked_items` 返回同一批次中由 `track` 指定且未出现在 `items` 中的条目，独立于筛选和分页计数。明细含冻结条目、效果差异、回执、尝试记录和 `resending` 标记。前端使用追踪结果完成发送动画后移出卡片。条目的 `item.account_role` 为保存的分配角色，待投递条目发生分担时随之更新。尝试记录的 `account_role` 为实际发送角色，旧记录可为空。条目和尝试记录均提供 `error_code` 与可为空的 `bilibili_error`（`http_status`、可为空的 `code` 与 `message`）|
+|GET /tasks/{t}/deliveries|status、account_role（可选 `primary` 或 `secondary`）、limit，cursor 与从 1 开始的 page 二选一，也可均省略。`status=active` 筛选所有待投递和发送中条目，按发送中、已错过原位置的重发、其余待投递分组，每组按原顺序排列。`status=withdrawn`、`status=skipped` 和 `status=failed` 按条目当前状态筛选。条目重新排队后从原筛选结果和计数中移除。可重复传入 `track`（最多 10 个 12 位明细 ID）|200 {items,next_cursor,batch,task_version,total_count,tracked_items}，total_count 为当前状态和账号筛选的总条数，page 超出范围时返回最后一页。游标按批次、状态和账号角色限定。待投递条目按当前分配角色筛选，批次切至仅主账号后，待投递条目均归主账号。其余条目优先使用最近一次实际尝试的角色，再使用条目分配角色。无角色的条目归主账号。`batch.account_id` 和 `batch.secondary_account_id` 为冻结的主次账号 UID，单账号批次的次账号 UID 为 `null`。`tracked_items` 返回同一批次中由 `track` 指定且未出现在 `items` 中的条目，独立于筛选和分页计数。明细含冻结条目、效果差异、回执、尝试记录和 `resending` 标记。前端使用追踪结果完成发送动画后移出卡片。条目的 `item.account_role` 为保存的分配角色，待投递条目发生分担时随之更新。尝试记录的 `account_role` 为实际发送角色，旧记录可为空。条目和尝试记录均提供 `error_code` 与可为空的 `bilibili_error`（`http_status`、可为空的 `code` 与 `message`）|
 |POST /tasks/{t}/deliveries/{d}/resolve|{expected_version,outcome}，工作台提供 confirmed 和 skip|200 Delivery，记录操作者。未知条目在发送中也可确认或跳过。确认成功后，同项目有排队批次时应用“插队发送”的队列规则。仅因未知回执暂停且尚有待投递条目的批次会恢复排队。兼容旧客户端的 retry 在已暂停或 `needs_review` 批次可用，已取消批次返回 409 `delivery_retry_cancelled`|
 |POST /tasks/{t}/deliveries/{d}/withdraw|{expected_version}，需会话与 CSRF 校验|200 Task。仅能撤销真实批次中尚待投递的条目，增加 `progress.withdrawn` 和 `progress.done`，保留原条目。全部处理后按正常规则结算批次，项目仍可自动完成。状态不符返回 409 `delivery_withdraw_unavailable`|
 |POST /tasks/{t}/deliveries/{d}/resend|{expected_version}，需会话与 CSRF 校验，工作台在提交前询问确认|202 Task。使用原批次的账号、目标和内容，将已撤销、已跳过或失败的条目重新排队，扣回对应的分类与已处理计数，并将不支持的字号调整为 25。逐条重发失败弹幕会重新计算该条的限流重试预算。条目回到原顺序。已有后序条目开始过发送时，重发排到待投递队首，等当前在途条目结束及其必要重试完成再发送。多个优先重发按原顺序排列。出队时仍检查效果、来源键和已确认回执。已结束批次进入队尾，已暂停批次恢复，继续遵守账号冷却。条目不适用或批次正在暂停时返回 409 `delivery_resend_unavailable`，有未知回执时返回 409 `delivery_unknown`|
 |GET /tasks/{t}/events|EventSource，Last-Event-ID 或初次 after 查询参数。分类任务可传 analysis_console=true|200 text/event-stream。启用分析终端时增加 analysis.console 和 analysis.console.end 事件|
 
 撤销与重新发送各自使用单个写事务更新条目、任务版本和统计。条目不存在返回 404，版本不匹配返回 409 `version_conflict`。发生版本冲突后应先刷新明细，再决定是否重试。数据库忙时返回 503，可以重试。旧版本投递记录的 `progress.withdrawn` 和 `resending` 分别默认为 0 和 false。
+
+投递列表的 `items` 和 `tracked_items` 通过 `can_resend` 标记当前条目是否通过单条重发检查。仍不支持的效果、缺少稳定来源键或因已投递而跳过的条目在详细信息显示原因。单条重发接口会复核这些条件。
 
 任务创建的 kind 区分下载、分类和投递。
 
@@ -159,20 +177,31 @@ pysubs2 的事件起止为毫秒；可用 plaintext 去除 ASS 覆盖标签，is
 {"kind":"download","mode":"bilibili","source_cid":"9007199254740993"}
 {"kind":"classify","snapshot_id":"s1","subtitle_version_id":"zh1","japanese_subtitle_version_id":"ja1","llm_config_version":2}
 {"kind":"classify","snapshot_id":"s1","skip_analysis":true}
-{"kind":"send","run_id":"r1","expected_review_revision":6,"confirmation":{"target_cid":"502","account_id":"103","secondary_account_id":"104","secondary_level":3}}
+{"kind":"classify","snapshot_id":"s1","reuse_run_id":"r1"}
+{"kind":"send","run_id":"r1","expected_review_revision":6,"review_confirmation":"review-token","confirmation":{"target_cid":"502","account_id":"103","secondary_account_id":"104","secondary_level":3}}
 ```
 
-下载命令冻结源 BV 和分 P，或冻结 CID。CID 为 1 至 20 位正整数字符串，仅支持 `bilibili` 模式，且与源 BV 和分 P 互斥。未传源视频时沿用旧项目的源引用，两处均缺少时返回 422 `source_required`。下载模式默认 mock。工作台默认选择 BV，切换 CID 后直接提交下载。原始快照按下载完成顺序取得项目内编号，失败后仍可使用已有完整快照。合并在单次 SQLite 写事务中保存新快照和复制条目，副本具有独立的预览和分析条目键，发送账本继续使用原始平台 ID。相同来源组合的重试返回原合并快照。合并比较片长已知的来源，全部来源片长已知时使用最长片长。数据库忙时可按 503 重试。
+下载命令冻结源 BV 和分 P，或冻结 CID。CID 为 1 至 20 位正整数字符串，仅支持 `bilibili` 模式，且与源 BV 和分 P 互斥。未传源视频时沿用旧项目的源引用，两处均缺少时返回 422 `source_required`。下载模式默认 mock。每次完整拉取与同一用户同一 CID 的上一次完整拉取比较。平台 ID 匹配同一条弹幕，无 ID 时使用内容与重复次数。下载任务的 `checkpoint.source_snapshot_id` 指向可用的项目快照。同一项目和 CID 的弹幕内容与采集覆盖均未变化时可复用快照，覆盖变化时保存新快照并共享相同条目的数据。快照接口也接受该项目内的拉取任务 ID。新快照按完成顺序取得项目内编号，失败后仍可使用已有完整快照。合并在单次 SQLite 写事务中保存新快照及共享条目引用，副本具有独立的预览和分析条目键，发送账本继续使用原始平台 ID。相同来源组合的重试返回原合并快照。合并比较片长已知的来源，全部来源片长已知时使用最长片长。数据库忙时可按 503 重试。
 
 SQLite v15 新增 `project_workflows` 并为已有完整快照补编号，为已有分析的项目恢复最近一次分析及对应的字幕和快照选择。升级前备份数据库。工作台按拉取、分析、审核、发送划分四步，活动任务和发送回执经任务接口读取。审核确认绑定项目审核修订，修订变化后须再次确认。工作台的发送预览展示弹幕，HTTP 预览仍返回字幕样例以兼容已有调用方。
 
 智能分析接受完整快照、模型配置版本及同项目下至少一份含对白的字幕。`subtitle_version_id` 指中文字幕，`japanese_subtitle_version_id` 指日语原文字幕。未选语言可省略或设为 `null`。两项都未选时返回 422 `subtitle_required`，两项使用同一版本时返回 422 `subtitle_versions_match`。每次智能分析只提交一次模型请求。请求失败后可手动发起新的分析。每次运行独立保存，名称为“弹幕快照名称分析”。
 
-智能分析可提交 `reasoning_effort`（`low`、`high`、`max`），省略或传 `null` 时使用指定版本的全局默认强度。当前实现支持启用了思考的官方 DeepSeek Flash 配置，其他配置收到具体强度时返回 422 `reasoning_effort_unsupported`。跳过分析时不接受具体强度。任务创建时冻结实际使用的强度，恢复任务沿用该值。支持调整强度的分析提交成功后，项目 `workflow.reasoning_effort` 保存所选值（`null` 表示跟随全局）。跳过分析或使用不支持调整强度的模型时保留项目已有选择。
+工作台提交分析时使用指定版本的全局思考设置。任务级 `reasoning_effort` 和项目 `workflow.reasoning_effort` 已弃用，旧客户端仍可为启用了思考的官方 DeepSeek Flash 提交 `low`、`high` 或 `max`。省略或传 `null` 时使用全局强度。历史任务恢复时沿用冻结的实际值。其他模型收到具体覆盖值时返回 422 `reasoning_effort_unsupported`，跳过分析也不接受具体覆盖值。
 
 `skip_analysis=true` 接受完整快照和可选的同项目字幕，省略 `llm_config_version`。单个写事务保存运行与工作流，返回 `state=succeeded`、`checkpoint.analysis_skipped=true` 的任务。此流程没有模型请求或分类结果。工作台确认后直接打开人工审核，快照内所有条目默认勾选，审核重置恢复全选。仍可参考提交时已选的字幕。SQLite v20 升级前备份数据库，允许无需字幕的运行并保留原有运行和下游记录。
 
-分类提交、跳过和恢复在写事务中互斥，已存在活动分析时提交返回 409 `analysis_active`。数据库忙时可按 503 重试。投递事务校验审核版本、已选数量、目标及模式，然后物化批次。投递仅支持 live（默认），必须附上目标 CID 和主账号 UID 确认。工作台在 `confirmation` 中附上预览的 `secondary_account_id` 和 `secondary_level`，包括单账号时的两个 `null`。与当前次账号配置不一致时返回 409 `send_accounts_changed`，需重新读取预览并确认。未提供这两个字段的历史客户端按提交时的配置分配。预览选择「使用主账号发送」时，客户端发送 `confirmation.primary_only: true` 并将次账号 UID 和等级设为 `null`，该批次仅使用已确认的主账号。提交或预览指定 mock 返回 422。同主体、同路径、同幂等键提交等价命令返回原任务，不同命令返回 409。
+`reuse_run_id` 指定要复用的历史分析。该命令只接收快照和来源运行，字幕和模型配置沿用来源分析。在同一写事务内校验所有权与完整性、将源分类映射到目标条目、复制跨项目字幕及引用对白，并创建独立分析和工作流。返回 `state=succeeded`、`checkpoint.analysis_reused=true` 的任务。来源已删除或内容不再匹配时返回 409 `analysis_reuse_unavailable`。此命令已弃用，保留给已有 API 调用方。复用运行不发起模型调用。
+
+分类提交、跳过和恢复在写事务中互斥，已存在活动分析时提交返回 409 `analysis_active`。数据库忙时可按 503 重试。
+
+新投递在创建批次的写事务中核对项目、运行、审核修订和 `review_confirmation`。预览返回同名字段。该运行缺少当前确认时字段为 `null`。新分析、改选输入、修改审核和再次确认都会使旧令牌失效，预览分页游标也绑定当次确认。提交缺少令牌或令牌失效时返回 409 `review_confirmation_changed`，可重新确认当前或历史运行。
+
+真实投递须确认目标 CID 和主账号 UID。工作台在 `confirmation` 中附上预览的 `secondary_account_id` 和 `secondary_level`，包括单账号时的两个 `null`。与当前次账号配置不一致时返回 409 `send_accounts_changed`，需重新读取预览并确认。省略两个次账号字段时，按提交时的配置分配。预览选择「使用主账号发送」时，客户端发送 `confirmation.primary_only: true` 并将次账号 UID 和等级设为 `null`。提交或预览指定 mock 返回 422。
+
+投递预览返回 `uploader_skip_count`、`uploader_owner_unknown` 和 `preload_uses_saved_time`。当前主账号非目标稿件所有者且选中 UP 主弹幕，或新账号使用原预装时间时，工作台明确提示，并分别提交 `confirmation.skip_uploader_comments` 或 `confirmation.allow_saved_publication_time`。建批事务重新核对实际规则。规则或归属变化时返回 409，用户重新读取预览。过期预装和旧批次的重新确认提交同时携带 `replaces:{task_id,expected_version}`，原批次撤回与新批次创建同事务提交。
+
+同主体、同项目、同幂等键提交等价命令时直接返回原任务，校验以原提交为准。确认语义包含次账号字段是否显式提供以及 `primary_only`。语义冲突时返回 409 `idempotency_conflict`。旧记录支持原格式重放。对于缺少原字段存在性记录的请求，显式确认须与原输入和可核实的创建时账号配置一致。
 
 ```json
 {"id":"t1","project_id":"p1","kind":"send","state":"paused","version":7,
@@ -188,11 +217,12 @@ done 统计已终结条目（含明确失败和跳过），unknown 单列、等�
 |当前状态|触发条件|新状态 / 副作用|
 |---|---|---|
 |queued|worker 原子认领；用户暂停|running；paused|
-|running|确定可重试的瞬态错误 / 限流 / 真实投递间隔|backoff，存尝试数及下次执行时间|
+|running|下载或投递发生可重试的瞬态错误或限流，或者进入真实投递间隔|backoff，存尝试数及下次执行时间|
 |backoff|到期；用户暂停|真实投递队首直接进入 running，其他任务进入 queued；paused|
 |running|请求暂停|pausing，停止领新项，在途调用结算|
 |pausing|在途调用结束并保存检查点|paused|
-|running|凭据失效|paused，写阻塞原因|
+|running / pausing|凭据失效或分析授权、用量阻塞|paused，写阻塞原因|
+|running / pausing|分析发生普通失败|failed，保留诊断并清除下次尝试时间|
 |running|投递结果未知|该条进入 `unknown`，其余待投递条目在正常发送间隔后继续|
 |paused|阻塞项已解决，用户恢复|已开始的真实投递队首仍在账号冷却期时恢复到 backoff，并返回冷却截止时间和限流或延长冷却原因。其余进入 queued，从检查点续作，仍遵守退避截止时间|
 |running|所有条目终结|succeeded，或有明确失败时 failed，保留部分成功|
@@ -204,7 +234,7 @@ done 统计已终结条目（含明确失败和跳过），unknown 单列、等�
 
 单进程 worker 最多并行执行四个下载任务。分析使用独立调度，认领后立即启动，应用不设全局分析并发上限。同一项目的同类任务逐个执行。真实投递使用独立的全局队列。SQLite v10 在任务创建的同一事务中写入队列位置，重复提交复用原任务。只有队首可被认领。队首退避或暂停时保留原位置，恢复后继续执行，已终结批次的失败重试排到队尾。
 
-插队只交换队首与指定排队批次的两个位置。已有在途弹幕时，将目标写入队首任务的 `checkpoint.next_send_task_id`。单账号在当前条目确认成功或明确失败后交换。双账号在有条目确认成功或明确失败，且所有其他在途请求已经结算后交换。如果所有在途条目均因限流回到待发送，队首继续调度直至有条目结算。出现未知回执、平台阻止发送或目标批次已离开排队状态时，清除请求。进程中断后的在途弹幕沿用未知回执核对流程。交换后的原任务以 `checkpoint.waiting_after_priority` 标记排队状态，保留进度与按 UID 保存的冷却期限，重新领取时清除标记。插队批次继续遵守账号冷却。
+人工插队只交换队首与指定排队批次的两个位置。已有在途弹幕时，将目标写入队首任务的 `checkpoint.next_send_task_id`。单账号在当前条目确认成功或明确失败后交换。双账号在有条目确认成功或明确失败，且所有其他在途请求已经结算后交换。如果所有在途条目均因限流回到待发送，队首继续调度直至有条目结算。出现未知回执、平台阻止发送或目标批次已离开排队状态时，清除人工请求。进程中断后的在途弹幕沿用未知回执核对流程。交换后的原任务以 `checkpoint.waiting_after_priority` 标记排队状态，保留进度与按 UID 保存的冷却期限，重新领取时清除标记。插队批次继续遵守账号和共享冷却。
 
 已暂停的队首可直接交换位置，并在新位置保持暂停。有在途弹幕的队首进入正在暂停后仍可接受插队。结算和交换完成后，原批次在新位置进入暂停，继续保留原回执和人工核对状态。
 
@@ -214,11 +244,11 @@ SQLite v12 将项目审核修订单独持久化。升级时备份旧库并从已
 
 显式限流优先遵守服务端等待时间，否则指数退避加抖动、设间隔上限和总尝试预算。同账号共享持久化的冷却截止时间。客户端断开后任务继续运行。SQLite 写事务原子认领任务，以版本条件防止重复控制。任务变更、队列变更、条目结果、检查点和 SSE 事件同事务提交。
 
-发送在网络调用之前提交 in_flight 记录，确认后落为 confirmed。超时、响应丢失或重启时，在途条目转为 unknown，等待人工核对。运行中的批次继续处理其余条目，正在取消的批次完成取消。重启时仍有待投递条目的批次进入暂停，可直接恢复其余条目。真实投递按项目、目标 CID 和稳定源条目键查询已确认记录，跨 run 和任务生效。下载从已保存进度续作，分析按完整请求恢复。
+发送在网络调用之前提交 in_flight 记录，确认后落为 confirmed。超时、响应丢失或重启时，在途条目转为 unknown，等待人工核对。普通投递继续处理其余条目，正在取消的批次完成取消。重启时仍有待投递条目的批次进入暂停。预装首条待核对的批次须先完成裁决才可继续。真实投递按项目、目标 CID 和稳定源条目键查询已确认记录，跨 run 和任务生效。下载从已保存进度续作，分析按完整请求恢复。
 
 批量恢复根据任务事件判定中断前的状态。原先等待重试的批次恢复退避状态和原因，原先排队或运行的批次进入排队并由 worker 认领。主动暂停、取消、回执待核对或等待失败处理决定的批次继续遵守各自状态流转。
 
-选择 **SSE**：控制命令已有 REST，浏览器只需接收进度。刷新先 GET 快照，再从该快照 version 回放（每次任务提交发布一个事件，seq = version）。事件名 task.updated，id 为 seq，data 为 Task；心跳用 SSE 注释，代理关闭缓冲。历史过期发 reset 及最新快照；客户端丢弃旧版本，断线期间可轮询 GET，终态关闭流。
+选择 **SSE**：控制命令已有 REST，浏览器只需接收进度。刷新先 GET 快照，再从该快照 version 回放（每次任务提交发布一个事件，seq = version）。事件名 task.updated，id 为 seq，data 为 Task；心跳用 SSE 注释，代理关闭缓冲。游标无法继续时发 `reset` 及当前快照，客户端用它重新校准版本。客户端丢弃过期的增量更新，断线期间可轮询 GET。终态关闭流，任务读取返回 404 时也停止订阅并刷新工作区。
 
 ## 阶段 1 接口与运行边界
 
@@ -233,7 +263,7 @@ SQLite v12 将项目审核修订单独持久化。升级时备份旧库并从已
 
 - 项目详情返回已提交的快照及字幕版本 ID。创建时传 `source=bilibili` 或 `source=mock` 会同时解析源和目标分 P，按 1 起的 P 号校验，并将 CID 和片长与项目同事务写入。省略该参数时接受阶段 1 的项目正文。字幕上传验证时间戳格式及先后顺序。有目标片长时，开始时间须满足 `0 ≤ start_ms < 片长`。指定字幕语言时采用目标片长。未指定语言且已有源分 P 时，采用源和目标的较短片长。时间戳与覆盖边界以毫秒表示。
 - 字幕以文件字节流上传。路由在读取时限制为 2 MiB，UTF-8 支持 BOM，也可指定 UTF-16（含 BOM）、GB18030 或 Shift JIS。对白按开始时间和原始顺序排序，保留样式、重叠和多行。ASS 使用 pysubs2 的 `SSAEvent` 提取纯文本，注释、绘图和空对白产生行级警告。原字节、文件指纹和对白原子提交。相同项目、格式、编码、解析器版本与文件字节对应同一字幕版本。
-- 默认合成下载产生合成快照。B 站分 P 解析先取视频详情，再按 CID 逐个调用 `get_download_url`，用返回的 `timelength` 作为毫秒片长。整次解析沿用 20 秒超时，缺少有效片长按响应格式错误处理。已保存的项目和快照继续使用冻结的片长。B 站任务先持久化草稿与 CID，按冻结的片长规划连续的六分钟分段，并用固定 CID 和相同的 `from_seg`、`to_seg` 请求一段。草稿覆盖界限只随成功提交的分段前移，空段也算已取。快照完成表示已取完计划内的当前接口分段。覆盖时间描述请求范围，按日期查询的历史记录和特殊弹幕池未计入。真实适配可用性见路线图。
+- 默认合成下载产生合成快照。B 站分 P 解析先取视频详情，再按 CID 逐个调用 `get_download_url`，用返回的 `timelength` 作为毫秒片长。整次解析沿用 20 秒超时，缺少有效片长按响应格式错误处理。已保存的项目和快照继续使用冻结的片长。B 站任务先持久化草稿与 CID，按冻结的片长规划连续的六分钟分段，并用固定 CID、对应 AID（`pid`）及 `segment_index` 向 `/x/v2/dm/web/seg.so` 请求一段。草稿覆盖界限只随成功提交的分段前移，HTTP 200 或 304 的空响应计为已取，HTTP 429 进入任务退避。快照完成表示已取完计划内的当前接口分段。覆盖时间描述请求范围，按日期查询的历史记录和特殊弹幕池未计入。真实适配可用性见路线图。
 - CID 下载使用 `bilibili-api-python` 17.4.2 请求客户端，按 CID 从 `/x/v2/dm/web/view` 读取分段数，再逐段调用 `/x/v2/dm/web/seg.so`。计划分段数和每段进度随快照保存，恢复时继续请求首个未提交分段。缺少分段数时，任务沿用批次重试并报告 `bilibili_segment_count_unknown`。CID 快照及投递预览的源分 P 结构为 `{cid, duration_ms: null}`，覆盖时间记录已请求的分段范围。CID 来源跳过片长比较，投递仍校验目标视频时间轴。
 - CID 分段请求未发送条件缓存头。分段接口的空响应体 HTTP 304 按空段推进，并继续读取后续计划分段。元数据请求和其他错误响应沿用原有错误处理。
 - 条目白名单为平台弹幕 ID、文本、出现时间、颜色、字号和模式。下载分段入库前丢弃空字符串和纯空白弹幕，其他弹幕保留原始文本。特殊颜色与越界弹幕保留原值，规范化记录带诊断。条目优先按平台弹幕 ID 去重，缺失时按段和段内序号区分。条目、快照、检查点和任务事件同事务提交。SQLite v1 自动备份到 `workbench.sqlite3.v1.bak` 后迁移到 v2；已经开始的阶段 1 合成任务按原计数继续。
@@ -241,37 +271,44 @@ SQLite v12 将项目审核修订单独持久化。升级时备份旧库并从已
 
 ## 阶段 3 分析与恢复边界
 
-- `GET /settings/llm` 初始返回可直接使用的 `mock` 配置 `synthetic-v1`（版本 0，`base_url: null`）。`PUT` 为当前主体追加配置版本，支持 `mock` 和 `openai_compatible`。后者接受 HTTPS 以及本机回环 HTTP，基础 URL 禁止凭据、查询参数与片段。API 密钥通过只写字段提交。SQLite 保存不透明引用，Windows 桌面使用系统凭据库，其他平台在当前阶段使用进程内存。兼容服务的 `configured` 表示对应凭据在本地可读。密钥按主体与完整基础 URL 绑定，省略密钥时沿用同一端点的凭据。更新同一端点的密钥后可恢复使用原模型版本的暂停任务。新端点须有独立凭据。传入 `remove_api_key: true` 删除对应端点的凭据引用并清理凭据库，且不能与 `api_key` 同时使用。右上角的设置界面提供官方 DeepSeek 的 `deepseek-flash` 选项。已创建的分析继续使用原模型配置版本。额外分析要求默认留空，非空时追加到系统提示，保留现有分类定义和 JSON 校验。
+- `GET /settings/llm` 初始返回可直接使用的 `mock` 配置 `synthetic-v1`（版本 0，`base_url: null`）。`PUT` 为当前主体追加配置版本，支持 `mock`、`openai_compatible` 和 `chatgpt_subscription`。兼容服务接受 HTTPS 以及本机回环 HTTP，基础 URL 禁止凭据、查询参数与片段。API 密钥通过只写字段提交。SQLite 保存不透明引用，Windows 桌面使用系统凭据库，其他平台在当前阶段使用进程内存。兼容服务的 `configured` 表示对应凭据在本地可读。密钥按主体与完整基础 URL 绑定，省略密钥时沿用同一端点的凭据。更新同一端点的密钥后可恢复使用原模型版本的暂停任务。新端点须有独立凭据。传入 `remove_api_key: true` 删除对应端点的凭据引用并清理凭据库，且不能与 `api_key` 同时使用。右上角的设置界面提供官方 DeepSeek 的 `deepseek-flash` 选项。已创建的分析继续使用原模型配置版本。额外分析要求默认留空，非空时追加到系统提示，保留现有分类定义和 JSON 校验。
+- 后端外部 HTTPS 客户端通过显式的 truststore 上下文使用系统证书验证。B 站下载 SDK 使用独立的 HTTPX 会话，保留环境和系统代理发现与绕过规则，HTTPS 代理连接也使用系统证书验证。其他后端外部请求直连。
 - 兼容适配器通过 HTTPX 向基础 URL 下的 `/chat/completions` 提交一次 JSON 请求，设置 `response_format: json_object`。关闭重定向和环境代理。整次调用超时 15 分钟，连接超时 10 秒。直连官方 `api.deepseek.com` 且使用 `deepseek-flash` 时，启用 SSE 流式响应并按配置发送 `thinking`。开启思考时同时发送 `reasoning_effort`。历史配置沿用开启思考与 `high` 强度。流式响应最多接收 64 MiB，思考和输出文本合计最多 2 MiB，收到 `finish_reason: stop` 和 `[DONE]` 后解析最终 JSON。其他兼容端点沿用非流式响应及 2 MiB 限制，终端在收到响应后显示可用的文本。所有兼容端点的上下文窗口和输出 token 上限由服务商决定。[DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
-- 分析终端通过当前会话对所属分类任务订阅 `analysis_console=true` 的 SSE。服务每次发送 `analysis.console` 的 `{replace,reasoning,output}`，初连、重连和同任务重新开始模型调用时 `replace` 为 true，其余为追加文本。任务结束后发送 `analysis.console.end`。这些事件没有任务版本号，浏览器断线重连可重取当前缓冲区。终端仅在进程内保留进行中的调用与最近 8 次结束的尝试，重启后清空。已有数据库中的分类结果单独供审核读取。离线合成模型提供结果 JSON。
+- ChatGPT 订阅由本地 Python 后端处理动态注册、PKCE 和 JWT 验证。一次性回调使用 `127.0.0.1` 的临时端口。SQLite v32 保存安装标识、账户注册和经当前 Windows 用户 DPAPI 加密的令牌集。刷新和退出在共享数据目录内串行化。工作台仅接收账户与授权状态。 [官方注册与登录](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+- 后端每次启动为当前已授权账户后台刷新 `/v1/models`，登录、切换账户和打开设置也会刷新。目录按账户隔离，保存在进程内存中。模型目录和 Responses 使用同一账户的 OAuth 令牌。保存配置时校验模型和该模型公开的思考档位。已创建的运行固定原账户注册与模型配置。Responses 请求复用现有提示词和 JSON 校验，使用 `store: false` 和 `stream: true`，只在 `response.completed` 后写入分类结果。授权失效和用量达到上限会暂停任务。 [官方模型与推理](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+- 分析终端通过当前会话为所选分类任务建立一条 `analysis_console=true` 的 SSE，同时接收任务状态与模型文本。 `analysis.console` 携带 `{replace,reasoning,output}`，初连、重连和新尝试使用完整替换，其余更新追加文本。初连和重连优先读取正在进行的尝试，否则从 SQLite 恢复该任务最新的一次记录。没有记录时返回空文本。终态和最后一段文本都已处理后发送 `analysis.console.end`。模型文本事件不推进任务事件游标。
+- ChatGPT 推理请求可通过 `reasoning.summary: "auto"` 开启摘要。摘要更新在 `analysis.console` 中包含可选的 `summaries: {parts,active}`，出现时替换整个摘要快照。每段携带 `{item_id,summary_index,title,body,done}`。`active` 是当前活动标题的 `[item_id,summary_index]` 或 `null`，与文本完成字段 `done` 独立。正式输出、所属推理项结束或请求终止后清除活动标题。SQLite v33 在终端日志中新增可空的摘要字段，保存段落供静态回放。
+- SQLite v29 新增分析尝试表。模型请求开始前登记任务、模型及 UTC 开始时间，每次执行分配独立 ID，结束时将已经接收的原始模型文本及成功、失败或取消状态写回对应记录。数据库繁忙时重试同一写事务。跳过分析和调用前停止不会创建模型记录。非流式适配器收到完整响应后提取模型文本，离线合成模型提供结果 JSON。已有分类结果继续供审核读取，历史分类任务在首次记录模型文本前显示空终端。删除分析任务或项目会级联清理尝试记录。进程被强制终止时，未结算的尝试会保留失败记录，尚在内存中的文字可能丢失。
 - `classify` 原子创建任务和分析运行，任务 ID 同时是 run ID。新运行使用提示模板 6，双语策略为 `bilingual`，单语策略为 `single_subtitle`。所选字幕和全部弹幕只组成一个请求。后端严格核对类别、证据、字幕引用及全部弹幕 ID，每条必须恰好返回一次。结果、进度和事件同事务写入，进度在等候期间保持 0，完整结果落库后一次更新到总数。空快照跳过模型请求。
 - 分类提示要求响应顶层仅包含 `items`。如果响应顶层恰好包含 `items` 和 `"type": "json_object"`，后端先移除回显的 `type`，再执行完整校验。其他额外字段或无效分类结果会使整批失败。
-- 连接超时、网络中断、限流及模型服务错误均直接结束当前运行。启动时将旧版本仍在自动重试队列中的分析标记为失败。缺密钥或密钥被服务商拒绝时暂停，更新同一端点的凭据后可恢复。分析面板展示本地错误码。收到 HTTP 回包时，错误消息附上状态码和可读取的脱敏 `error.code`、`error.type`、`error.param`、`error.message`；连接失败时附上异常类型和可用的系统或证书错误码。手动重试时清除上一次的错误提示。任务、事件和日志只保存脱敏诊断。
-- 暂停允许当前请求完成并保存，已落库的结果恢复时直接结束。进程中断后，手动恢复会重新发起未落库的完整请求。模板 2 的双语运行继续使用原提示词，模板 1 的分析结果和人工决定仍可查询，可选择至少一份字幕创建新版运行。
-- 停止分析先持久化终态，再中断进行中的本地模型请求。已经排队的任务停止后跳过模型请求，和停止并发返回的模型结果由同一任务事务判定是否提交。如果分类结果已先提交，停止返回当前状态。终端继续展示内存中已收到的文字，重新分析创建独立运行。
+- 所有分析提供方对超时、网络中断、限流和模型服务错误直接结算为失败。用户可手动发起新的分析运行。启动时将旧版本仍在自动重试队列中的分析标记为失败。缺密钥或密钥被服务商拒绝时暂停，更新同一端点的凭据后可恢复。ChatGPT 授权失效或订阅用量耗尽时也暂停，由用户处理后恢复原任务。
+- ChatGPT 在收到符合授权拒绝条件的 HTTP 401 后，可刷新授权并重发一次。在 HTTP 400 或 422 明确拒绝 `reasoning.summary` 后，可移除摘要参数并重发一次。同一运行分别记录两种重发是否用过，模型开始输出后停止自动重发。
+- 分析面板展示本地错误码。收到 HTTP 响应时附实际状态码，以及可读取的脱敏 `error.code`、`error.type`、`error.param`、`error.message`。ChatGPT 响应有有效请求 ID 时也可显示。SSE 失败标明来自流内，并保留流所在 HTTP 响应的状态。连接失败时附异常类型和可用的系统或证书错误码。任务、事件和日志只保存脱敏诊断。
+- 暂停允许当前请求完成并保存，已落库的结果恢复时直接结束。进程中断后，手动恢复会重新发起未落库的完整请求。模板 2 的双语运行继续使用原提示词。模板 1 的分析结果和人工决定仍可查询，尝试恢复时任务以 `llm_legacy_run` 结束，提示用户选择至少一份字幕后重新分析。
+- 停止分析先持久化终态，再中断进行中的本地模型请求并等待尝试写入已收到的文字。已经排队的任务停止后跳过模型请求，和停止并发返回的分类结果由任务事务判定是否提交。如果分类结果已先提交，停止返回当前状态。重新分析创建独立运行，恢复中断的任务则在原任务下追加尝试。
 
 ## 阶段 4 人工审核
 
-- 已成功或失败的分析运行可以进入审核。失败运行中尚无分类结果的快照条目也可人工处理，`classification` 为 null。已有分类失败记录保留诊断。审核读取运行固定的快照、分类结果和字幕版本。重跑沿用相同输入时创建独立运行，旧运行及人工选择仍可通过运行选择器查看。
+- 状态为 `succeeded` 的运行可以读取、编辑、重置及确认审核，并进入发送预览和投递流程。分析成功、成功复用结果和跳过分析均使用该状态。审核读取运行固定的快照、分类结果和字幕版本。重跑沿用相同输入时创建独立运行，符合审核条件的旧运行及人工选择仍可通过运行选择器查看。
+- 失败运行仅供诊断。分析页的历史记录提供运行详情、错误信息和分析终端。失败运行的审核读取、勾选、偏移、文本改写、重置、审核确认、发送预览及新投递请求均返回 409 `analysis_required`。既有诊断和历史数据继续保留。
 - 同期字幕（`nearby_cues`）按语言分别去重。毫秒级起止时间与解析后的纯文本均相同的对白，取原始顺序中的第一条，再按距离截取至多 12 条。保留同轴异文、时间不同的重复对白和跨语言对白。规则适用于 ASS、SRT、TXT 和历史运行。分类依据（`evidence_cues`）仍按原引用 ID 读取字幕。
 - `q` 最长 200 字符，按弹幕文字做字面子串筛选。筛选可叠加，`selected` 取人工决定或默认建议。结果按 `(time_ms,item_id)` 排序，游标绑定项目、运行和筛选。`selected_count` 统计当前运行所有已选条目。每行至多附带前后 5 秒内最接近的 12 条对白，`evidence_cues` 含模型或后端字幕匹配所引用的对白。审核详情显示核对原因，列表突出显示 `needs_review` 行。审核列表可逐条设置偏移，失焦时确认是否覆盖当前条目及其后续条目。批量范围按原始 `(time_ms,item_id)` 确定，包含所有筛选结果以外的后续条目。偏移按分析运行保存，重置勾选时保留；有变化时原子更新审核修订。遇到修订冲突需重新加载审核后再提交，相同修订下无变化的请求保持修订不变。新版分析中，未分类、待人工核对、翻译弹幕及涉及字幕或翻译话题的弹幕默认不勾选。历史运行沿用当时的分类及其默认规则。18 号小字号弹幕在所有运行中默认不勾选，仍可手动勾选。
 - 项目审核修订从 0 开始。服务在同一写事务里验证期望修订、运行和整个条目集合，追加操作者和 UTC 时间，重复 ID 合并。把建议值确认为人工值会产生决定，重复提交当前人工值则返回 0 条变更，修订保持原值。过期修订返回 409，混入不存在的条目返回 404，整批回滚。每个运行独立取其条目的最新人工决定，项目内各运行共享并发控制修订。
-- 桌面审核沿服务端游标每批最多读取 500 条，把同一审核修订下的全部筛选结果显示在一个滚动框内。读取期间修订变化时可重试读取。单条勾选提交显式条目 ID。提交遇到修订冲突时重新读取并提示核对。SQLite v3 升级前备份为 `workbench.sqlite3.v3.bak`，v4 新增追加式审核决定表。
+- 桌面审核沿服务端游标每批最多读取 500 条，在同一修订下收集筛选结果，再按每页 100 条显示。页码可跳转，变更筛选条件时回到首页。单条和本页批量勾选均提交显式条目 ID 与期望修订，全运行已选条数仍由服务端返回。读取期间修订变化时可重试读取，提交遇到修订冲突时重新读取并提示核对。SQLite v3 升级前备份为 `workbench.sqlite3.v3.bak`，v4 新增追加式审核决定表。
 - 桌面审核在确认后重置当前运行的所有人工选择，包括筛选隐藏的条目。服务在同一写事务内验证期望修订，统计有人工选择的条目数，有变更时追加重置记录并递增项目修订。审核列表和投递预览忽略最近一次重置及之前的人工决定，已创建的投递批次仍使用提交时冻结的条目。重置无变更时保留原修订。过期修订返回 409，客户端刷新后需重新确认。SQLite v14 新增审核重置记录表。
 
 ## 统一设置保存
 
-设置页面通过 `GET /settings` 读取同一快照，`PUT /settings` 提交已修改的区域。替换 B 站凭据时先验证 UID，再在同一 SQLite 事务中保存设置和秘密引用。事务失败时清理新建秘密，提交后清理被替换的秘密。字段无效或上游验证失败时保留原设置。数据库或上游暂不可用时可在恢复后重试。接口无自动重试，写入使用本机会话的 Origin 和 CSRF 校验。
+设置页面通过 `GET /settings` 读取同一快照，`PUT /settings` 提交已修改的区域。投递设置只写入明确提交的字段，合并现有值后校验间隔上下限。兼容接口 `PUT /settings/sending` 仍完整写入投递间隔及限流等待时间。替换 B 站凭据时先验证 UID，再在同一 SQLite 事务中保存设置和秘密引用。事务失败时清理新建秘密，提交后清理被替换的秘密。字段无效或上游验证失败时保留原设置。数据库或上游暂不可用时可在恢复后重试。写入使用本机会话的 Origin 和 CSRF 校验。
 
 ## 阶段 5 模拟投递（历史）
 
-旧模拟任务在升级时退出队列，未完成的任务标记为 `send_mode_removed`。历史批次、回执和尝试记录仍可查阅。
+SQLite v34 升级前备份原库。旧模拟任务、批次、条目、尝试和事件仅保存在该备份中。升级从当前库移除这些记录及其队列引用。应用接口对已移除的任务和投递记录返回 404。批次来源标识与真实账号或真实回执发生冲突时，回滚整个升级。
 
 - 预览与创建都读取已结束的分析运行，使用整个运行的有效选择，包含人工决定和审核建议。预览列出固定的源、目标分 P、片长和第一条样例附近的字幕。有越界时分页列出所有越界条目，游标绑定审核修订。旧合成快照所属项目缺少分 P 元数据时，用目标 BV 和 P 派生合成目标。B 站快照要求项目已有通过 B 站来源解析的目标信息，缺失时返回 `target_part_missing`。发送时间为原始位置加偏移。源位置必须在原始源片范围内，发送时间必须满足 `0 ≤ 原始位置 + offset_ms < 目标片长`。提交以同一写事务比较项目审核修订并冻结目标及按照 `(发送时间,item_id)` 排序的选集。空选集和越界返回 409，批次 ID 与任务 ID 相同。后续审核修改只影响新批次。
-- 模拟发送保留文本、整数毫秒位置、字号、RGB 和原模式。阶段 5 的模拟器支持模式 1、4、5、6 和普通 RGB，其余模式或特殊颜色在批内标为 `skipped`，记录全部不支持的属性。每个模拟批次使用专有逐项账本，可以用新的幂等键重新模拟旧条目。回执带 `mock:` 前缀。真实投递独立去重。
-- `Sender.send(SendWork)` 接收冻结的目标 CID、条目、模拟账号引用和尝试序号，返回确认及不透明 UUID、明确拒绝、限流或未知。Worker 在调用前事务提交 `in_flight` 及事件，结算时原子更新尝试、投递状态、计数和任务事件。确认记入回执和 UTC 时间，拒绝记失败后继续处理其余条目。收到明确未投递的限流结果时优先采用返回的等待秒数（0 至 86,400），缺省时指数退避加抖动，每轮最多四次尝试。以项目所有者为模拟账号，共享持久冷却截止时间，重启以及暂停恢复后仍执行该截止时间。
+- 升级按项目 ID、目标 CID 和稳定源键核对历史模拟人工确认与真实去重表，原去重表没有记录写入来源。同一项目、目标 CID 和稳定源键可能关联已删除的真实批次，即使去重键和模拟确认的时间相同也无法判定来源。升级保留来源不明的键、已确认的真实键及真实批次原有的跳过记录。汇总计数保存在 `schema_version.simulation_retirement` 并写入诊断日志。
+- v1 客户端可继续在投递提交和预览中传入 `mode=live`，预览与账本的批次返回固定值 `live`。提交或预览指定 `mock` 返回 422。
 - 10 秒超时、发送过程的非预期失败或启动时遗留的 `in_flight` 都转 `unknown`。`done` 统计 `confirmed`、`failed`、`skipped` 和 `withdrawn`，`unknown` 单独统计。用户以任务 `expected_version` 核对未知条目，`confirmed` 记录人工确认时间，`skip` 计入跳过，`retry` 回到 `pending` 并开启新的限流尝试预算。核对保留原尝试结果，附记决定、操作者和时间。主动暂停允许在途条目结算，恢复后继续处理待投递条目。明确失败仍沿用失败处理流程。
-- SQLite v5 新增 `send_batches`、`send_deliveries`、`send_attempts` 和 `mock_send_cooldowns`，升级前备份为 `workbench.sqlite3.v4.bak`。任务页沿用 SSE 和断线轮询，显示倒计时、投递状态筛选、分页、冻结属性、回执及核对操作。
 
 ## 阶段 6 真实投递与 Windows 交付
 
@@ -282,29 +319,50 @@ SQLite v12 将项目审核修订单独持久化。升级时备份旧库并从已
 - 双账号批次中，一个账号没有待投递或在途条目时，worker 按接手账号当前等级从另一账号的待投递条目中分配。仅移动符合既有等级和弹幕类型规则、尚未确认且去重键未在途的条目。以两账号尚未处理完的条数尽量相等为目标，在途条目计入原账号的剩余数，奇数时优先把多出的一条交给接手账号。每次账号清空自己的条目后重新检查，分担次数不限。只剩一条待投递且没有在途条目时，仅在接手账号能更早发送的情况下转移，避免来回分配。分配变更与任务快照的 `checkpoint.share_count` 在同一事务提交，界面据此刷新每次分担后的预览。旧尝试的账号和接手账号的现有冷却期限均保留。
 - 空闲账号若无法接手队首的条目，可在自己的冷却结束后领取紧随队首的排队批次中分配给同一 UID 的条目。队首暂停、取消或等待插队时停止提前领取。提前领取的批次在发送时显示运行中，回执结算后还有待投递条目则回到原队列位置。两个批次分别应用进度、回执、暂停和崩溃恢复规则。
 - 按 B 站网页接口判断续期时机。成功检查缓存 30 分钟，临时故障约 1 分钟后再检查，后台运行期间定期检查。刷新和账号写入串行。先保存新 Cookie 和令牌，再确认更新，若确认中断，重启后沿用新凭据并继续确认。登录被拒或 UID 校验不符时提示重新扫码。支持旧式凭据 URL 和新版票据换 Cookie，票据只从固定 B 站主机兑换且不跟随重定向。[扫码格式实测](https://github.com/public-clis/bilibili-cli/pull/27) · [Cookie 续期记录](https://github.com/pskdje/bilibili-API-collect/blob/main/docs/login/cookie_refresh.md)
-- live 要求项目已冻结通过 B 站解析的目标分 P。支持矩阵以 bilibili-api-python 17.4.2 的请求定义为依据。live 接受普通 RGB、模式 1（滚动）、4（底部）、5（顶部）、7（高级）以及字号 18、25、36。模式 7 将源弹幕保存的 JSON 数组原样传入发送请求的 `msg`，成功回执优先使用 `dmid_str`。其他字号在冻结投递参数时改为 25。历史条目重新发送时应用当前模式和字号规则。特殊颜色、其他模式和缺少稳定来源 ID 的条目逐项记为失败。真实投递仅在人工选择跳过或已有确认投递记录时记为 `skipped`。SQLite v24 升级会重新归类旧的预检跳过记录并同步计数与任务状态。矩阵的 `platform_verified` 字段表示是否做过实际发送验收。模式和字号在平台是否可用取决于实测结果及账号权限。[SDK 17.4.2](https://pypi.org/project/bilibili-api-python/17.4.2/)
-- 发送端使用既有 SDK 解析 AID，用单次 HTTPX POST 发送固定 CID、整数毫秒位置、文本和显示属性，遵循 17.4.2 的参数与 CSRF 契约。发送端关闭重定向、环境代理和隐式重试。只保存成功回包中的数字弹幕 ID，回执前缀为 `bilibili:`。HTTP 429 或平台明确限流进入持久退避并遵守有界的 `Retry-After`，按实际 UID 共享冷却。HTTP 200 回包中的业务码 36703（发送弹幕频率过快）也按限流处理，按配置限流等待（默认 180 秒）后重试当前条目，仍受账号冷却和重试次数约束。凭据拒绝或风控拒绝保留待发送条目并暂停。明确拒绝逐条记失败。超时、网络中断、无法确认的响应进入未知回执，交给人工核对。
+- live 要求项目已冻结通过 B 站解析的目标分 P。支持矩阵以 bilibili-api-python 17.4.2 的请求定义为依据。live 接受普通 RGB、模式 1（滚动）、4（底部）、5（顶部）、7（高级）以及字号 18、25、36。模式 7 将源弹幕保存的 JSON 数组原样传入发送请求的 `msg`，成功回执优先使用 `dmid_str`。其他字号在冻结投递参数时改为 25。历史条目重新发送时应用当前模式和字号规则。特殊颜色、其他模式和缺少稳定来源 ID 的条目逐项记为失败。真实投递在人工选择跳过、已确认投递或账号确认时同意略过 UP 主弹幕的情况下记为 `skipped`。SQLite v24 升级会重新归类旧的预检跳过记录并同步计数与任务状态。矩阵的 `platform_verified` 字段表示是否做过实际发送验收。模式和字号在平台是否可用取决于实测结果及账号权限。[SDK 17.4.2](https://pypi.org/project/bilibili-api-python/17.4.2/)
+- 发送端使用既有 SDK 解析 AID，用单次 HTTPX POST 发送固定 CID、整数毫秒位置、文本和显示属性，遵循 17.4.2 的参数与 CSRF 契约。发送端关闭重定向、环境代理和隐式重试。只保存成功回包中的数字弹幕 ID，回执前缀为 `bilibili:`。业务码 36703 作为账号频率信号。HTTP 429、业务码 -509 及范围不明的限流采用全局退避，已知目标级限流按冻结 CID 退避。凭据拒绝或风控拒绝保留待发送条目并暂停。明确拒绝逐条记失败。直连 POST 送出前的连接错误、连接超时或连接池超时保留待投递条目，探测恢复后按既有冷却重试。连续第四次明确未发送时暂停，用户可在网络恢复后继续。该路径独立于已发请求、预装首条及平台限流的预算。读写超时、响应中断及其他无法确认请求是否发出的错误进入未知回执，交给人工核对。
 - 发送失败且收到 HTTP 响应时，条目和对应尝试记录保存 HTTP 状态，附带已解析的 B 站错误码和脱敏消息（最多 256 字符）。诊断写入已有 JSON 字段，旧记录仍可查看本地错误码。
 - 发送预览、批次创建、实际发送前和失败重试都基于已确认投递去重。自动回执确认与人工确认均在同一事务写入去重键。SQLite v19 备份旧库，从仍有明细的已确认投递重建去重表，并将未结束批次中因旧预留键误跳过的条目转回待投递。旧库中已删除明细且无法区分确认与预留的键随重建清理。
-- 真实投递每次结算后按 UID 保存配置范围内的随机间隔（默认 5–7 秒），跨批次和重启共享。限流等待取随机间隔、服务端等待和配置的限流等待中的最长值。修改设置后，新计算的期限使用当前值，已保存的期限继续生效。账号连续三次明确限流或拒绝后冷却至少 60 秒，之后重新累计，确认发送也会清零。同一条第三次被限流后保持待发送并等待至少 60 秒，第四次仍限流才结束重试。明确拒绝只记该条失败，未知回执和账号或平台验证错误仍暂停。普通间隔使用 `backoff` 和 `next_attempt_at`，无错误码；延长冷却使用 `send_repeated_failures`。SQLite v7 在备份 v6 后为真实账号冷却表增加失败次数和等待原因，保留既有冷却期限。
-- 发布包由 `launch-windows.cmd` 运行一个绑定 `127.0.0.1:8000` 的 Uvicorn worker，FastAPI 同源托管构建的 UI、API 和 SSE。开发模式使用 Vite 5173 同源代理并保留原始 Host。本机 UI 用无正文的 `POST /session` 自动打开会话，校验回环连接、Host、与 Host 一致的 Origin 及专用请求头。浏览器提供 `Sec-Fetch-Site` 时要求为同源。会话 Cookie 使用 HttpOnly、SameSite=Strict 和 API 路径，有效期十二小时。页面重载复用有效 Cookie，会话失效或后端重启后自动连接。其余写请求继续校验 Origin 与 CSRF token。
+- 每次结算后按实际 UID 保存配置范围内的随机间隔（默认 5–7 秒）。限流等待取随机间隔、有界 `Retry-After`、配置的限流等待（默认 180 秒）及适用冷却中的最长值。账号冷却和全局或目标级截止时间跨批次与重启共用。账号连续三次明确限流或拒绝后冷却至少 60 秒，确认发送会清零。普通间隔使用 `backoff` 和 `next_attempt_at`，延长冷却使用 `send_repeated_failures`。SQLite v7 为账号冷却记录增加失败次数与等待原因，并保留已有期限。
+- 单条投递按当前重试轮次及实际 UID 统计限流。同 UID 第三次限流后等待至少 60 秒，第四次仍受限则结束本轮。共享限流在同一条和同一轮内跨 UID 统计，同样遵守第三次等待及第四次结束规则。每条每轮最多 8 次投递请求，明确未发出的请求不计。没有 UID 的历史尝试保留在总量中。正常投递、双账号分担和跨批次提前领取均遵守共享截止时间，已经在途的请求继续结算。SQLite v35 升级保留账号冷却，并从可核实的旧 429 或 -509 尝试恢复仍有效的共享等待。
+- UP 主弹幕由稿件所有者账号发送。预装按原计划账号判断。普通投递使用与冻结分 P 匹配的稿件所有者 UID，历史项目在需要时查询。非所有者确认跳过后，账本以 `send_uploader_not_owner` 记为 `skipped`。归属未知时可重查或取消勾选后提交。未开始且含未经归属确认的 UP 主弹幕的旧批次暂停并提供重新确认入口。单条重发同样校验稿件归属。
+- 发布包由 `launch-windows.cmd` 运行一个绑定回环地址的 Uvicorn worker（默认 `127.0.0.1:8000`），FastAPI 在实际监听端口同源托管构建的 UI、API 和 SSE。油库里素材从本地可选目录提供，目录或文件缺失时返回 404。开发模式使用 Vite 同源代理并保留原始 Host，前后端使用相同的 `DANMAKU_FRONTEND_PORT`（默认 5173）来配置 Vite 监听端口及后端允许的开发来源。本机 UI 用无正文的 `POST /session` 自动打开会话，校验回环连接、Host、与 Host 一致的 Origin 及专用请求头。浏览器提供 `Sec-Fetch-Site` 时要求为同源。会话 Cookie 使用 HttpOnly、SameSite=Strict 和 API 路径，有效期十二小时。页面重载复用有效 Cookie，会话失效或后端重启后自动连接。其余写请求继续校验 Origin 与 CSRF token。若写入在执行前被明确拒绝为 `csrf_rejected`，工作台通过 `GET /session` 同步当前令牌，可对原写入重发一次。
 
 ## 预装弹幕
 
 - 稿件读取沿用 [BilibiliApis 的创作中心列表请求](https://github.com/cv-cat/BilibiliApis/blob/master/apis/bili_creator_apis.py) 和工作台现有的主账号 Cookie。预装候选使用定时发布状态和 `dtime`（Unix 秒）。创建项目时冻结目标 BV、分 P、CID 和片长。同一 BV 的不同分 P 可以分别建立项目。
 - SQLite v28 持久化计划时间的核对结果。确认投递时冻结审核和投递账本，放行前锁定同一项目的二次提交。批次按公开时间升序放行，同一秒按项目创建顺序。
-- 后端在计划公开前 10 秒验证主账号登录并从创作中心核对时间，发现改期则按新时间重新排程。查询失败或登录不可用时保留批次，间隔至少 5 秒再试。公开时间后满 5 秒重新检查主账号登录并放行原批次。
-- 预装批次优先于普通批次。正在发送的普通批次在既有的投递结算边界让出队首。人工插队通过队首任务 ID 确认覆盖预装优先级。预装批次首条确认受阻或被拒绝时，间隔 1 分钟最多重试两次。两次仍明确失败时撤回批次，项目回到“弹幕待发送”。限流沿用既有冷却规则，回执未知时等待人工核对。
-- 后端启动时发现离线期间到期的计划会等待一次队列决定。已处理到期事件的任务按持久化时点继续。前端在主账号登录有效后呈现过期确认。选择放弃时撤销尚未投递的批次并保留审核和发送记录。
-- `Project.preload_publish_at` 是当前计划的 Unix 秒值，`publication_status` 为 `waiting`、`checking`、`blocked` 或 `null`。发送检查点的 `publication` 字段分别用 `pending`、`dispatch` 和 `returned` 标记等待放行、进入投递队列和退回待发送。`publication_first_pending` 和 `publication_retry_at` 保存首条投递的状态和下一次非限流重试时间。
+- 原稿件账号可手动刷新计划，后端也会在预计公开前 10 秒自动复查。创作中心的正值 `dtime` 是预计公开时间，此时 `ptime` 是投稿任务创建时间。创作中心确认公开且 `dtime` 为 0 时，`ptime` 是实际公开时间。定时时间已过而创作中心尚未确认公开时，可用公开接口核实冻结的目标分 P。
+- 自动复查确认已公开时直接放行。定时计划有变则重新排程，仍为定时发布时在核对后的预计公开时点 5 秒后重新验证主账号并放行。公开接口可能滞后，正常定时放行以最后核对的计划为准。自动查询失败或登录不可用时保留批次，间隔至少 5 秒再试。
+- SQLite v36 持久化手动刷新的单批次确认和已确认公开后等待放行的状态。待确认批次暂停自动放行，其他批次继续调度。拒绝立即装填时，移除排程并保留同一批次为普通暂停。
+- 预装批次优先于普通批次。定时放行的交接请求持久化为 `priority_source=publication`。普通队首收到未知回执时先保存账本，再在全部在途请求结算后让出队首，并保留主动暂停和账号冷却。人工插队通过队首任务 ID 确认覆盖预装优先级，普通队首收到未知回执时需重新发起待执行的人工插队。
+- 首条明确受阻或被拒绝时最多重试两次，间隔至少 1 分钟，同时遵守实际发送账号的冷却。两次仍明确失败时撤回批次，项目回到“弹幕待发送”。首条回执未知时暂停批次。人工确认已发送后按账号冷却继续，原先已主动暂停的批次仍需手动恢复。人工跳过或通过接口标记重发后也需手动恢复，重发时优先处理原首条。
+- 等待公开的批次冻结发送主账号 UID，预装计划另存原稿件账号 UID。主动退出主账号会在确认后按「取消该投递」撤销等待批次，保留审核、账本和计划时间。绑定不同的主账号前须先处理这些批次。原 UID 续期与次账号退出沿用既有规则。
+- 用户可用新主账号重新确认预装。若发送 UID 与原计划账号不同，工作台提示软件无法感知改期。后端沿用原公开时间及 5 秒延迟，届时核验已确认的发送 UID 并自动放行。此路径沿用预装首条失败处理和未知回执保护。
+- 离线到期或到期时登录已明确失效的批次保留待决状态。原发送 UID 可用时可以继续。工作台也提供逐批取消及重新确认，直接打开原运行的投递预览，保留已保存的审核和勾选。用户在预览中提交后才原子撤回旧批次并创建新批次。
+- 稿件仍待公开时，取消整批、撤销最后一条待投递弹幕或删除批次后，项目保留主账号和计划公开时间。重新提交或从历史批次重发单条时重新绑定计划，同项目已有排队批次时返回 409 `send_active`。已确认公开的批次按普通队列规则重发被拒绝的条目。
+- 旧版取消导致计划丢失时，重新提交或重发会根据历史计划事件和冻结分 P 核实稿件状态。仍有计划时恢复排程，已公开时正常排队，核实失败时返回可重试错误。计划已到期且创作中心不再提供定时时间时，也可通过公开分 P 校验继续放行。
+- `Project.preload_publish_at` 是当前计划记录的 Unix 秒值，`publication_status` 为 `waiting`、`checking`、`blocked`、`awaiting_decision` 或 `null`。发送检查点的 `publication` 字段分别用 `pending`、`dispatch` 和 `returned` 标记等待放行、进入投递队列和退回待发送。`publication_confirmed_public` 记录已确认公开，供后续投递判断是否恢复预装计划。`publication_first_pending` 和 `publication_retry_at` 保存首条投递的状态和下一次非限流重试时间。可选字段 `publication_first_needs_review` 表示首条回执待核对，`publication_first_delivery_id` 标识待核对或待手动恢复的首条投递。
 
 ## 部署与安全
 
 SQLite 启用外键、WAL、busy_timeout，索引项目/时间、任务状态/下次执行时间和事件序号。私有数据根可配置。首次引入表即记录 schema_version，升级前备份数据库，按版本事务迁移，阻止未知新版本启动。
 
+迁移提交后，保留本次来源版本的备份，以及该数据库其余旧版备份中版本号最高的两份。备份文件与数据库同目录，命名为 `<数据库文件名>.v<来源版本>.bak`。首次建库、同版本启动和迁移失败时均不清理备份。
+
+SQLite v30 为每张应用表（含 `schema_version`）增加 `row_created_at`。插入时由 SQLite 按系统时钟记录 UTC Unix 整数秒，更新保留原值。升级时根据分析终端日志已有的 UTC 创建时间回填，无法确定创建时间的历史记录保留为 `NULL`。将来展示时按系统本地时区显示到秒。
+
+SQLite v31 将弹幕内容移至共享的 `source_item_payloads`，快照条目保留键、时间及内容引用。升级前备份，迁移保留既有快照和条目 ID，回填内容标识和可从任务事件确认的历史拉取完成时间。新拉取在 `source_pulls` 追加记录及新增、修改、移除清单。同一项目的相同抓取可引用已有快照，其他项目保留自己的可选快照。快照被其他拉取或分析引用期间受到删除保护，最后一个条目引用删除后可清理共享内容。
+
 会话、SSE、凭据和项目均校验主体，项目所有者可编辑。Windows 密钥保存到系统凭据库。配置摘要可读，密钥只写。禁止记录 Cookie、URL 密钥、请求和响应原文及校验输入。模型端点与密钥绑定，更换主机须重新授权。B 站凭据只交给 B 站适配器。
 
 未来 Linux Docker 将 UI 构建物与 Python 服务打包，持久卷挂载数据库和字幕。受信反向代理终止 HTTPS、透传 SSE、限制上传，Cookie 启用 Secure。远程部署使用账户或 OIDC 会话，保持相同 Principal 与项目授权契约。多 worker 或多实例前先实现跨进程租约和投递互斥，再评估服务端数据库。
+
+### 运行诊断
+
+- ASGI 为 HTTP 响应生成 `X-Request-ID`。用例错误、字段校验、未处理异常、SSE 中断及后台批次结算使用同一日志出口。记录路由模板和安全的关联 ID，异常信息包括类型、脱敏消息、调用帧、异常组和隐式或显式因果链。日志与 SQLite 任务状态、投递账本和分析终端各自独立。
+- `POST /api/v1/diagnostics/browser` 要求本机会话、同源和 CSRF 校验。请求为 `{events: [...]}`，接受 1–10 条事件和最多 64 KiB 的 JSON，每实例每分钟最多 30 次上报。每条事件包含客户端 ID、观察时间、采集来源、操作、错误类型、脱敏消息及调用帧，可附 HTTP 状态和请求 ID。超限返回 413 或 429、字段错误返回 422、无法写入时返回 503，接受后返回 204。客户端使用固定大小和期限的离线队列，服务端按事件 ID 缓存近期确认结果，并聚合相同的轮询故障。
+- 上游适配器记录状态、响应类型、可取得的长度及筛选后的错误字段。日志不含请求体、字幕和弹幕原文、模型输入、任意请求头、URL 参数或完整上游正文。对含原始输入的解析与校验异常记录安全元数据和调用帧。关闭时刷新重复计数，写入失败走限频的固定 stderr 提示。
 
 ### 真实投递失败重试
 
@@ -318,11 +376,11 @@ SQLite 启用外键、WAL、busy_timeout，索引项目/时间、任务状态/�
 
 ### 项目迁移完成标记
 
-- 创建、列表和详情返回布尔字段 `completed`。自动判定要求项目至少有一个未取消的真实投递任务，且全部参与判定的真实投递均已处理完毕、无失败和未知结果。模拟投递、已取消批次及下载和分析任务无需参与判定。失败重试以原任务的当前进度为准。历史项目也从现有任务数据自动计算。
+- 创建、列表和详情返回布尔字段 `completed`。自动判定要求项目至少有一个未取消的真实投递任务，且全部参与判定的真实投递均已处理完毕、无失败和未知结果。已取消批次及下载和分析任务无需参与判定。失败重试以原任务的当前进度为准。历史项目也从现有任务数据自动计算。
 - `Project` 返回 `activity: {stage, running, active}`。`stage` 为 `download`、`classify`、`review` 或 `send`。真实投递批次首次被 worker 领取时会持久化 `checkpoint.started`。已开始、仍未结束且仍有未成功或未跳过弹幕的批次使项目卡片显示“弹幕发送中”，包括暂停、限流退避和恢复后的排队。批次成功或失败结束后退出发送状态。所有真实投递批次中的弹幕均成功或跳过时，项目自动完成。发送中的批次和正在执行或正在暂停的下载、分析任务使 `running` 为 `true`，并优先于等待任务。组内按发送、分析、下载顺序显示。项目列表定期刷新此状态，当前项目的卡片也随任务事件更新。已完成项目在 `running` 和 `active` 同时为 `true` 时显示任务状态，其余时间显示绿色对勾。
 - 无上述任务时，最近的发送或成功分析任务决定待处理阶段。最近的是成功分析时，卡片显示“弹幕待审核”（`review`），点击“前往预览&发送”并成功保存当前审核修订后显示“弹幕待发送”（`send`）。修改审核选择使原确认失效。已有有效审核确认或最近的是发送任务时显示“弹幕待发送”。已有分析或下载成功的其余项目待分析，其余项目待下载。
 - `Project.send_queue` 返回项目最靠前的等待批次在全局等待队列中的 `{position, total}`，无此类批次时为 `null`。位置从 1 开始。排名统计 `queued` 批次，队首已开始投递时按发送中的批次处理，包括重新领取前短暂回到 `queued` 的情况。项目卡片处于待发送阶段且有排队批次时显示“投递排队中（位置/总数）”，排名随项目列表刷新。
-- `Project.send_needs_review` 表示项目有真实投递批次已处理完待投递条目，且仍有未知回执。未完成的项目以警示色显示“需人工核对”，即使同一项目还有其他批次排队。自动完成要求所有未知回执均已核对。`Project.send_partial_failure` 表示项目有已处理完待投递条目且仍有失败明细的真实批次，未完成的项目卡片以琥珀色问号显示「部分弹幕发送失败，待核对」。完成对勾优先于卡片上的投递警示，投递明细保留原始结果。
+- `Project.send_needs_review` 表示项目有真实投递批次处理完待投递条目后仍有未知回执，或预装首条回执待核对。未完成的项目以警示色显示“需人工核对”，即使同一项目还有其他批次排队。自动完成要求所有未知回执均已核对。`Project.send_partial_failure` 表示项目有已处理完待投递条目且仍有失败明细的真实批次，未完成的项目卡片以琥珀色问号显示「部分弹幕发送失败，待核对」。完成对勾优先于卡片上的投递警示，投递明细保留原始结果。
 - `PATCH /projects/{project_id}/completion` 接收 `{"completed": true}` 或 `{"completed": false}` 并返回更新后的项目。项目卡片菜单在用户确认后提交。接口校验项目所有者与 CSRF，找不到项目返回 404，布尔值格式错误返回 422。排队、退避、运行、正在暂停或正在取消时，`Project.activity.active` 为 true，「标记为已完成」返回 409 `project_tasks_active`。完全暂停或已结束的任务允许标记为已完成，部分失败或待核对的投递也适用。「标记为未完成」随时可用。数据库繁忙返回可重试的 503。手动设置覆盖自动判定，随项目删除。
 - SQLite v8 新增 `project_completion_overrides` 表，升级前备份旧数据库。
 
@@ -330,7 +388,7 @@ SQLite 启用外键、WAL、busy_timeout，索引项目/时间、任务状态/�
 
 ### 转载公告 UP 主弹幕
 
-- B 站源快照完整下载后，按弹幕原文检查是否已有“站内转载，因此会将之前的弹幕一并搬运过来（不含弹幕翻译）”。缺少时为该快照保存一条审核候选，位置为 500 毫秒，使用白色、25 号字、顶部模式 5 和 `checkbox_type=4`。候选会出现在人工审核列表中并默认勾选，用户可按运行取消勾选。快照的下载计数和模型分类输入只包含下载的条目。
+- 普通和预装项目在创建时冻结已保存的 UP 主声明设置。默认文案是“站内转载，因此会将之前的弹幕一并搬运过来（不含弹幕翻译）”，SQLite v37 为已有项目保留该默认文案。B 站快照下载完成或合并时，项目有启用的文案且源弹幕没有同文条目才生成声明。声明位于 500 毫秒，使用白色、25 号字、顶部模式 5 和 `checkbox_type=4`。声明在审核中默认勾选，可按运行取消勾选。快照的下载计数和模型分类输入只包含下载的条目。
 - 预览与投递批次冻结 `checkbox_type`。普通条目和旧投递记录的默认值为 0。真实发送为公告提交 `checkbox_type=4`，并沿用项目、目标 CID 和稳定条目键的已确认投递去重与重试规则。下载检查使用源快照，投递去重使用本地账本。
 - SQLite 升级至 v9 时备份原库，并为已有完整 B 站快照补建缺失的审核候选。新快照的生成与最后一个下载分段在同一事务提交，重复处理同一快照只保留一条候选。
 

@@ -2,27 +2,49 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { createRoot } from "react-dom/client";
 import { QuestionProvider, useQuestion } from "./components/QuestionDialog";
 import { readHealth } from "./api/health";
+import { flushDiagnostics, installBrowserDiagnostics, setDiagnosticSession } from "./api/diagnostics";
+import { setCsrfSession } from "./api/localCsrf";
+import { DiagnosticBoundary } from "./components/DiagnosticBoundary";
 import {
-  ApiError, BilibiliAccountRole, BilibiliLoginStatus, decideOverduePublication, getBilibiliLogin,
-  getInterruptedSendCount, getOverduePublication, getPausedSendHead,
-  getDualUpgradeCount, getSendConnection, getSendRate, getSettings, logoutBilibili, openLocalSession,
-  resumeInterruptedSends, SendRate, Session, upgradeSendQueue,
+  ApiError, BilibiliAccountRole, BilibiliLoginStatus, cancelSendTask, decideOverduePublication, getBilibiliLogin,
+  getInterruptedSendCount, getOverduePublicationDetails, getPausedSendHead,
+  getDualUpgradeCount, getSendConnection, getSendRate, getSettings, openLocalSession,
+  OverduePublicationDetails, reconfirmSend, resumeInterruptedSends, SendRate, SendReconfirmation, Session, upgradeSendQueue,
 } from "./api/workbench";
-import { PullCord as YukkuriCord, yukkuriAssetsReady } from "./components/galactrex/pull-cord-yukkuri";
+import { loadYukkuriAssets, PullCord as YukkuriCord, type YukkuriAssets } from "./components/galactrex/pull-cord-yukkuri";
 import { PullCord as OldCord } from "./components/galactrex/pull-cord-old";
 import { BilibiliAccountMenu, BilibiliLoginDialog } from "./features/BilibiliLogin";
+import { confirmBilibiliLogout } from "./features/bilibiliLogout";
 import { Workbench } from "./features/Workbench";
 import { SettingsDialog } from "./features/SettingsDialog";
+import { poll } from "./poll";
 import "./styles.css";
 
 function Startup() {
-  const { choose, prompt } = useQuestion();
-  const [yukkuri, setYukkuri] = useState(false);
-  useEffect(() => {
-    let active = true;
-    try { if (localStorage.getItem("yukkuri-cord") === "true") void yukkuriAssetsReady().then((ready) => { if (active) setYukkuri(ready); }); } catch { /* Storage is optional. */ }
-    return () => { active = false; };
+  const { choose, confirm, prompt } = useQuestion();
+  const [yukkuri, setYukkuri] = useState<YukkuriAssets | "checking" | null>(null);
+  const yukkuriRequest = useRef<AbortController>();
+  const changeYukkuri = useCallback(async (enabled: boolean, savePreference = true) => {
+    yukkuriRequest.current?.abort();
+    let assets: YukkuriAssets | null = null;
+    if (enabled) {
+      const request = new AbortController();
+      yukkuriRequest.current = request;
+      setYukkuri("checking");
+      assets = await loadYukkuriAssets(request.signal);
+      if (request.signal.aborted) return true;
+    }
+    yukkuriRequest.current = undefined;
+    setYukkuri(assets);
+    if (savePreference && (!enabled || assets)) {
+      try { localStorage.setItem("yukkuri-cord", String(enabled)); } catch { /* Storage is optional. */ }
+    }
+    return !enabled || assets !== null;
   }, []);
+  useEffect(() => {
+    try { if (localStorage.getItem("yukkuri-cord") === "true") void changeYukkuri(true, false); } catch { /* Storage is optional. */ }
+    return () => yukkuriRequest.current?.abort();
+  }, [changeYukkuri]);
   const [darkTheme, setDarkTheme] = useState(() => document.documentElement.dataset.theme === "dark");
   const [backend, setBackend] = useState<"connecting" | "connected" | "disconnected">("connecting");
   const [session, setSession] = useState<Session>();
@@ -30,10 +52,15 @@ function Startup() {
   const [logins, setLogins] = useState<Partial<Record<BilibiliAccountRole, BilibiliLoginStatus>>>({});
   const [bilibiliErrors, setBilibiliErrors] = useState<Partial<Record<BilibiliAccountRole, string>>>({});
   const [loginRole, setLoginRole] = useState<BilibiliAccountRole>();
-  const overdueLoginPrompted = useRef<string>();
-  const overdueQuestionOpen = useRef(false);
+  const [overduePublication, setOverduePublication] = useState<OverduePublicationDetails | null>(null);
+  const [overduePending, setOverduePending] = useState(false);
   const [overdueError, setOverdueError] = useState("");
+  const [openReconfirmation, setOpenReconfirmation] = useState<SendReconfirmation>();
+  const consumeReconfirmation = useCallback((request: SendReconfirmation) => {
+    setOpenReconfirmation((current) => current === request ? undefined : current);
+  }, []);
   const [loggingOut, setLoggingOut] = useState<BilibiliAccountRole>();
+  const [waitingToLogout, setWaitingToLogout] = useState(false);
   const [dualAccountEnabled, setDualAccountEnabled] = useState<boolean>();
   const previousDualAccount = useRef<string | null>();
   const [dualUpgradeError, setDualUpgradeError] = useState("");
@@ -43,7 +70,8 @@ function Startup() {
   const [interruptedSends, setInterruptedSends] = useState(0);
   const [resumingSends, setResumingSends] = useState(false);
   const [resumeError, setResumeError] = useState("");
-  const [modelVersion, setModelVersion] = useState(0);
+  const [modelSettingsRevision, setModelSettingsRevision] = useState(0);
+  const modelSettingsChanged = useCallback(() => setModelSettingsRevision((value) => value + 1), []);
   const [reviewRefresh, setReviewRefresh] = useState(0);
   const [bilibiliVersion, setBilibiliVersion] = useState(0);
   const [sendRate, setSendRate] = useState<SendRate | null>(null);
@@ -67,6 +95,8 @@ function Startup() {
   }, [darkTheme]);
 
   const reconnect = useCallback(() => {
+    setCsrfSession();
+    setDiagnosticSession();
     setSession(undefined);
     setShowSettings(false);
     setLoginRole(undefined);
@@ -79,7 +109,8 @@ function Startup() {
     secondaryChecked.current = false;
     setInterruptedSends(0);
     setOverdueError("");
-    overdueLoginPrompted.current = undefined;
+    setOverduePublication(null);
+    setOpenReconfirmation(undefined);
     setSendConnected(null);
     setResumeError("");
     setBackend("connecting");
@@ -99,8 +130,18 @@ function Startup() {
           if (controller.signal.aborted) return;
           sessionOpened = true;
           setSession(current);
+          setDiagnosticSession(current.csrf_token);
+          setCsrfSession(current.csrf_token, (token) => {
+            setDiagnosticSession(token);
+            setSession({ csrf_token: token });
+          });
         }
-        if (!controller.signal.aborted) setBackend("connected");
+        if (!controller.signal.aborted) {
+          setBackend("connected");
+          void flushDiagnostics().then((result) => {
+            if (!controller.signal.aborted && result === "session_expired") reconnect();
+          });
+        }
       } catch {
         if (!controller.signal.aborted) setBackend("disconnected");
       } finally {
@@ -112,7 +153,7 @@ function Startup() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [connection]);
+  }, [connection, reconnect]);
 
   useEffect(() => {
     if (!session) return;
@@ -161,110 +202,88 @@ function Startup() {
   }, [session, loginRole, loggingOut, reconnect, checkSecondary, dualAccountEnabled]);
 
   useEffect(() => {
-    const loginStatus = bilibiliLogin?.status;
-    if (!session || !loginStatus || loginStatus === "unavailable" || loginRole || showSettings || loggingOut) return;
-    const controller = new AbortController();
-    let timer: number;
-    async function refresh(csrf: string) {
-      let delay = 3000;
+    if (!session || overduePending) return;
+    return poll(async (signal) => {
+      if (document.hidden) return;
       try {
-        if (document.hidden || overdueQuestionOpen.current) return;
-        const taskId = await getOverduePublication(controller.signal);
-        if (!taskId || controller.signal.aborted || document.hidden) return;
-        if (loginStatus !== "valid") {
-          if (overdueLoginPrompted.current !== taskId) {
-            overdueLoginPrompted.current = taskId;
-            setLoginRole("primary");
-          }
-          return;
-        }
-        overdueQuestionOpen.current = true;
-        try {
-          const send = await choose({
-            title: "预装弹幕任务时间已过，是否仍进行发送？",
-            confirmLabel: "是", alternativeLabel: "否", cancelLabel: null,
-          });
-          if (send === null) delay = 15000;
-          else if (!controller.signal.aborted) {
-            await decideOverduePublication(taskId, send, csrf);
-            setOverdueError("");
-          }
-        } finally {
-          overdueQuestionOpen.current = false;
-        }
+        const overdue = await getOverduePublicationDetails(signal);
+        if (!signal.aborted) setOverduePublication(overdue);
       } catch (reason) {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         if (reason instanceof ApiError && reason.status === 401) reconnect();
-        else if (reason instanceof ApiError && reason.code === "bilibili_credential_rejected") {
-          setLoginRole("primary");
-        } else if (!(reason instanceof ApiError && reason.code === "publication_queue_changed")) {
-          setOverdueError(reason instanceof Error ? reason.message : "预装弹幕队列处理失败");
-        }
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(() => void refresh(csrf), delay);
+        else setOverdueError(reason instanceof Error ? reason.message : "预装弹幕队列读取失败");
       }
+    }, 3000);
+  }, [session, overduePending, reconnect]);
+
+  const canContinueOverdue = bilibiliLogin?.status === "valid" && accountId === overduePublication?.account_id;
+
+  async function actOnOverdue(action: "send" | "cancel" | "reconfirm") {
+    if (!session || !overduePublication || overduePending) return;
+    const { task } = overduePublication;
+    setOverduePending(true);
+    setOverdueError("");
+    try {
+      if (action === "send") {
+        await decideOverduePublication(task.task_id, true, session.csrf_token);
+        setOverduePublication(null);
+      } else if (action === "cancel") {
+        if (!await confirm({ title: "取消此预装弹幕投递？", confirmLabel: "取消投递", cancelLabel: "保留", danger: true })) return;
+        await cancelSendTask({ id: task.task_id, version: task.expected_version }, session.csrf_token);
+        setOverduePublication(null);
+      } else {
+        setOpenReconfirmation(await reconfirmSend(task, session.csrf_token));
+      }
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 401) reconnect();
+      else setOverdueError(reason instanceof Error ? reason.message : "预装弹幕队列处理失败");
+    } finally {
+      setOverduePending(false);
     }
-    void refresh(session.csrf_token);
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [session, bilibiliLogin?.status, loginRole, showSettings, loggingOut, choose, reconnect]);
+  }
 
   useEffect(() => {
     if (!session || resumingSends) return;
-    const controller = new AbortController();
-    let timer: number;
-    async function refresh() {
+    return poll(async (signal) => {
       try {
         if (!document.hidden) {
-          const count = await getInterruptedSendCount(controller.signal);
-          if (!controller.signal.aborted) setInterruptedSends(count);
+          const count = await getInterruptedSendCount(signal);
+          if (!signal.aborted) setInterruptedSends(count);
         }
       } catch (error) {
-        if (!controller.signal.aborted && error instanceof ApiError && error.status === 401) reconnect();
+        if (!signal.aborted && error instanceof ApiError && error.status === 401) reconnect();
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(refresh, 3000);
-    }
-    void refresh();
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    }, 3000);
   }, [session, resumingSends, reconnect]);
 
   const refreshSendRate = useCallback(() => setSendRateRefresh((value) => value + 1), []);
 
   useEffect(() => {
     if (!session) return;
-    const controller = new AbortController();
-    let timer: number;
-    async function refresh() {
+    return poll(async (signal) => {
       try {
-        const connected = await getSendConnection(controller.signal);
-        if (!controller.signal.aborted) setSendConnected(connected);
+        const connected = await getSendConnection(signal);
+        if (!signal.aborted) setSendConnected(connected);
       } catch (error) {
-        if (!controller.signal.aborted && error instanceof ApiError && error.status === 401) reconnect();
+        if (!signal.aborted && error instanceof ApiError && error.status === 401) reconnect();
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(refresh, 1000);
-    }
-    void refresh();
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    }, 1000);
   }, [session, reconnect]);
 
   useEffect(() => setSendRate(null), [session, accountId]);
 
   useEffect(() => {
     if (!session || !accountId) return;
-    const controller = new AbortController();
-    let timer: number;
-    async function refresh() {
+    return poll(async (signal) => {
       try {
         if (!document.hidden) {
-          const rate = await getSendRate(controller.signal);
-          if (!controller.signal.aborted) setSendRate(rate);
+          const rate = await getSendRate(signal);
+          if (!signal.aborted) setSendRate(rate);
         }
       } catch (error) {
-        if (!controller.signal.aborted && error instanceof ApiError && error.status === 401) reconnect();
+        if (!signal.aborted && error instanceof ApiError && error.status === 401) reconnect();
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(refresh, 5000);
-    }
-    void refresh();
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    }, 5000);
   }, [session, accountId, reconnect, sendRateRefresh]);
 
   useEffect(() => {
@@ -341,9 +360,10 @@ function Startup() {
     setLoggingOut(role);
     setBilibiliErrors((current) => ({ ...current, [role]: "" }));
     try {
-      await logoutBilibili(session.csrf_token, role);
+      if (!await confirmBilibiliLogout(session.csrf_token, role, confirm, setWaitingToLogout)) return;
       const login: BilibiliLoginStatus = { status: "unconfigured", profile: null, auto_refresh: false };
       setLogins((current) => ({ ...current, [role]: login }));
+      refreshSendRate();
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 401) reconnect();
       else setBilibiliErrors((current) => ({
@@ -361,6 +381,13 @@ function Startup() {
 
   const offline = session && sendConnected === false;
   const visibleSendRate = session && accountId ? sendRate : null;
+  const yukkuriAvatarWidth = 58.8;
+  const cordTheme = darkTheme ? "dark" : "light";
+  const yukkuriEnabled = yukkuri !== null && yukkuri !== "checking";
+  const activeYukkuri = yukkuriEnabled ? yukkuri[cordTheme] : null;
+  const cordHandleWidth = activeYukkuri ? yukkuriAvatarWidth : 20;
+  // The handle is centered in the 48px cord slot. Leave 8px beside its left edge.
+  const sendStatusInset = 24 + cordHandleWidth / 2 + 8;
   const backendLabel = backend === "connected" ? "后端已连接" :
     backend === "disconnected" ? "后端未连接" : "正在连接后端…";
 
@@ -393,13 +420,13 @@ function Startup() {
               onLogout={(role) => void logout(role)} />}
           </>}
           <div className="relative z-10 h-9 w-12 overflow-visible">
-            {yukkuri ? <YukkuriCord className="pointer-events-none -top-3 sm:-top-4" length={81} threshold={50}
+            {activeYukkuri ? <YukkuriCord className="pointer-events-none -top-3 sm:-top-4" length={81} threshold={50} avatarWidth={yukkuriAvatarWidth}
               label={darkTheme ? "开灯，切换到日间模式" : "关灯，切换到夜间模式"}
-              isDark={darkTheme} onPull={() => setDarkTheme((dark) => !dark)} /> : <OldCord className="pointer-events-none -top-3 sm:-top-4" length={81} threshold={50} label={darkTheme ? "开灯，切换到日间模式" : "关灯，切换到夜间模式"} onPull={() => setDarkTheme((dark) => !dark)} />}
+              theme={cordTheme} assets={activeYukkuri} onPull={() => setDarkTheme((dark) => !dark)} /> : <OldCord className="pointer-events-none -top-3 sm:-top-4" length={81} threshold={50} label={darkTheme ? "开灯，切换到日间模式" : "关灯，切换到夜间模式"} onPull={() => setDarkTheme((dark) => !dark)} />}
           </div>
         </div>
         {backend === "connected" && (offline || visibleSendRate) && (
-          <p role="status" className={`pointer-events-none absolute top-full right-0 mt-2 whitespace-nowrap text-right font-mono text-xs leading-3 font-semibold tabular-nums ${offline ? "text-danger" : "text-success"}`}>
+          <p role="status" style={{ right: sendStatusInset }} className={`pointer-events-none absolute top-full mt-2 whitespace-nowrap text-right font-mono text-xs leading-3 font-semibold tabular-nums ${offline ? "text-danger" : "text-success"}`}>
             {offline ? "网络未连接" : visibleSendRate &&
               `发送速度 ${visibleSendRate.items_per_hour.toLocaleString("zh-CN", {
                 minimumFractionDigits: 1, maximumFractionDigits: visibleSendRate.items_per_hour < 0.1 ? 2 : 1,
@@ -409,7 +436,19 @@ function Startup() {
       </header>
       {session && resumeError && <p role="alert" className="shrink-0 text-sm text-danger">{resumeError}</p>}
       {session && overdueError && <p role="alert" className="shrink-0 text-sm text-danger">{overdueError}</p>}
+      {session && overduePublication && <div className="flex shrink-0 flex-wrap items-center gap-2 rounded border border-warning-line bg-warning-tint px-3 py-1.5 text-sm">
+        <p role="status">{canContinueOverdue ? "预装弹幕任务已到期。" : "预装弹幕任务已到期，原发送账号当前不可用。"}</p>
+        {canContinueOverdue && <button className="primary" disabled={overduePending}
+          onClick={() => void actOnOverdue("send")}>继续发送</button>}
+        <button className="secondary" disabled={overduePending}
+          onClick={() => void actOnOverdue("reconfirm")}>重新确认投递</button>
+        <button className="secondary text-danger" disabled={overduePending}
+          onClick={() => void actOnOverdue("cancel")}>取消投递</button>
+      </div>}
       {session && bilibiliErrors.primary && <p role="alert" className="shrink-0 text-sm text-danger">{bilibiliErrors.primary}</p>}
+      {session && waitingToLogout && <p role="status" className="shrink-0 text-sm text-ink-secondary">
+        正在暂停投递，等待已发出的弹幕回执后将自动退出主账号。
+      </p>}
       {session && !showSettings && bilibiliErrors.secondary && <p role="alert" className="shrink-0 text-sm text-danger">
         {bilibiliErrors.secondary}
       </p>}
@@ -430,12 +469,13 @@ function Startup() {
           disabled={!!loggingOut} onClick={() => setLoginRole("primary")}>扫码启用自动续期</button>
       </p>}
       {dualUpgradeError && <p role="alert" className="text-sm text-danger">{dualUpgradeError}</p>}
-      {session && <Workbench session={session} onUnauthorized={reconnect} modelVersion={modelVersion} reviewRefresh={reviewRefresh}
-        bilibiliVersion={bilibiliVersion} sendRate={offline ? null : visibleSendRate} onSendControl={refreshSendRate} />}
-      {session && showSettings && <SettingsDialog yukkuri={yukkuri} onYukkuriChange={(enabled) => { setYukkuri(enabled); try { localStorage.setItem("yukkuri-cord", String(enabled)); } catch { /* Storage is optional. */ } }} csrf={session.csrf_token} onUnauthorized={reconnect}
+      {session && <Workbench session={session} onUnauthorized={reconnect} modelSettingsRevision={modelSettingsRevision} reviewRefresh={reviewRefresh}
+        bilibiliVersion={bilibiliVersion} sendRate={offline ? null : visibleSendRate} onSendControl={refreshSendRate}
+        openReconfirmation={openReconfirmation} onReconfirmationOpened={consumeReconfirmation} />}
+      {session && showSettings && <SettingsDialog yukkuri={yukkuriEnabled} yukkuriChecking={yukkuri === "checking"} onYukkuriChange={changeYukkuri} csrf={session.csrf_token} onUnauthorized={reconnect}
         onClose={() => { setShowSettings(false); setDualAccountDraft(undefined); }}
         onReviewSaved={() => setReviewRefresh((value) => value + 1)}
-        onModelSaved={(saved) => setModelVersion(saved.version)}
+        onModelChanged={modelSettingsChanged}
         onDualAccountSaved={setDualAccountEnabled} onDualAccountDraftChange={setDualAccountDraft}
         secondaryLogin={logins.secondary} secondaryBusy={loggingOut === "secondary"}
         secondaryError={bilibiliErrors.secondary ?? ""} onSecondaryAction={secondaryAction} />}
@@ -445,5 +485,8 @@ function Startup() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<QuestionProvider><Startup /></QuestionProvider>);
+installBrowserDiagnostics();
+createRoot(document.getElementById("root")!).render(
+  <DiagnosticBoundary><QuestionProvider><Startup /></QuestionProvider></DiagnosticBoundary>,
+);
 

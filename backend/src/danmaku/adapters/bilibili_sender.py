@@ -10,15 +10,21 @@ from starlette.concurrency import run_in_threadpool
 
 from danmaku.application.sending.settings import BilibiliSettings
 from danmaku.application.sending.connection import SendConnection
+from danmaku.diagnostics import protect, upstream
 from danmaku.domain.bilibili_login import BilibiliProfile
-from danmaku.domain.sending import BilibiliCredential, BilibiliSendDiagnostic, SendResult, SendWork
+from danmaku.domain.sending import (
+    DANMAKU_FREQUENCY_LIMIT_CODE, BilibiliCredential, BilibiliSendDiagnostic, SendResult, SendWork,
+)
 from danmaku.domain.workbench import NumericId, WorkbenchError
 
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 SEND_URL = "https://api.bilibili.com/x/v2/dm/post"
 MAX_RESPONSE = 64 * 1024
-DANMAKU_FREQUENCY_LIMIT_CODE = 36703
 ID = TypeAdapter(NumericId)
+
+
+class _PostNotSent(httpx.HTTPError):
+    pass
 
 
 def _identifier(value: object) -> str:
@@ -94,6 +100,7 @@ class BilibiliGateway:
         self, method: str, url: str, credential: BilibiliCredential, data: dict | None = None,
         *, referer: str = "https://www.bilibili.com/",
     ) -> tuple[int, int | None, dict | None]:
+        operation = "send" if method == "POST" else "profile"
         cookies = [
             ("SESSDATA", credential.sessdata), ("bili_jct", credential.bili_jct), ("buvid3", credential.buvid3),
         ]
@@ -105,23 +112,39 @@ class BilibiliGateway:
             "Accept-Encoding": "identity",
             "User-Agent": "DanmakuWorkbench/0.1",
         })
-        response = await self.client.send(request, stream=True, follow_redirects=False)
+        try:
+            response = await self.client.send(request, stream=True, follow_redirects=False)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            # In the direct transport these failures occur before sending the POST.
+            # Keep this boundary outside response body handling and close.
+            if method == "POST":
+                raise _PostNotSent("POST did not start") from exc
+            raise
         try:
             status = response.status_code
             retry_after = _retry_after(response.headers.get("Retry-After"))
             if status != 200:
+                upstream("bilibili", operation, response)
                 return status, retry_after, None
             body = bytearray()
             async for chunk in response.aiter_bytes(8192):
                 if len(body) + len(chunk) > MAX_RESPONSE:
+                    upstream("bilibili", operation, response, size=len(body) + len(chunk))
                     return status, retry_after, None
                 body.extend(chunk)
             try:
                 payload = json.loads(body)
-            except (UnicodeError, ValueError):
+            except (UnicodeError, ValueError) as exc:
+                upstream("bilibili", operation, response, error=exc, size=len(body), private=True)
                 return status, retry_after, None
             if not isinstance(payload, dict) or type(payload.get("code")) is not int:
+                upstream("bilibili", operation, response, size=len(body))
                 return status, retry_after, None
+            if payload["code"] != 0:
+                text = data.get("msg", "") if data else ""
+                secrets = [text, *(value.get_secret_value() for _, value in cookies if value is not None)]
+                upstream("bilibili", operation, response, code=payload["code"], size=len(body),
+                         detail=_send_error_message(payload, credential, text), secrets=secrets)
             return status, retry_after, payload
         finally:
             await response.aclose()
@@ -133,7 +156,8 @@ class BilibiliGateway:
         try:
             async with asyncio.timeout(10):
                 status, _, payload = await self._request("GET", NAV_URL, credential)
-        except (httpx.HTTPError, TimeoutError):
+        except (httpx.HTTPError, TimeoutError) as exc:
+            protect(exc, secrets=[value.get_secret_value() for _, value in credential if value is not None])
             raise WorkbenchError(503, "bilibili_unavailable", "无法连接 B 站验证账号", True) from None
         account = payload.get("data") if payload else None
         if status == 200 and payload and payload["code"] == 0:
@@ -160,10 +184,12 @@ class BilibiliGateway:
         assert work.target_bvid is not None and work.item.color_rgb is not None
         try:
             aid = _aid(work.target_bvid)
-        except ImportError:
-            return SendResult(outcome="blocked", error_code="bilibili_sdk_missing")
-        except (ValueError, IndexError):
-            return SendResult(outcome="rejected", error_code="bilibili_video_unavailable")
+        except ImportError as exc:
+            upstream("bilibili", "video_id", error=exc)
+            return SendResult(outcome="blocked", error_code="bilibili_sdk_missing", post_attempted=False)
+        except (ValueError, IndexError) as exc:
+            upstream("bilibili", "video_id", error=exc)
+            return SendResult(outcome="rejected", error_code="bilibili_video_unavailable", post_attempted=False)
         csrf = credential.bili_jct.get_secret_value()
         data = {
             "type": 1, "oid": work.target_cid, "aid": aid, "bvid": work.target_bvid, "msg": work.item.text,
@@ -178,16 +204,25 @@ class BilibiliGateway:
             status, wait, payload = await self._request(
                 "POST", SEND_URL, credential, data, referer=f"https://www.bilibili.com/video/{work.target_bvid}",
             )
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            not_sent = isinstance(exc, _PostNotSent)
+            upstream("bilibili", "send", error=exc.__cause__ if not_sent else exc,
+                     secrets=[work.item.text, *(value.get_secret_value() for _, value in credential if value is not None)])
             if self.connection is not None:
                 self.connection.transport_failed()
+            if not_sent:
+                return SendResult(outcome="not_sent", error_code="bilibili_send_not_started", post_attempted=False)
             return SendResult(outcome="unknown")
         code = payload["code"] if payload else None
         diagnostic = BilibiliSendDiagnostic(
             http_status=status, code=code or None, message=_send_error_message(payload, credential, work.item.text),
         )
-        if status == 429 or code in {-509, DANMAKU_FREQUENCY_LIMIT_CODE}:
-            return SendResult(outcome="limited", retry_after_seconds=wait, bilibili_error=diagnostic)
+        if status == 429 or code == -509:
+            return SendResult(outcome="limited", retry_after_seconds=wait, bilibili_error=diagnostic,
+                              rate_limit_scope="global")
+        if code == DANMAKU_FREQUENCY_LIMIT_CODE:
+            return SendResult(outcome="limited", retry_after_seconds=wait, bilibili_error=diagnostic,
+                              rate_limit_scope="account")
         if status == 401 or code in {-101, -111}:
             return SendResult(outcome="blocked", error_code="bilibili_credential_rejected", bilibili_error=diagnostic)
         if status in {403, 412} or code in {-403, -412, -352}:
@@ -199,8 +234,8 @@ class BilibiliGateway:
             if isinstance(result, dict):
                 try:
                     return SendResult(outcome="confirmed", receipt=_identifier(result.get("dmid_str") or result.get("dmid")))
-                except ValidationError:
-                    pass
+                except ValidationError as exc:
+                    upstream("bilibili", "send_receipt", status=status, error=exc, private=True)
         elif code is not None:
             return SendResult(outcome="rejected", error_code="bilibili_delivery_rejected", bilibili_error=diagnostic)
         return SendResult(outcome="unknown", bilibili_error=diagnostic)
@@ -217,8 +252,9 @@ class BilibiliSender:
                 self.settings.secret, work.account_ref, work.account_id, work.account_role,
             )
         except WorkbenchError as exc:
+            upstream("bilibili", "send_credential", error=exc)
             code = exc.info.code
             if code not in {"bilibili_account_changed", "bilibili_credential_missing"}:
                 code = "credential_store_unavailable"
-            return SendResult(outcome="blocked", error_code=code)
+            return SendResult(outcome="blocked", error_code=code, post_attempted=False)
         return await self.gateway.post(credential, work)

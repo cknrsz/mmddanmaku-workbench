@@ -5,13 +5,15 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from danmaku.domain.inputs import Cue, SourcePart, VideoPart
-from danmaku.domain.workbench import Bvid, Command, NumericId, Page, SendMode, TaskControl
+from danmaku.domain.workbench import Bvid, Command, NumericId, Page, TaskControl
 
 DeliveryStatus = Literal["pending", "in_flight", "confirmed", "failed", "skipped", "unknown", "withdrawn"]
 DeliveryFilter = Literal[DeliveryStatus, "active"]
 Resolution = Literal["confirmed", "skip", "retry"]
 EffectDifference = Literal["unsupported_mode", "unsupported_color", "unsupported_font_size"]
 BilibiliAccountRole = Literal["primary", "secondary"]
+RateLimitScope = Literal["account", "target", "global"]
+DANMAKU_FREQUENCY_LIMIT_CODE = 36703
 
 
 @dataclass(frozen=True)
@@ -60,16 +62,26 @@ class BilibiliAccount(BaseModel):
 Seconds = Annotated[int, Field(strict=True, ge=0, le=86400)]
 
 
-class SendTiming(Command):
+class SendTimingFields(Command):
     item_min_seconds: Seconds = 5
     item_max_seconds: Seconds = 7
     rate_limit_seconds: Seconds = 180
 
+
+class SendTiming(SendTimingFields):
     @model_validator(mode="after")
     def ordered_interval(self) -> "SendTiming":
         if self.item_min_seconds > self.item_max_seconds:
             raise ValueError("invalid send interval")
         return self
+
+
+SendIntervalSeconds = Annotated[int, Field(strict=True, ge=5, le=86400)]
+
+
+class SendTimingInput(SendTiming):
+    item_min_seconds: SendIntervalSeconds = 5
+    item_max_seconds: SendIntervalSeconds = 7
 
 
 class SendCapabilities(BaseModel):
@@ -85,6 +97,7 @@ BilibiliSendError = Literal[
     "bilibili_credential_missing", "bilibili_credential_rejected",
     "bilibili_account_changed", "bilibili_access_denied", "bilibili_sdk_missing",
     "credential_store_unavailable", "bilibili_video_unavailable", "bilibili_delivery_rejected",
+    "bilibili_send_not_started",
 ]
 
 
@@ -111,15 +124,12 @@ class SendBatch(BaseModel):
     id: str
     run_id: str
     review_revision: int
-    mode: SendMode = "mock"
-    account_id: NumericId | None = None
+    account_id: NumericId
     secondary_account_id: NumericId | None = None
     target: VideoPart
 
     def accounts(self) -> dict[BilibiliAccountRole, str]:
-        accounts: dict[BilibiliAccountRole, str] = {}
-        if self.account_id is not None:
-            accounts["primary"] = self.account_id
+        accounts: dict[BilibiliAccountRole, str] = {"primary": self.account_id}
         if self.secondary_account_id is not None:
             accounts["secondary"] = self.secondary_account_id
         return accounts
@@ -127,14 +137,17 @@ class SendBatch(BaseModel):
 
 class SendPreview(BaseModel):
     revision: int
+    review_confirmation: str | None = None
     selected_count: int
     outside_count: int
     unsupported_count: int
-    mode: Literal["live"] = "live"
     live_target: bool = False
     duration_mismatch_message: str | None = None
     duplicate_count: int = 0
     unstable_count: int = 0
+    uploader_skip_count: int = 0
+    uploader_owner_unknown: bool = False
+    preload_uses_saved_time: bool = False
     secondary_account_id: NumericId | None = None
     secondary_level: int | None = None
     source: SourcePart
@@ -170,6 +183,8 @@ class Attempt(BaseModel):
     account_role: BilibiliAccountRole | None = None
     account_id: NumericId | None = Field(default=None, exclude=True)
     pacing_wait_seconds: float | None = Field(default=None, exclude=True)
+    rate_limit_scope: RateLimitScope | None = Field(default=None, exclude=True)
+    post_attempted: bool = Field(default=True, exclude=True)
 
 
 class Delivery(BaseModel):
@@ -177,7 +192,6 @@ class Delivery(BaseModel):
     item: SendItem
     status: DeliveryStatus
     resending: bool = False
-    resend_from: Literal["withdrawn", "skipped", "failed"] | None = Field(default=None, exclude=True)
     resend_priority: bool = Field(default=False, exclude=True)
     resend_wait_for: tuple[str, ...] = Field(default=(), exclude=True)
     error_code: str | None = None
@@ -194,16 +208,19 @@ class Delivery(BaseModel):
 
     def clear_resend(self) -> None:
         self.resending = False
-        self.resend_from = None
         self.resend_priority = False
         self.resend_wait_for = ()
 
 
-class DeliveryPage(Page[Delivery]):
+class DeliveryView(Delivery):
+    can_resend: bool
+
+
+class DeliveryPage(Page[DeliveryView]):
     batch: SendBatch
     task_version: int
     total_count: int
-    tracked_items: list[Delivery] = Field(default_factory=list)
+    tracked_items: list[DeliveryView] = Field(default_factory=list)
 
 
 class ResolveDelivery(TaskControl):
@@ -218,7 +235,6 @@ class SendWork(BaseModel):
     target_cid: str
     target_bvid: Bvid | None = None
     account_ref: str
-    mode: Literal["live"] = "live"
     account_id: NumericId
     account_role: BilibiliAccountRole = "primary"
     item: SendItem
@@ -226,11 +242,13 @@ class SendWork(BaseModel):
 
 
 class SendResult(BaseModel):
-    outcome: Literal["confirmed", "rejected", "limited", "blocked", "unknown", "deferred"]
+    outcome: Literal["confirmed", "rejected", "limited", "blocked", "unknown", "deferred", "not_sent"]
     receipt: NumericId | None = None
     error_code: BilibiliSendError | None = None
     bilibili_error: BilibiliSendDiagnostic | None = None
     retry_after_seconds: Annotated[int, Field(strict=True, ge=0, le=86_400)] | None = None
+    rate_limit_scope: RateLimitScope | None = None
+    post_attempted: bool = True
 
     @model_validator(mode="after")
     def check_result(self):
@@ -238,6 +256,8 @@ class SendResult(BaseModel):
             raise ValueError("confirmed result requires an opaque receipt")
         if self.outcome == "blocked" and self.error_code is None:
             raise ValueError("blocked result requires a diagnostic code")
-        if self.retry_after_seconds is not None and self.outcome != "limited":
-            raise ValueError("retry deadline requires a rate-limit result")
+        if (self.retry_after_seconds is not None or self.rate_limit_scope is not None) and self.outcome != "limited":
+            raise ValueError("retry deadline and scope require a rate-limit result")
+        if not self.post_attempted and self.outcome in {"confirmed", "limited"}:
+            raise ValueError("platform result requires an attempted request")
         return self

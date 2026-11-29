@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Request, Response
 
 from danmaku.api.workbench import Cursor, Limit, ReadSession, WriteSession
-from danmaku.domain.analysis import AnalysisRun, Classification, ModelConfigInput, ModelSettings
+from danmaku.domain.analysis import AnalysisRun, Classification, ModelConfigInput, ModelSettings, ReusableAnalysis
 from danmaku.domain.workbench import ErrorResponse, Page, ResourceId, Task
 
 router = APIRouter(responses={422: {"model": ErrorResponse}})
@@ -29,8 +29,17 @@ def configure_model(
 @router.get("/projects/{project_id}/runs")
 def list_runs(
     request: Request, session: ReadSession, project_id: ResourceId, cursor: Cursor = None, limit: Limit = 100,
+    reviewable: bool = False,
 ) -> Page[AnalysisRun]:
-    return request.app.state.analysis.list(session.principal, project_id, cursor, limit)
+    return request.app.state.analysis.list(session.principal, project_id, cursor, limit, reviewable=reviewable)
+
+
+@router.get("/projects/{project_id}/snapshots/{snapshot_id}/reusable-analysis", deprecated=True)
+def reusable_analysis(
+    request: Request, response: Response, session: ReadSession, project_id: ResourceId, snapshot_id: ResourceId,
+) -> ReusableAnalysis | None:
+    response.headers["Cache-Control"] = "no-store"
+    return request.app.state.analysis.reusable(session.principal, project_id, snapshot_id)
 
 
 @router.get("/projects/{project_id}/runs/{run_id}/classifications")

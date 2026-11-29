@@ -1,3 +1,4 @@
+from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from danmaku.application.classification.settings import Settings
@@ -5,8 +6,8 @@ from danmaku.application.credential_changes import credential_changes
 from danmaku.application.ports import UnitOfWork
 from danmaku.application.sending.settings import BilibiliSettings
 from danmaku.domain.bilibili_login import BilibiliProfile
-from danmaku.domain.settings import SettingsUpdate, SettingsView
-from danmaku.domain.workbench import Principal
+from danmaku.domain.settings import SendingSettings, SettingsUpdate, SettingsView
+from danmaku.domain.workbench import Principal, WorkbenchError
 
 
 class WorkbenchSettings:
@@ -31,6 +32,16 @@ class WorkbenchSettings:
 
     def _put(self, owner_id: str, command: SettingsUpdate, profile: BilibiliProfile | None) -> SettingsView:
         with credential_changes() as changes, self.database(write=True) as repository:
+            sending = repository.sending_settings(owner_id)
+            if command.sending is not None:
+                values = command.sending.model_dump(exclude_unset=True, exclude_none=True)
+                try:
+                    updated = SendingSettings.model_validate({**sending.model_dump(), **values})
+                except ValidationError:
+                    raise WorkbenchError(422, "invalid_fields", "请求字段格式无效") from None
+                if updated != sending:
+                    repository.save_sending_settings(owner_id, updated)
+                    sending = updated
             if command.bilibili is not None:
                 assert profile is not None
                 bilibili = self.bilibili.save(repository, owner_id, command.bilibili, profile.account_id, changes, profile)
@@ -38,16 +49,6 @@ class WorkbenchSettings:
                 bilibili = self.bilibili.view(repository, owner_id)
             llm = (self.llm.save(repository, owner_id, command.llm, changes) if command.llm is not None
                    else self.llm.view(repository, owner_id))
-            sending = repository.sending_settings(owner_id)
-            if command.sending is not None:
-                values = ({} if command.sending.model_fields_set == {"dual_account_enabled"}
-                          else command.sending.model_dump(exclude={"dual_account_enabled"}))
-                if command.sending.dual_account_enabled is not None:
-                    values["dual_account_enabled"] = command.sending.dual_account_enabled
-                updated = sending.model_copy(update=values)
-                if updated != sending:
-                    repository.save_sending_settings(owner_id, updated)
-                    sending = updated
             review = repository.review_settings(owner_id)
             if command.review is not None and command.review != review:
                 review = command.review

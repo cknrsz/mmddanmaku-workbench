@@ -1,9 +1,14 @@
-import { useEffect, useState } from "react";
-import { ApiError, awaitingSendDecision, cancelSendTask, controlTask, getActiveSendTaskId, prioritizeSendTask, Project, publicationLabels, SendAccountProgress, SendRate, Task, TaskState, terminal, usePrimarySendAccount } from "../api/workbench";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ApiError, awaitingSendDecision, cancelSendTask, controlTask, decidePublicationRefresh, getActiveSendTaskId,
+  getTask, prioritizeSendTask, Project, publicationLabels, refreshPublication, SendAccountProgress, SendRate,
+  Task, TaskState, terminal, useDualSendAccounts, usePrimarySendAccount,
+} from "../api/workbench";
 import { Connection, watchTask } from "../api/taskEvents";
 import { useQuestion } from "../components/QuestionDialog";
 import { formatDuration } from "../formatDuration";
 import { DeliveryPanel } from "./DeliveryPanel";
+import { poll } from "../poll";
 
 const stateLabels: Record<TaskState, string> = {
   queued: "投递排队中", running: "弹幕发送中", backoff: "弹幕发送中", pausing: "正在暂停",
@@ -68,16 +73,25 @@ function AccountStatus({ label, status, paused }: { label: string; status: SendA
   </span>;
 }
 
-export function SendProgress({ task, csrf, sendRate, publicationStatus, publishAt, onTask, onControl, onUnauthorized }: {
+export function SendProgress({
+  task, csrf, sendRate, publicationStatus, publishAt, resetRevision, onProgress, onTask, onTaskMissing, onControl, onUnauthorized, onReconfirm,
+  onPublicationChange,
+}: {
   sendRate?: SendRate | null;
-  task: Task; csrf: string; onTask: (task: Task) => void; onControl: () => void; onUnauthorized: () => void;
+  task: Task; csrf: string; onTask: (task: Task) => boolean; onControl: () => void; onUnauthorized: () => void;
+  onProgress: (task: Task, reset?: true) => void;
+  onReconfirm?: (task: Task) => void;
+  onPublicationChange?: (projectId: string, status: Project["publication_status"], publishAt: number | null) => void;
+  resetRevision?: number;
+  onTaskMissing: (taskId: string, resetRevision?: number) => void;
   publicationStatus?: Project["publication_status"];
   publishAt?: Project["preload_publish_at"];
 }) {
-  const { confirm } = useQuestion();
+  const { confirm, choose } = useQuestion();
   const [initial, setInitial] = useState(task);
   const [connection, setConnection] = useState<Connection>("connecting");
   const [pending, setPending] = useState(false);
+  const refreshingPublication = useRef(false);
   const [activeSendId, setActiveSendId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [now, setNow] = useState(Date.now);
@@ -85,39 +99,38 @@ export function SendProgress({ task, csrf, sendRate, publicationStatus, publishA
     task.checkpoint.started && !task.checkpoint.waiting_after_priority;
   const inQueue = task.state === "queued" && !waitingToSend && task.checkpoint.publication !== "pending";
 
-  useEffect(() => watchTask(initial, onTask, setConnection, onUnauthorized), [initial, onUnauthorized]);
+  useEffect(() => watchTask(initial, onProgress, setConnection, onUnauthorized, { onMissing: onTaskMissing }),
+    [initial, onUnauthorized, onTaskMissing]);
+
+  const removeMissingDetails = useCallback((taskId: string) => onTaskMissing(taskId, resetRevision ?? 0),
+    [onTaskMissing, resetRevision]);
 
   useEffect(() => {
     if (!inQueue) {
       setActiveSendId(null);
       return;
     }
-    const controller = new AbortController();
-    let timer: number;
-    async function refresh() {
+    return poll(async (signal) => {
       try {
-        const id = await getActiveSendTaskId(controller.signal);
-        if (!controller.signal.aborted) setActiveSendId(id);
+        const id = await getActiveSendTaskId(signal);
+        if (!signal.aborted) setActiveSendId(id);
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         setActiveSendId(null);
         if (error instanceof ApiError && error.status === 401) onUnauthorized();
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(refresh, 3000);
-    }
-    void refresh();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
+    }, 3000);
   }, [inQueue, task.version, onUnauthorized]);
 
   const decision = awaitingSendDecision(task);
-  const action = decision ? undefined : task.state === "paused" ? "resume" :
+  const unresolvedFirstReceipt = task.checkpoint.publication_first_needs_review === true;
+  const needsReconfirmation = task.error?.code === "send_uploader_reconfirmation_required";
+  const action = decision || unresolvedFirstReceipt || needsReconfirmation ? undefined : task.state === "paused" ? "resume" :
     ["queued", "running", "backoff"].includes(task.state) ? "pause" : undefined;
   const state = decision ? "等待处理失败弹幕"
     : publicationStatus && (task.checkpoint.publication === "pending" || task.checkpoint.publication === "dispatch")
       ? publicationLabels[publicationStatus]
+    : task.checkpoint.publication === "pending" && task.state === "queued" ? publicationLabels.waiting
     : waitingToSend ? stateLabels.running : stateLabels[task.state];
   const publicationWaiting = state === publicationLabels.waiting && publishAt != null && Number.isFinite(publishAt);
   useEffect(() => {
@@ -127,6 +140,9 @@ export function SendProgress({ task, csrf, sendRate, publicationStatus, publishA
     return () => window.clearInterval(timer);
   }, [publicationWaiting, publishAt]);
   const publicationDue = publicationWaiting && now >= publishAt * 1000;
+  const awaitingPublicationDecision = publicationStatus === "awaiting_decision";
+  const canRefreshPublication = task.state === "queued" && task.checkpoint.publication === "pending" &&
+    (publicationWaiting || awaitingPublicationDecision);
   const { primary, secondary } = task.checkpoint.accounts ?? {};
   const dual = !!secondary && !task.checkpoint.primary_only;
   const sending = state === stateLabels.running;
@@ -148,6 +164,7 @@ export function SendProgress({ task, csrf, sendRate, publicationStatus, publishA
   const canCancel = !terminal(task) && task.state !== "cancelling";
 
   const canUsePrimary = !!task.checkpoint.secondary_upgrade_id || (!!secondary && !task.checkpoint.primary_only);
+  const canUseDual = task.checkpoint.primary_only && !task.checkpoint.secondary_upgrade_id && !pausing && remaining !== 0;
 
   async function prioritize() {
     try {
@@ -161,7 +178,46 @@ export function SendProgress({ task, csrf, sendRate, publicationStatus, publishA
     }
   }
 
-  async function control(command: "pause" | "resume" | "prioritize" | "cancel" | "primary-only") {
+  async function refreshExpectedPublication() {
+    if (refreshingPublication.current) return;
+    refreshingPublication.current = true;
+    setPending(true);
+    setError("");
+    try {
+      const result = await refreshPublication(task, csrf);
+      if (result.outcome === "unchanged" || !onTask(result.task)) return;
+      if (result.outcome === "rescheduled") {
+        onPublicationChange?.(task.project_id, "waiting", result.publish_at);
+        return;
+      }
+      onPublicationChange?.(task.project_id, "awaiting_decision", result.publish_at);
+      const send = await choose({
+        title: "稿件已公开，是否立即开始装填弹幕？",
+        confirmLabel: "是", alternativeLabel: "否", cancelLabel: null,
+      });
+      if (send === null) return;
+      const next = await decidePublicationRefresh(result.task, send, csrf);
+      if (!onTask(next)) return;
+      const waiting = next.checkpoint.publication === "pending";
+      onPublicationChange?.(task.project_id, send ? "blocked" : null, waiting ? result.publish_at : null);
+      onControl();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) onUnauthorized();
+      else {
+        if (error instanceof ApiError && error.code === "publication_queue_changed") {
+          void getTask(task.id).then(onTask).catch((reason: unknown) => {
+            if (reason instanceof ApiError && reason.status === 401) onUnauthorized();
+          });
+        }
+        setError(error instanceof Error ? error.message : "刷新预计公开时间失败");
+      }
+    } finally {
+      refreshingPublication.current = false;
+      setPending(false);
+    }
+  }
+
+  async function control(command: "pause" | "resume" | "prioritize" | "cancel" | "primary-only" | "dual") {
     if (command === "primary-only" && !await confirm({
       title: "确定改为主账号发送？",
       message: "此批次剩余待发弹幕将由主账号发送。已发出的请求会继续等待回执。",
@@ -174,14 +230,19 @@ export function SendProgress({ task, csrf, sendRate, publicationStatus, publishA
     setError("");
     try {
       const next = command === "primary-only" ? await usePrimarySendAccount(task, csrf) :
+        command === "dual" ? await useDualSendAccounts(task, csrf) :
         command === "cancel" ? await cancelSendTask(task, csrf) :
         command === "prioritize" ? await prioritize() : await controlTask(task, command, csrf);
-      if (!next) return;
+      if (!next || !onTask(next)) return;
       if (command === "prioritize") setActiveSendId(null);
-      onTask(next);
       onControl();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) onUnauthorized();
+      else if (command === "dual") await confirm({
+        title: "无法切换为双账号发送",
+        message: error instanceof ApiError ? error.message : "暂时无法检查次账号，请稍后重试",
+        confirmLabel: "知道了", cancelLabel: null,
+      });
       else setError(error instanceof Error ? error.message : "修改发送状态失败");
     } finally {
       setPending(false);
@@ -199,12 +260,23 @@ export function SendProgress({ task, csrf, sendRate, publicationStatus, publishA
           <AccountStatus label="主账号" status={primary} paused={paused || (pausing && primary.state !== "sending")} />
           <AccountStatus label="次账号" status={secondary} paused={paused || (pausing && secondary.state !== "sending")} />
         </div> : task.next_attempt_at && <span className="text-sm"><RetryTime deadline={task.next_attempt_at} /></span>}
+        {task.checkpoint.secondary_upgrade_id && <span role="status" className="text-sm text-ink-muted">
+          等待在途请求结算后切换为双账号
+        </span>}
         {task.error && <p className="min-w-0 break-words text-sm text-warning">{task.error.message}</p>}
         {error && <p role="alert" className="min-w-0 break-words text-sm text-danger">{error}</p>}
       </div>
       {canCancel && <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+        {canRefreshPublication && <button className="secondary py-1.5" disabled={pending}
+          onClick={() => void refreshExpectedPublication()}>
+          {awaitingPublicationDecision ? "确认装填弹幕" : "刷新预计公开时间"}
+        </button>}
         {canUsePrimary && <button className="secondary py-1.5" disabled={pending}
           onClick={() => void control("primary-only")}>改为主账号发送</button>}
+        {canUseDual && <button className="secondary py-1.5" disabled={pending}
+          onClick={() => void control("dual")}>改为双账号发送</button>}
+        {needsReconfirmation && onReconfirm && <button className="primary py-1.5" disabled={pending}
+          onClick={() => onReconfirm(task)}>重新确认投递</button>}
         <button className="secondary py-1.5 text-danger" disabled={pending} onClick={() => void control("cancel")}>取消该投递</button>
         {inQueue && activeSendId && activeSendId !== task.id &&
           <button className="secondary py-1.5" disabled={pending} onClick={() => void control("prioritize")}>插队发送</button>}
@@ -222,7 +294,7 @@ export function SendProgress({ task, csrf, sendRate, publicationStatus, publishA
       </span>
       {sending && <EstimatedRemainingTime remaining={remaining} rate={rate} />}
     </p>
-    <DeliveryPanel dual={dual} task={task} csrf={csrf} onTask={onTask}
-      onRetry={(next) => { onTask(next); setInitial(next); }} onUnauthorized={onUnauthorized} />
+    <DeliveryPanel key={resetRevision} dual={dual} task={task} csrf={csrf} onTask={onTask} onTaskMissing={removeMissingDetails}
+      onRetry={(next) => { if (onTask(next)) setInitial(next); }} onUnauthorized={onUnauthorized} />
   </section>;
 }

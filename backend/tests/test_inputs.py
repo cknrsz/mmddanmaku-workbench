@@ -1,6 +1,8 @@
 import asyncio
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
+from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 import json
 import sqlite3
@@ -12,13 +14,16 @@ import pytest
 from sqlalchemy import text
 
 from danmaku.adapters.bilibili import BilibiliSource, platform_error
+from danmaku.adapters.credentials import MemoryCredentialStore
 from danmaku.application.sessions import LocalSession, LocalSessions
-from danmaku.domain.inputs import SourceBatch, SourceItem, VideoPart
+from danmaku.application.tasks.service import Tasks
+from danmaku.domain.inputs import CidPart, SourceBatch, SourceItem, VideoPart, Workflow
 from danmaku.domain.workbench import Principal, WorkbenchError
-from danmaku.persistence.database import Database
+from danmaku.persistence.database import SCHEMA_VERSION, Database
 from danmaku.persistence.repository import ProjectRow, TaskEventRow, TaskRow
 
-from test_workbench import API, ORIGIN, PROJECT, create_project, open_client, connect_session, wait_task
+from test_sending import seed_send
+from test_workbench import API, ORIGIN, PROJECT, create_project, download, open_client, connect_session, wait_task
 
 BINARY = {"Content-Type": "application/octet-stream"}
 SRT = "1\n00:00:01,000 --> 00:00:04,500\n合成中文\n第二行\n"
@@ -37,6 +42,35 @@ def upload(client, project, headers, blob, format="srt", encoding="utf-8"):
     return client.post(f"{API}/projects/{project}/subtitles",
                        params={"format": format, "encoding": encoding},
                        headers=headers | BINARY, content=blob)
+
+
+def completed_snapshot(client, project, headers, key):
+    response = download(client, project, headers, key)
+    assert response.status_code == 202
+    return wait_task(client, response.json()["id"], "succeeded")["id"]
+
+
+def skipped_run(client, path, headers, snapshot_id, key):
+    response = client.post(f"{path}/tasks", headers=headers | {"Idempotency-Key": key},
+                           json={"kind": "classify", "snapshot_id": snapshot_id, "skip_analysis": True})
+    assert response.status_code == 202
+    return wait_task(client, response.json()["id"], "succeeded")["id"]
+
+
+def stored_workflow(client, project):
+    with client.app.state.projects.database() as repository:
+        return repository.workflow(project).model_dump(mode="json")
+
+
+@pytest.fixture
+def workflow_client(tmp_path):
+    async def execute(record):
+        part = VideoPart(bvid=record.source_bvid, page=1, cid="42", title="合成分 P", duration_ms=12_000)
+        item = SourceItem(platform_id="2001", text="合成弹幕", time_ms=1000, color=0xFFFFFF, font_size=25, mode=1)
+        return SourceBatch(part=part, segment_count=1, segment=0, items=[item])
+
+    with open_client(tmp_path, execute_batch=execute, credential_store=MemoryCredentialStore()) as client:
+        yield client
 
 
 def test_project_parts_and_subtitle_upload(tmp_path):
@@ -210,6 +244,165 @@ def test_delete_rejects_both_subtitle_roles_used_in_analysis(tmp_path):
         assert set(client.get(path).json()["subtitle_version_ids"]) == {chinese, japanese}
 
 
+@pytest.mark.parametrize("languages", [("japanese",), ("chinese",), ("japanese", "chinese")])
+def test_deleting_selected_subtitle_clears_matching_languages_and_review(workflow_client, languages):
+    client = workflow_client
+    headers = connect_session(client)
+    project = create_project(client, headers)
+    path = f"{API}/projects/{project}"
+    snapshot = completed_snapshot(client, project, headers, "download")
+    run = skipped_run(client, path, headers, snapshot, "analysis")
+    for language in ("japanese", "chinese"):
+        subtitle = SRT if language in languages else SRT.replace("合成中文", "另一份字幕")
+        result = client.post(f"{path}/subtitles", params={"format": "srt", "language": language},
+                             headers=headers | BINARY, content=subtitle.encode())
+        assert result.status_code == 201
+        if language in languages:
+            version = result.json()["subtitle_version_id"]
+    unused = upload(client, project, headers, ASS.encode(), format="ass").json()["subtitle_version_id"]
+    ready = {"run_id": run, "revision": 0}
+    review = client.put(f"{path}/workflow/review", headers=headers, json=ready).json()["review"]
+    assert review == ready | {"token": review["token"]} and review["token"]
+    with client.app.state.projects.database(write=True) as repository:
+        workflow = repository.workflow(project)
+        repository.save_workflow(project, workflow.model_copy(update={"analysis_id": run}))
+    workflow = client.get(f"{path}/inputs").json()["workflow"]
+    assert workflow["analysis_id"] == run
+    assert all(workflow[f"{language}_subtitle_id"] == version for language in languages)
+    assert client.delete(f"{path}/subtitles/{unused}", headers=headers).status_code == 204
+    assert client.get(f"{path}/inputs").json()["workflow"] == workflow
+    assert stored_workflow(client, project) == workflow
+
+    assert client.delete(f"{path}/subtitles/{version}", headers=headers).status_code == 204
+    for language in languages:
+        workflow[f"{language}_subtitle_id"] = None
+    workflow.update(analysis_id=None, review=None)
+    assert client.get(f"{path}/inputs").json()["workflow"] == workflow
+    assert stored_workflow(client, project) == workflow
+    assert client.get(f"{path}/runs/{run}").status_code == 200
+
+
+@pytest.mark.parametrize("deleted", ["both", "analysis", "review", "neither"])
+def test_delete_analysis_clears_only_matching_workflow_references(workflow_client, deleted):
+    client = workflow_client
+    headers = connect_session(client)
+    project = create_project(client, headers)
+    path = f"{API}/projects/{project}"
+    snapshot = completed_snapshot(client, project, headers, "download")
+    first = skipped_run(client, path, headers, snapshot, "first-analysis")
+    second = skipped_run(client, path, headers, snapshot, "second-analysis")
+    ready = {"run_id": first if deleted in {"analysis", "review"} else second, "revision": 0}
+    workflow = client.put(f"{path}/workflow/review", headers=headers, json=ready).json()
+    assert workflow["analysis_id"] == second and workflow["review"]["run_id"] == ready["run_id"]
+    assert workflow["review"]["revision"] == ready["revision"] and workflow["review"]["token"]
+    assert client.get(f"{API}/projects").json()["items"][0]["activity"]["stage"] == "send"
+
+    removed = first if deleted in {"review", "neither"} else second
+    blocked = client.delete(f"{API}/tasks/{snapshot}", headers=headers)
+    assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "task_in_use"
+    assert client.delete(f"{API}/tasks/{removed}", headers=headers).status_code == 204
+    assert client.get(f"{path}/runs/{removed}").status_code == 404
+    assert client.get(f"{path}/runs/{second if removed == first else first}").status_code == 200
+    if removed == workflow["analysis_id"]:
+        workflow["analysis_id"] = None
+    if removed == ready["run_id"]:
+        workflow["review"] = None
+    assert client.get(f"{path}/inputs").json()["workflow"] == workflow
+    assert stored_workflow(client, project) == workflow
+    expected_stage = "review" if workflow["review"] is None else "send"
+    assert client.get(f"{API}/projects").json()["items"][0]["activity"]["stage"] == expected_stage
+
+
+def test_delete_analysis_referenced_by_send_preserves_workflow(workflow_client):
+    client = workflow_client
+    headers = connect_session(client)
+    project = create_project(client, headers)
+    path = f"{API}/projects/{project}"
+    snapshot = completed_snapshot(client, project, headers, "download")
+    run = skipped_run(client, path, headers, snapshot, "analysis")
+    ready = {"run_id": run, "revision": 0}
+    workflow = client.put(f"{path}/workflow/review", headers=headers, json=ready).json()
+    seed_send(client, project, run, ready["revision"])
+
+    blocked = client.delete(f"{API}/tasks/{run}", headers=headers)
+    assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "task_in_use"
+    assert client.get(f"{path}/runs/{run}").status_code == 200
+    assert client.get(f"{path}/inputs").json()["workflow"] == workflow
+    assert stored_workflow(client, project) == workflow
+
+
+def test_deleting_selected_snapshot_invalidates_confirmation_for_historical_analysis(workflow_client):
+    client = workflow_client
+    headers = connect_session(client)
+    project = create_project(client, headers)
+    path = f"{API}/projects/{project}"
+    previous = completed_snapshot(client, project, headers, "previous")
+    run = skipped_run(client, path, headers, previous, "analysis")
+    selected = completed_snapshot(client, project, headers, "selected")
+    unselected = completed_snapshot(client, project, headers, "unselected")
+    assert client.put(f"{path}/workflow/snapshot", headers=headers, json={"snapshot_id": selected}).status_code == 200
+    ready = {"run_id": run, "revision": 0}
+    confirmed = client.put(f"{path}/workflow/review", headers=headers, json=ready)
+    assert confirmed.status_code == 200
+    with client.app.state.projects.database(write=True) as repository:
+        workflow = repository.workflow(project)
+        repository.save_workflow(project, workflow.model_copy(update={"analysis_id": run}))
+    workflow = client.get(f"{path}/inputs").json()["workflow"]
+    assert workflow["analysis_id"] == run
+    assert workflow["snapshot_id"] == selected and workflow["review"] == confirmed.json()["review"]
+    assert client.delete(f"{API}/tasks/{unselected}", headers=headers).status_code == 204
+    assert stored_workflow(client, project) == workflow
+
+    assert client.delete(f"{API}/tasks/{selected}", headers=headers).status_code == 204
+    assert client.get(f"{path}/snapshots/{selected}/items").status_code == 404
+    assert client.get(f"{path}/snapshots/{previous}/items").status_code == 200
+    assert client.get(f"{path}/runs/{run}").status_code == 200
+    workflow.update(snapshot_id=None, analysis_id=None, review=None)
+    assert client.get(f"{path}/inputs").json()["workflow"] == workflow
+    assert stored_workflow(client, project) == workflow
+    assert client.get(f"{API}/projects").json()["items"][0]["activity"]["stage"] == "review"
+
+
+def test_inputs_filter_dangling_workflow_fields_independently(workflow_client):
+    client = workflow_client
+    headers = connect_session(client)
+    project = create_project(client, headers)
+    other = create_project(client, headers)
+    path = f"{API}/projects/{project}"
+    snapshot = completed_snapshot(client, project, headers, "download")
+    foreign_snapshot = completed_snapshot(client, other, headers, "other-download")
+    local_run = skipped_run(client, path, headers, snapshot, "analysis")
+    foreign_run = skipped_run(client, f"{API}/projects/{other}", headers, foreign_snapshot, "other-analysis")
+    local_subtitle = upload(client, project, headers, SRT.encode()).json()["subtitle_version_id"]
+    foreign_subtitle = upload(client, other, headers, SRT.encode()).json()["subtitle_version_id"]
+
+    for invalid_run, invalid_snapshot, invalid_subtitle in (
+        ("deleted-run", "deleted-snapshot", "deleted-subtitle"),
+        (foreign_run, foreign_snapshot, foreign_subtitle),
+    ):
+        unfiltered = Workflow(snapshot_id=invalid_snapshot, japanese_subtitle_id=invalid_subtitle,
+                              chinese_subtitle_id=local_subtitle, analysis_id=local_run,
+                              review={"run_id": invalid_run, "revision": 0})
+        with client.app.state.projects.database(write=True) as repository:
+            repository.save_workflow(project, unfiltered)
+        inputs = client.get(f"{path}/inputs").json()
+        assert inputs["workflow"] == unfiltered.model_copy(update={
+            "snapshot_id": None, "japanese_subtitle_id": None, "review": None,
+        }).model_dump(mode="json")
+        assert stored_workflow(client, project) == unfiltered.model_dump(mode="json")
+        cards = {item["id"]: item for item in client.get(f"{API}/projects").json()["items"]}
+        assert cards[project]["activity"]["stage"] == "review"
+
+        unfiltered.analysis_id = invalid_run
+        unfiltered.review = unfiltered.review.model_copy(update={"run_id": local_run})
+        with client.app.state.projects.database(write=True) as repository:
+            repository.save_workflow(project, unfiltered)
+        assert client.get(f"{path}/inputs").json()["workflow"] == unfiltered.model_copy(update={
+            "snapshot_id": None, "japanese_subtitle_id": None, "analysis_id": None,
+        }).model_dump(mode="json")
+        assert client.get(path).json()["activity"]["stage"] == "send"
+
+
 class MockLiveSource:
     def __init__(self, *, blocked=None, after_restart=False):
         self.blocked = blocked
@@ -243,11 +436,17 @@ class MockLiveSource:
 def test_bilibili_download_preserves_old_snapshots_and_analysis_inputs(tmp_path):
     class Source(MockLiveSource):
         fail = False
+        changed = False
 
         async def fetch(self, part, segment, count):
             if self.fail:
                 raise WorkbenchError(403, "bilibili_access_denied", "合成错误")
-            return await super().fetch(part, segment, count)
+            batch = await super().fetch(part, segment, count)
+            if self.changed and segment == 0:
+                batch.items[2].text = "合成修改"
+            if self.changed and segment == 1:
+                batch.items[-1] = batch.items[-1].model_copy(update={"platform_id": "new", "time_ms": 390_000})
+            return batch
 
     source = Source()
     client = open_client(tmp_path, live_source=source)
@@ -278,36 +477,138 @@ def test_bilibili_download_preserves_old_snapshots_and_analysis_inputs(tmp_path)
         run_id = analysis.json()["id"]
         wait_task(client, run_id, "succeeded")
 
-        obsolete = fetch("second")
-        assert snapshots() == {obsolete: "complete", analyzed: "complete"}
+        unchanged = fetch("second")
+        assert snapshots() == {analyzed: "complete"}
+        first = client.get(f"{path}/inputs").json()["snapshots"][0]["last_pull"]
+        assert first["task_id"] == unchanged and first["unchanged"] and first["previous_completed_at"]
+        assert client.get(f"{API}/tasks/{unchanged}").json()["checkpoint"]["source_snapshot_id"] == analyzed
+        repeated = fetch("third")
+        assert snapshots() == {analyzed: "complete"}
+        assert client.get(f"{path}/inputs").json()["snapshots"][0]["last_pull"]["previous_completed_at"] == first["completed_at"]
+        assert client.delete(f"{API}/tasks/{analyzed}", headers=headers).status_code == 409
 
         source.fail = True
         failed = fetch("failed", "failed")
-        assert snapshots() == {failed: "draft", obsolete: "complete", analyzed: "complete"}
+        assert snapshots() == {failed: "draft", analyzed: "complete"}
 
         source.fail = False
+        source.changed = True
         latest = fetch("latest")
-        expected = {latest: "complete", failed: "draft", obsolete: "complete", analyzed: "complete"}
+        expected = {latest: "complete", failed: "draft", analyzed: "complete"}
         assert snapshots() == expected
         assert client.get(path).json()["snapshot_ids"] == list(expected)
         assert client.get(f"{path}/runs/{run_id}").json()["snapshot_id"] == analyzed
         assert len(client.get(f"{path}/runs/{run_id}/classifications").json()["items"]) == 3
-        assert fetch("second") == obsolete
+        assert fetch("second") == unchanged
         assert snapshots() == expected
 
     with sqlite3.connect(tmp_path / "workbench.sqlite3") as conn:
         assert set(conn.execute("SELECT id FROM source_snapshots")) == {(key,) for key in expected}
-        assert set(conn.execute("SELECT DISTINCT snapshot_id FROM source_items")) == {(latest,), (obsolete,), (analyzed,)}
+        assert set(conn.execute("SELECT DISTINCT snapshot_id FROM source_items")) == {(latest,), (analyzed,)}
+        rows = conn.execute("SELECT task_id, snapshot_id, previous_task_id, unchanged, changes FROM source_pulls "
+                            'ORDER BY "order"').fetchall()
+        assert [row[:4] for row in rows] == [
+            (analyzed, analyzed, None, 0), (unchanged, analyzed, analyzed, 1), (repeated, analyzed, unchanged, 1),
+            (latest, latest, repeated, 0),
+        ]
+        assert json.loads(rows[-1][4]) == {"added": ["id:new"], "modified": ["id:same-id"], "removed": ["segment:1:2"]}
+        assert conn.execute("SELECT count(*) FROM source_item_payloads").fetchone() == (6,)
 
 
-@pytest.mark.parametrize("difference", [1000, 1001])
-def test_target_only_project_merges_numbered_sources_and_persists_workflow(tmp_path, difference):
+@pytest.mark.parametrize("cid_segment_count", [1, 2])
+def test_bv_and_cid_pulls_keep_distinct_coverage_and_merge_latest_parts(tmp_path, cid_segment_count):
+    class Source:
+        add_item = False
+
+        async def parts(self, bvid):
+            return [VideoPart(bvid=bvid, page=page, cid=str(40 + page), title="合成分 P", duration_ms=12_000)
+                    for page in (1, 2)]
+
+        async def plan_cid(self, cid):
+            return SourceBatch(part=CidPart(cid=cid), segment_count=cid_segment_count)
+
+        async def fetch(self, part, segment, count):
+            if segment == 1:
+                return SourceBatch(part=part, segment_count=count, segment=segment)
+            item = SourceItem(text=f"合成弹幕 {part.cid}", time_ms=1_000, color=0xFFFFFF, font_size=25, mode=1)
+            alternate = item.model_copy(update={"text": "第二条", "time_ms": 3_000})
+            entries = [item, alternate, item] if isinstance(part, VideoPart) else [alternate, item, item]
+            if self.add_item and part.cid == "41":
+                entries.append(item.model_copy(update={"platform_id": "added", "text": "新增弹幕"}))
+            return SourceBatch(part=part, segment_count=count, segment=segment, items=entries)
+
+    source = Source()
+    with open_client(tmp_path, live_source=source, credential_store=MemoryCredentialStore()) as client:
+        headers = connect_session(client)
+        project = create_project(client, headers)
+        path = f"{API}/projects/{project}"
+
+        def pull(key, **part):
+            response = client.post(f"{path}/tasks", headers=headers | {"Idempotency-Key": key},
+                                   json={"kind": "download", "mode": "bilibili", **part})
+            assert response.status_code == 202
+            return wait_task(client, response.json()["id"], "succeeded")
+
+        first = pull("first", source_bvid=PROJECT["source_bvid"], source_page=1)["id"]
+        cid_pull = pull("first-cid", source_cid="41")
+        cid_snapshot = cid_pull["id"]
+        checkpoint = {"completed_batches": cid_segment_count, "source_snapshot_id": cid_snapshot,
+                      "source": {"source_cid": "41"}}
+        assert cid_pull["checkpoint"] == checkpoint
+        repeated = pull("repeat-cid", source_cid="41")
+        assert repeated["checkpoint"] == checkpoint
+        old, current = sorted(client.get(f"{path}/inputs").json()["snapshots"], key=lambda row: row["sequence"])
+        assert (old["id"], old["segment_count"], old["completed_segments"], old["covered_until_ms"]) == (
+            first, 1, 1, 12_000,
+        )
+        assert (current["id"], current["segment_count"], current["completed_segments"], current["covered_until_ms"]) == (
+            cid_snapshot, cid_segment_count, cid_segment_count, 360_000 * cid_segment_count,
+        )
+        assert old["part"]["bvid"] == PROJECT["source_bvid"]
+        assert current["part"] == {"cid": "41", "duration_ms": None}
+        assert current["last_pull"]["task_id"] == repeated["id"]
+        assert current["last_pull"]["unchanged"]
+        with sqlite3.connect(tmp_path / "workbench.sqlite3") as connection:
+            assert connection.execute("SELECT count(*) FROM source_item_payloads").fetchone() == (3,)
+            assert connection.execute("SELECT count(*) FROM source_items").fetchone() == (8,)
+        second = pull("second", source_bvid=PROJECT["source_bvid"], source_page=2)["id"]
+        source.add_item = True
+        updated = pull("updated", source_bvid=PROJECT["source_bvid"], source_page=1)["id"]
+        inputs = client.get(f"{path}/inputs").json()
+        assert {row["id"] for row in inputs["snapshots"]} == {first, cid_snapshot, second, updated}
+        assert inputs["merge_snapshot_ids"] == [second, updated]
+        endpoint = f"{path}/snapshots/merge"
+        assert client.post(endpoint, headers=headers, json={"snapshot_ids": [first, second]}).status_code == 409
+        merged = client.post(endpoint, headers=headers, json={"snapshot_ids": [second, updated]})
+        assert merged.status_code == 200
+        assert merged.json()["item_count"] == 7
+        workflow = client.put(f"{path}/workflow/snapshot", headers=headers,
+                              json={"snapshot_id": repeated["id"]}).json()
+        assert workflow["snapshot_id"] == cid_snapshot
+        assert client.delete(f"{API}/tasks/{cid_snapshot}", headers=headers).json()["error"]["code"] == "task_in_use"
+        assert client.delete(f"{API}/tasks/{repeated['id']}", headers=headers).status_code == 204
+        assert client.get(f"{path}/inputs").json()["workflow"] == workflow
+        assert stored_workflow(client, project) == workflow
+        assert client.delete(f"{API}/tasks/{cid_snapshot}", headers=headers).status_code == 204
+        assert stored_workflow(client, project)["snapshot_id"] is None
+        items = client.get(f"{path}/snapshots/{merged.json()['id']}/items").json()["items"]
+        assert sum(item["text"] == "合成弹幕 41" for item in items) == 2
+        assert sum(item["text"] == "新增弹幕" for item in items) == 1
+
+    with sqlite3.connect(tmp_path / "workbench.sqlite3") as connection:
+        change_list, = connection.execute("SELECT changes FROM source_pulls WHERE task_id = ?", (updated,)).fetchone()
+        assert json.loads(change_list) == {"added": ["id:added"], "modified": [], "removed": []}
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize(("difference", "legacy_summary"), [(1000, False), (1001, True)])
+def test_target_only_project_merges_numbered_sources_and_persists_workflow(tmp_path, difference, legacy_summary):
     second_bvid = "BV0000000003"
 
     class Source:
         async def parts(self, bvid):
             duration = 12_000 + (difference if bvid == second_bvid else 0)
-            return [VideoPart(bvid=bvid, page=1, cid="42", title="合成分 P",
+            return [VideoPart(bvid=bvid, page=1, cid="43" if bvid == second_bvid else "42", title="合成分 P",
                               video_title="合成视频", duration_ms=duration)]
 
         async def fetch(self, part, segment, count):
@@ -352,6 +653,7 @@ def test_target_only_project_merges_numbered_sources_and_persists_workflow(tmp_p
         assert merged["part"]["duration_ms"] == 12_000 + difference
         assert client.post(merge_endpoint, headers=headers, json=request).json()["id"] == merged["id"]
         assert len(client.get(f"{path}/inputs").json()["snapshots"]) == 3
+        assert "member_parts" not in merged
 
         items_endpoint = f"{path}/snapshots/{merged['id']}/items"
         first = client.get(items_endpoint, params={"limit": 1}).json()
@@ -362,6 +664,12 @@ def test_target_only_project_merges_numbered_sources_and_persists_workflow(tmp_p
             ("合成弹幕", 5, 25, 0x12AB34),
         ] * 2
         assert second["next_cursor"] is None
+        assert first["total_count"] == second["total_count"] == 2
+        for page_number, expected in ((1, first), (2, second), (999, second)):
+            response = client.get(items_endpoint, params={"limit": 1, "page": page_number})
+            assert response.status_code == 200 and response.json() == expected
+        conflict = client.get(items_endpoint, params={"page": 1, "cursor": first["next_cursor"]})
+        assert conflict.status_code == 422 and conflict.json()["error"]["code"] == "invalid_pagination"
         assert client.get(f"{path}/snapshots/{source_ids[0]}/items",
                           params={"cursor": first["next_cursor"]}).status_code == 400
 
@@ -377,6 +685,16 @@ def test_target_only_project_merges_numbered_sources_and_persists_workflow(tmp_p
             "llm_config_version": 0,
         }).json()["id"]
         wait_task(client, analysis, "succeeded")
+        classifications = f"{path}/runs/{analysis}/classifications"
+        first_classification = client.get(classifications, params={"limit": 1}).json()
+        next_classification = client.get(classifications, params={
+            "limit": 1, "cursor": first_classification["next_cursor"],
+        })
+        assert next_classification.status_code == 200
+        assert next_classification.json()["next_cursor"] is None
+        assert [row["id"] for row in first_classification["items"] + next_classification.json()["items"]] == sorted(
+            item["id"] for item in items
+        )
         assert client.get(f"{path}/runs/{analysis}").json()["name"] == "合并01+02分析"
         assert client.get(path).json()["activity"] == {"stage": "review", "running": False, "active": False}
         preview = client.get(f"{path}/send-preview", params={"run_id": analysis}).json()
@@ -387,13 +705,14 @@ def test_target_only_project_merges_numbered_sources_and_persists_workflow(tmp_p
         endpoint = f"{path}/workflow/review"
         assert client.put(endpoint, headers=headers, json=ready | {"revision": 1}).status_code == 409
         assert client.get(path).json()["activity"]["stage"] == "review"
-        assert client.put(endpoint, headers=headers, json=ready).json()["review"] == ready
+        confirmed = client.put(endpoint, headers=headers, json=ready).json()["review"]
+        assert confirmed == ready | {"token": confirmed["token"]} and confirmed["token"]
         assert client.get(path).json()["activity"] == {"stage": "send", "running": False, "active": False}
 
     with open_client(tmp_path) as client:
         headers = connect_session(client)
         inputs = client.get(f"{path}/inputs").json()
-        assert inputs["workflow"]["review"] == ready
+        assert inputs["workflow"]["review"] == confirmed
         card, = client.get(f"{API}/projects").json()["items"]
         assert card["activity"]["stage"] == "send"
         assert inputs["snapshots"][0]["name"] == merged["name"]
@@ -420,6 +739,27 @@ def test_target_only_project_merges_numbered_sources_and_persists_workflow(tmp_p
         assert cleared["chinese_subtitle_id"] is None
         assert subtitle_id in client.get(path).json()["subtitle_version_ids"]
         assert client.get(f"{path}/runs/{analysis}").status_code == 200
+        other_run = skipped_run(client, path, headers, merged["id"], "other-classification")
+        cross_run = client.get(f"{path}/runs/{other_run}/classifications",
+                               params={"cursor": first_classification["next_cursor"]})
+        assert cross_run.status_code == 400 and cross_run.json()["error"]["code"] == "invalid_cursor"
+
+        if legacy_summary:
+            with closing(sqlite3.connect(tmp_path / "workbench.sqlite3")) as connection, connection:
+                connection.execute("UPDATE source_snapshots SET summary = json_remove(summary, '$.member_parts') WHERE id = ?",
+                                   (merged["id"],))
+        for source_id in source_ids:
+            assert client.delete(f"{API}/tasks/{source_id}", headers=headers).status_code == 204
+            assert client.get(f"{path}/snapshots/{source_id}/items").status_code == 404
+            remaining_preview = client.get(f"{path}/send-preview", params={"run_id": analysis}).json()
+            assert remaining_preview["source_parts"] == preview["source_parts"]
+
+    with open_client(tmp_path) as client:
+        connect_session(client)
+        restarted_preview = client.get(f"{path}/send-preview", params={"run_id": analysis}).json()
+        assert restarted_preview["source_parts"] == preview["source_parts"]
+        assert restarted_preview["source"] == preview["source"]
+        assert client.get(items_endpoint).json()["items"] == items
 
 
 def test_live_checkpoint_restart_and_whitelist(tmp_path):
@@ -461,7 +801,9 @@ def test_live_checkpoint_restart_and_whitelist(tmp_path):
     assert resumed.requested == [("123456", 1)]
     with sqlite3.connect(tmp_path / "workbench.sqlite3") as conn:
         rows = conn.execute(
-            "SELECT raw, normalized FROM source_items WHERE source_key != ? ORDER BY time_ms",
+            "SELECT p.raw, json_set(p.normalized, '$.source_key', i.source_key, '$.delivery_key', i.delivery_key) "
+            "FROM source_items i JOIN source_item_payloads p ON p.id = i.payload_id "
+            "WHERE i.source_key != ? ORDER BY i.time_ms",
             ("notice:repost",),
         ).fetchall()
         raw, normalized = map(json.loads, rows[0])
@@ -472,7 +814,17 @@ def test_live_checkpoint_restart_and_whitelist(tmp_path):
         ]
 
 
-def test_resumed_bilibili_download_does_not_replace_newer_snapshot(tmp_path):
+@pytest.mark.parametrize("changed_on_resume", [False, True])
+def test_resumed_bilibili_download_does_not_replace_newer_snapshot(tmp_path, changed_on_resume):
+    class Source(MockLiveSource):
+        changed = False
+
+        async def fetch(self, part, segment, count):
+            batch = await super().fetch(part, segment, count)
+            if self.changed and segment == 1:
+                batch.items[-1].text = "旧任务恢复后取到的新内容"
+            return batch
+
     blocked = Event()
     mode = {"kind": "download", "mode": "bilibili"}
     client = open_client(tmp_path, live_source=MockLiveSource(blocked=blocked))
@@ -483,20 +835,31 @@ def test_resumed_bilibili_download_does_not_replace_newer_snapshot(tmp_path):
         old = client.post(f"{path}/tasks", headers=headers | {"Idempotency-Key": "old"}, json=mode).json()["id"]
         assert blocked.wait(5)
 
-    client = open_client(tmp_path, live_source=MockLiveSource())
+    source = Source()
+    client = open_client(tmp_path, live_source=source)
     with client:
         headers = connect_session(client)
         paused = wait_task(client, old, "paused")
         latest = client.post(f"{path}/tasks", headers=headers | {"Idempotency-Key": "new"}, json=mode).json()["id"]
         wait_task(client, latest, "succeeded")
         assert client.get(path).json()["snapshot_ids"] == [latest, old]
+        attention = client.get(f"{path}/tasks", params={"kind": "download", "view": "attention"}).json()
+        assert attention["items"] == [paused]
+        assert paused["checkpoint"]["source"] == {"source_bvid": PROJECT["source_bvid"], "source_page": 2}
+        assert paused["checkpoint"]["completed_batches"] == 1
+        source.changed = changed_on_resume
         assert client.post(f"{API}/tasks/{old}/resume", headers=headers,
                            json={"expected_version": paused["version"]}).status_code == 202
-        assert wait_task(client, old, "succeeded")["progress"]["done"] == 3
-        assert client.get(path).json()["snapshot_ids"] == [latest, old]
+        resumed = wait_task(client, old, "succeeded")
+        resolved = old if changed_on_resume else latest
+        expected = [latest, old] if changed_on_resume else [latest]
+        assert resumed["progress"]["done"] == 3 and resumed["checkpoint"]["source_snapshot_id"] == resolved
+        assert client.get(path).json()["snapshot_ids"] == expected
+        assert client.get(f"{path}/inputs").json()["merge_snapshot_ids"] == [latest]
 
     with sqlite3.connect(tmp_path / "workbench.sqlite3") as conn:
-        assert set(conn.execute("SELECT id FROM source_snapshots")) == {(latest,), (old,)}
+        assert set(conn.execute("SELECT id FROM source_snapshots")) == {(item,) for item in expected}
+        assert set(conn.execute("SELECT task_id, snapshot_id FROM source_pulls")) == {(latest, latest), (old, resolved)}
 
 
 def test_existing_schema_migrates_without_losing_projects(tmp_path):
@@ -520,7 +883,71 @@ def test_existing_schema_migrates_without_losing_projects(tmp_path):
         assert repository.subtitles("old-project") == []
     database.close()
 
-def test_bilibili_sdk_contract_and_adapter_whitelist():
+
+def test_upgrade_prunes_backups_only_after_a_successful_migration(tmp_path, monkeypatch):
+    database = Database(tmp_path / "workbench.sqlite3")
+
+    def backup_path(version):
+        return tmp_path / f"workbench.sqlite3.v{version}.bak"
+
+    preserved_files = [
+        tmp_path / "other.sqlite3.v2.bak",
+        backup_path("old"),
+        backup_path("02"),
+        backup_path(SCHEMA_VERSION),
+    ]
+    pruned_files = [
+        backup_path(2),
+        backup_path(9),
+        tmp_path / "workbench.sqlite3.v9.bak-wal",
+        tmp_path / "workbench.sqlite3.v9.bak-shm",
+    ]
+    retained_backups = [backup_path(10), backup_path(30)]
+    previous_files = preserved_files + pruned_files + retained_backups
+    for path in previous_files:
+        path.touch()
+
+    try:
+        database.initialize()
+        assert all(path.is_file() for path in previous_files)
+        with database.engine.begin() as connection:
+            connection.exec_driver_sql("UPDATE schema_version SET version = 8")
+            connection.execute(ProjectRow.__table__.insert(), {
+                **PROJECT, "id": "old-project", "owner_id": "old-owner",
+            })
+
+        upgrade_schema = database._upgrade_schema
+
+        def fail_before_commit(connection, version):
+            upgrade_schema(connection, version)
+            raise RuntimeError("migration failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "_upgrade_schema", fail_before_commit)
+            with pytest.raises(RuntimeError, match="migration failed"):
+                database.initialize()
+
+        assert all(path.is_file() for path in previous_files)
+        source_backup = backup_path(8)
+        assert source_backup.is_file()
+        with database.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT version FROM schema_version").scalar_one() == 8
+
+        database.initialize()
+        database.initialize()
+
+        assert all(path.is_file() for path in preserved_files + retained_backups)
+        assert not any(path.exists() for path in pruned_files)
+        with closing(sqlite3.connect(f"{source_backup.as_uri()}?mode=ro", uri=True)) as backup:
+            assert backup.execute("SELECT version FROM schema_version").fetchone() == (8,)
+            assert backup.execute("SELECT id, name FROM projects").fetchone() == ("old-project", PROJECT["name"])
+        with database.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT version FROM schema_version").scalar_one() == SCHEMA_VERSION
+    finally:
+        database.close()
+
+
+def test_bilibili_sdk_parts_use_playback_duration():
     calls = []
     sdk_video = SimpleNamespace()
 
@@ -534,14 +961,8 @@ def test_bilibili_sdk_contract_and_adapter_whitelist():
         calls.append(arguments)
         return {"timelength": 120_375}
 
-    async def get_danmakus(**arguments):
-        calls.append(arguments)
-        return [SimpleNamespace(id_=-1, id_str="", text="合成弹幕", dm_time=1.251, color="ab12",
-                                mode=1, font_size=25, uid=100, send_time=200, crc32_id="synthetic")]
-
     sdk_video.get_info = get_info
     sdk_video.get_download_url = get_download_url
-    sdk_video.get_danmakus = get_danmakus
 
     class TestSource(BilibiliSource):
         @asynccontextmanager
@@ -554,22 +975,135 @@ def test_bilibili_sdk_contract_and_adapter_whitelist():
         part, = await source.parts(PROJECT["source_bvid"])
         assert part.cid == "9007199254740993"
         assert part.duration_ms == 120_375
-        batch = await source.fetch(part, 0, 1)
-        assert batch.items[0].model_dump() == {
-            "platform_id": None, "text": "合成弹幕", "time_ms": 1251, "color": 0xAB12,
-            "mode": 1, "font_size": 25,
-        }
 
     asyncio.run(run())
-    assert calls == [{"cid": 9007199254740993}, {"cid": 9007199254740993, "from_seg": 0, "to_seg": 0}]
+    assert calls == [{"cid": 9007199254740993}]
 
 
-def test_cid_download_uses_sdk_client_and_persists_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ending", ["complete", "exhausted", "closed", "access_denied"])
+def test_bilibili_bv_segment_429_retries_before_advancing_coverage(tmp_path, monkeypatch, ending):
+    import httpx
+
+    video_module = pytest.importorskip("bilibili_api.video")
     network = pytest.importorskip("bilibili_api.utils.network")
+
+    async def mixin(_credential):
+        return "synthetic-wbi-mixin"
+
+    async def buvid():
+        return "synthetic-buvid3", "synthetic-buvid4"
+
+    monkeypatch.setattr(network, "get_wbi_mixin_key", mixin)
+    monkeypatch.setattr(network, "get_buvid", buvid)
+    aid = 2**51 - 1
+    bvid = video_module.Video(aid=aid).get_bvid()
+    part_cid = 9007199254740993
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr("danmaku.main.Tasks", partial(Tasks, clock=lambda: now))
+
+    async def get_info(video):
+        assert video.get_bvid() == bvid
+        return {"title": "合成视频", "pages": [{"page": 1, "cid": part_cid, "part": "合成分 P"}]}
+
+    async def get_download_url(video, *, cid: int):
+        assert video.get_bvid() == bvid and cid == part_cid
+        return {"timelength": 750_000}
+
+    monkeypatch.setattr(video_module.Video, "get_info", get_info)
+    monkeypatch.setattr(video_module.Video, "get_download_url", get_download_url)
+    calls = []
+
+    async def request(request):
+        assert request.method == "GET"
+        assert request.url.host == "api.bilibili.com"
+        assert request.url.path == "/x/v2/dm/wbi/web/seg.so"
+        params = dict(request.url.params)
+        index = params.pop("segment_index")
+        assert len(params.pop("w_rid")) == 32
+        assert int(params.pop("wts")) > 0
+        assert params.pop("web_location") == "1550101"
+        assert params == {"type": "1", "oid": str(part_cid), "pid": str(aid)}
+        calls.append(index)
+        if index == "1":
+            # One entry with ID 42, 1250 ms, 25 px, RGB 0x12, text "Synthetic".
+            return httpx.Response(
+                200, content=b"\x0a\x16\x08\x2a\x10\xe2\x09\x18\x01\x20\x19\x28\x12\x3a\x09Synthetic",
+            )
+        if index == "2":
+            if calls.count("2") == 1 or ending == "exhausted":
+                return httpx.Response(429, content=b"")
+            if ending == "closed":
+                return httpx.Response(200, content=b"\x10\x01")
+            if ending == "access_denied":
+                return httpx.Response(403, content=b"")
+            assert not {"if-modified-since", "if-none-match"}.intersection(request.headers.keys())
+            return httpx.Response(304, content=b"")
+        assert index == "3"
+        return httpx.Response(200, content=b"")
+
+    with open_client(tmp_path, credential_store=MemoryCredentialStore(),
+                     bilibili_download_transport=httpx.MockTransport(request)) as client:
+        headers = connect_session(client)
+        project = create_project(client, headers)
+        path = f"{API}/projects/{project}"
+        submitted = client.post(f"{path}/tasks", headers=headers | {"Idempotency-Key": "rate-limited"}, json={
+            "kind": "download", "mode": "bilibili", "source_bvid": bvid, "source_page": 1,
+        })
+        assert submitted.status_code == 202
+        task_id = submitted.json()["id"]
+        backoff = wait_task(client, task_id, "backoff")
+        assert backoff["error"]["code"] == "bilibili_rate_limited"
+        assert backoff["error"]["retryable"]
+        expected_source = {"source_bvid": bvid, "source_page": 1}
+        checkpoint = {"completed_batches": 1, "source": expected_source}
+        assert backoff["checkpoint"] == checkpoint
+        assert calls == ["1", "2"]
+        draft, = client.get(f"{path}/inputs").json()["snapshots"]
+        assert (draft["state"], draft["completed_segments"], draft["covered_until_ms"], draft["item_count"]) == (
+            "draft", 1, 360_000, 1,
+        )
+
+        now = datetime.fromisoformat(backoff["next_attempt_at"])
+        if ending == "exhausted":
+            for _ in range(2):
+                backoff = wait_task(client, task_id, "backoff", after_version=backoff["version"])
+                now = datetime.fromisoformat(backoff["next_attempt_at"])
+        if ending != "complete":
+            failed = wait_task(client, task_id, "failed")
+            assert failed["error"]["code"] == {
+                "exhausted": "bilibili_rate_limited", "closed": "bilibili_danmaku_closed",
+                "access_denied": "bilibili_access_denied",
+            }[ending]
+            assert failed["error"]["retryable"] is False
+            assert failed["checkpoint"] == checkpoint
+            assert client.get(f"{path}/inputs").json()["snapshots"] == [draft]
+            assert calls == (["1", "2", "2", "2", "2"] if ending == "exhausted" else ["1", "2", "2"])
+            return
+        complete = wait_task(client, task_id, "succeeded")
+        assert complete["checkpoint"] == {
+            "completed_batches": 3, "source_snapshot_id": task_id, "source": expected_source,
+        }
+        assert calls == ["1", "2", "2", "3"]
+        snapshot, = client.get(f"{path}/inputs").json()["snapshots"]
+        assert (snapshot["state"], snapshot["completed_segments"], snapshot["covered_until_ms"], snapshot["item_count"]) == (
+            "complete", 3, 750_000, 1,
+        )
+        assert client.get(f"{path}/snapshots/{task_id}/items").json()["items"] == [
+            {"id": "id:42", "time_ms": 1250, "text": "Synthetic", "font_size": 25, "color_rgb": 0x12, "mode": 1},
+        ]
+
+
+def test_cid_download_uses_sdk_client_and_persists_snapshot(tmp_path):
+    import httpx
+
+    pytest.importorskip("bilibili_api.utils.network")
     cid = "9007199254740993"
     calls = []
 
-    async def request(*, url, params, **kwargs):
+    async def request(request):
+        url = request.url.path
+        params = {key: int(value) if key in {"type", "segment_index"} else value
+                  for key, value in request.url.params.items()}
         calls.append((url.rsplit("/", 1)[-1], params))
         code = 200
         if url.endswith("/view"):
@@ -580,16 +1114,16 @@ def test_cid_download_uses_sdk_client_and_persists_snapshot(tmp_path, monkeypatc
         elif params["segment_index"] == 2:
             code, raw = 304, b""
             assert not {"if-modified-since", "if-none-match"}.intersection(
-                name.lower() for name in kwargs["headers"]
+                name.lower() for name in request.headers
             )
         elif params["segment_index"] == 3:
             raw = b"\x0a\x10\x08\x2b\x10\xa0\xf9\x2b\x18\x01\x20\x19\x28\x12\x3a\x02Hi"
         else:
             raw = b""
-        return SimpleNamespace(code=code, raw=raw, headers={})
+        return httpx.Response(code, content=raw)
 
-    monkeypatch.setattr(network, "get_client", lambda: SimpleNamespace(request=request))
-    with open_client(tmp_path) as client:
+    with open_client(tmp_path, credential_store=MemoryCredentialStore(),
+                     bilibili_download_transport=httpx.MockTransport(request)) as client:
         headers = connect_session(client)
         target = {"target_bvid": PROJECT["target_bvid"], "target_page": 1}
         response = client.post(f"{API}/projects?source=mock", headers=headers, json=target)
@@ -650,3 +1184,24 @@ def test_default_mock_download_builds_complete_snapshot(tmp_path):
         assert (snapshot["segment_count"], snapshot["item_count"], snapshot["covered_until_ms"]) == (
             10, 50, 3_600_000,
         )
+        endpoint = f"{path}/snapshots/{snapshot['id']}/items"
+        first = client.get(endpoint, params={"limit": 20}).json()
+        last = client.get(endpoint, params={"limit": 20, "page": 3}).json()
+        assert len(first["items"]) == 20 and first["total_count"] == last["total_count"] == 50
+        assert len(last["items"]) == 10 and last["next_cursor"] is None
+        assert client.get(endpoint, params={"limit": 20, "page": 30}).json() == last
+        assert client.get(endpoint, params={"page": 0}).status_code == 422
+
+
+def test_empty_snapshot_numbered_page(tmp_path):
+    async def execute(record):
+        part = VideoPart(bvid=record.source_bvid, page=1, cid="42", title="合成分 P", duration_ms=12_000)
+        return SourceBatch(part=part, segment_count=1, segment=0, items=[])
+
+    with open_client(tmp_path, execute_batch=execute) as client:
+        headers = connect_session(client)
+        project = create_project(client, headers)
+        snapshot = completed_snapshot(client, project, headers, "empty")
+        response = client.get(f"{API}/projects/{project}/snapshots/{snapshot}/items", params={"page": 5})
+        assert response.status_code == 200
+        assert response.json() == {"items": [], "next_cursor": None, "total_count": 0}
