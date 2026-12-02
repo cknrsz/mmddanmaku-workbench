@@ -509,6 +509,16 @@ class SqliteRepository:
         )))
         return [row.record() for row in rows]
 
+    def has_active_delivery(self, owner_id: str) -> bool:
+        checkpoint = TaskRow.checkpoint
+        query = select(TaskRow.id).where(
+            TaskRow.created_by == owner_id, TaskRow.kind == "send",
+            checkpoint["publication"].as_string().is_distinct_from("pending"),
+            checkpoint["started"].as_boolean().is_(True),
+            TaskRow.state.in_(("running", "pausing", "cancelling", "backoff")),
+        )
+        return self.session.scalar(query.limit(1)) is not None
+
     def paused_sends_with_history(self, owner_id: str, error_code: str) -> list[tuple[TaskRecord, Task]]:
         event = aliased(TaskEventRow)
         # Edits to pending deliveries can add events while the batch stays paused.

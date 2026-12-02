@@ -11,8 +11,8 @@ PSD_SETUP = "frontend/public/yukkuri/setup-yukkuri-assets.cmd"
 DEVELOPMENT_AUDIT_PATHS = {"bugs.md", "docs/audit-plan.md", "docs/audit-report.md"}
 
 
-def git(root: Path, *args: str) -> bytes:
-    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+def git(root: Path, *args: str, input_data: bytes | None = None) -> bytes:
+    result = subprocess.run(["git", "-C", str(root), *args], input=input_data, capture_output=True)
     if result.returncode:
         raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
     return result.stdout
@@ -28,6 +28,11 @@ def object_id_length(root: Path) -> int:
 
 def is_hex_id(value: object, length: int) -> bool:
     return isinstance(value, str) and len(value) == length and re.fullmatch(r"[0-9a-f]+", value) is not None
+
+
+def development_commit(root: Path, commit: str) -> str:
+    trailer = git(root, "show", "-s", "--format=%(trailers:key=Development-Commit,valueonly)", commit)
+    return trailer.decode("utf-8").strip()
 
 
 def manifest_path(root: Path) -> Path:

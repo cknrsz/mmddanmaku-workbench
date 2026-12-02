@@ -370,6 +370,22 @@ class Tasks:
                 advance(repository, record, state=state, error=before_pause.error)
             return len(interrupted) + resumed_head
 
+    def has_active_delivery(self, owner_id: str) -> bool:
+        with self.database() as repository:
+            return repository.has_active_delivery(owner_id)
+
+    def pause_send_queue_for_shutdown(self) -> None:
+        with self.database(write=True) as repository:
+            for record in repository.interrupted():
+                task = record.task
+                if task.kind != "send" or task.checkpoint.publication == "pending":
+                    continue
+                if task.state in {"queued", "backoff", "running"}:
+                    if repository.count_deliveries(task.id, "in_flight"):
+                        advance(repository, record, state="pausing")
+                    else:
+                        advance(repository, record, state="paused", error=task.error or INTERRUPTED)
+
     def recover(self) -> None:
         with self.database(write=True) as repository:
             legacy_receipts = repository.legacy_publication_receipts()

@@ -92,9 +92,10 @@ def _send_error_message(payload: dict | None, credential: BilibiliCredential, te
 class BilibiliGateway:
     """Use the 17.4.2 request contract. Each send issues exactly one POST with no redirects."""
 
-    def __init__(self, client: httpx.AsyncClient, connection: SendConnection | None = None):
+    def __init__(self, client: httpx.AsyncClient, connection: SendConnection | None = None, *, stopping=None):
         self.client = client
         self.connection = connection
+        self.stopping = stopping
 
     async def _request(
         self, method: str, url: str, credential: BilibiliCredential, data: dict | None = None,
@@ -181,6 +182,8 @@ class BilibiliGateway:
         raise WorkbenchError(503, "bilibili_unavailable", "暂时无法验证 B 站账号", True)
 
     async def post(self, credential: BilibiliCredential, work: SendWork) -> SendResult:
+        if self.stopping is not None and self.stopping():
+            return SendResult(outcome="deferred")
         assert work.target_bvid is not None and work.item.color_rgb is not None
         try:
             aid = _aid(work.target_bvid)

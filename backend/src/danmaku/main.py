@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from functools import partial
 import json
 import logging
@@ -67,6 +67,7 @@ from danmaku.domain.sending import SendWork
 from danmaku.domain.workbench import WorkbenchError
 from danmaku.diagnostics import context, event, identifier, observe_task, open_log, reported
 from danmaku.persistence.database import Database
+from danmaku.portable_lifecycle import PortableLifecycle
 
 
 class OptionalStaticFiles(StaticFiles):
@@ -97,6 +98,7 @@ def create_app(
     connection_probe: ConnectionProbe | None = None,
     local_ports: tuple[int, ...] = (8000, 5173),
     diagnostic_log=None,
+    portable: PortableLifecycle | None = None,
 ) -> FastAPI:
     root = data_dir if data_dir is not None else Path(os.environ.get("DANMAKU_DATA_DIR", "data"))
     root = root.resolve()
@@ -146,7 +148,8 @@ def create_app(
                 if probe is None and live_sender is None and bilibili_transport is None:
                     probe = partial(probe_bilibili, probe_client)
                 app.state.send_connection = connection = SendConnection(probe)
-                gateway = BilibiliGateway(platform_client, connection)
+                gateway = BilibiliGateway(platform_client, connection,
+                                          stopping=(lambda: portable.stopping) if portable else None)
                 bilibili_settings = BilibiliSettings(database, bilibili_credentials, gateway.profile)
                 tasks = Tasks(database, mock_part=synthetic_part,
                               has_saved_credential=bilibili_settings.has_saved_credential,
@@ -194,24 +197,31 @@ def create_app(
                         return await execute_batch(record)
                     return await download.execute(record)
 
-                app.state.worker = worker = observe_task(
-                    asyncio.create_task(Worker(tasks, execute, poll_interval, connection).run()), "worker",
+                worker = Worker(tasks, execute, poll_interval, connection)
+                app.state.worker = worker_task = observe_task(
+                    asyncio.create_task(worker.run()), "worker",
                 )
                 monitor = observe_task(asyncio.create_task(connection.monitor()), "connection_monitor")
                 renewal = observe_task(asyncio.create_task(login.maintain(LOCAL_OWNER_ID)), "bilibili_renewal")
                 publications = observe_task(
                     asyncio.create_task(preload.run(LOCAL_OWNER_ID, max(poll_interval, 0.5))), "publication_queue",
                 )
+                background = [monitor, renewal, worker_task, publications]
+                if portable:
+                    background.append(observe_task(
+                        asyncio.create_task(portable.run(worker, tasks, publications)), "portable_lifecycle",
+                    ))
                 try:
                     chatgpt.refresh(LOCAL_OWNER_ID)
                     yield
                 finally:
                     sessions.stop()
-                    background = (monitor, renewal, worker, publications)
                     for task in background:
                         task.cancel()
                     try:
                         await asyncio.gather(*background, return_exceptions=True)
+                        if portable:
+                            await run_in_threadpool(tasks.recover)
                     finally:
                         await chatgpt.close()
         finally:
@@ -237,7 +247,8 @@ def create_app(
             flush = asyncio.create_task(flush_repeats())
             try:
                 event("server", "starting")
-                with data_directory_lock(root):
+                # The portable launcher holds this same lock from before binding the listener.
+                with nullcontext() if portable else data_directory_lock(root):
                     async with services(app):
                         event("server", "ready")
                         yield
@@ -275,9 +286,20 @@ def create_app(
     app.include_router(bilibili_login_router, prefix="/api/v1")
     app.include_router(publication_router, prefix="/api/v1")
     app.include_router(diagnostics_router, prefix="/api/v1")
+    if portable:
+        portable.install(app)
+
+        @app.middleware("http")
+        async def reject_writes_while_stopping(request: Request, call_next):
+            if portable.stopping and request.method not in {"GET", "HEAD", "OPTIONS"}:
+                return JSONResponse({"error": {"code": "portable_stopping", "message": "工作台正在关闭"}},
+                                    status_code=503)
+            return await call_next(request)
+
     if static_dir is not None:
         app.mount("/yukkuri", OptionalStaticFiles(
-            directory=static_dir.parent / "public" / "yukkuri", check_dir=False,
+            directory=root / "yukkuri/png" if portable else static_dir.parent / "public" / "yukkuri",
+            check_dir=False,
         ), name="yukkuri")
         @app.get("/", include_in_schema=False)
         @app.get("/index.html", include_in_schema=False)

@@ -1,105 +1,145 @@
+import hashlib
 import json
-import subprocess
+import os
 from pathlib import Path
+import platform
+import sys
 from zipfile import ZipFile
 
 import pytest
 
-from scripts import package_windows as packaging
-from scripts.release_source import file_oid, manifest_path
+from scripts import package_windows_portable as packaging
+from scripts.release_source import git as run_git
+
+
+VERSION = "v1.2.3"
+
+
+def git(root, *args):
+    return run_git(root, *args).decode("utf-8").strip()
 
 
 @pytest.fixture
 def release(tmp_path):
     root = tmp_path / "github-release"
     root.mkdir()
-    subprocess.run(["git", "init", "-b", "main", str(root)], check=True, capture_output=True)
-    for relative in packaging.REQUIRED:
+    git(root, "init", "-b", "main")
+    paths = packaging.REQUIRED | {".gitignore"}
+    for relative in paths:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"synthetic fixture")
-    subprocess.run(["git", "-C", str(root), "add", "--", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                    "commit", "-m", "Fixture"], check=True, capture_output=True)
-    expected = "a" * len(packaging.git(root, "rev-parse", "HEAD").strip())
-    manifest = {"schema": 2, "source_commit": expected,
-                "files": {path: file_oid(root, path, root / path) for path in sorted(packaging.REQUIRED)}}
-    manifest_path(root).write_text(json.dumps(manifest), encoding="utf-8")
-    return root, expected
+        path.write_text("synthetic fixture\n", encoding="utf-8")
+    (root / ".gitignore").write_text(".cache/\nrelease/\nfrontend/dist/\n", encoding="utf-8")
+    (root / packaging.PSD_SETUP).write_text(
+        "@echo off\n:: PYTHON_PAYLOAD_START\nprint('exporter')\n", encoding="utf-8"
+    )
+    (root / "scripts/portable/app.lock").write_text(
+        f"bilibili-api-python=={packaging.SDK_VERSION} --hash=sha256:example\n", encoding="utf-8"
+    )
+    development = "a" * (64 if git(root, "rev-parse", "--show-object-format") == "sha256" else 40)
+    git(root, "add", "--", *sorted(paths))
+    git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-m", "Fixture", "-m", f"Development-Commit: {development}")
+    return root, git(root, "rev-parse", "HEAD"), development
 
 
-def synthetic_build(frontend: Path):
-    assert not (frontend / "dist").exists()
-    assert not (frontend / "public/yukkuri/local.png").exists()
-    assets = frontend / "dist/assets"
-    assets.mkdir(parents=True)
-    (assets / "index.js").write_bytes(b"synthetic script")
-    (assets / "index.css").write_bytes(b"synthetic stylesheet")
-    (assets.parent / "index.html").write_bytes(
-        b'<script src="/assets/index.js"></script><link rel="stylesheet" href="/assets/index.css">')
+def test_stages_only_committed_inputs_from_a_tag(release, tmp_path):
+    root, commit, development = release
+    local_file = root / "frontend/dist/stale.js"
+    local_file.parent.mkdir()
+    local_file.write_text("local output", encoding="utf-8")
+    git(root, "tag", VERSION, commit)
+    git(root, "switch", "--detach", VERSION)
+
+    staging = tmp_path / "stage"
+    assert packaging.stage_sources(root, staging, VERSION, commit) == development
+    packaging.prepare_exporter(staging)
+
+    assert not (staging / "frontend/dist").exists()
+    assert not (staging / packaging.PSD_SETUP).exists()
+    assert (staging / "backend/src/danmaku/yukkuri_export.py").read_text(encoding="utf-8") == "print('exporter')\n"
 
 
-def test_builds_only_synchronized_inputs_and_records_provenance(release, monkeypatch):
-    root, expected = release
-    for relative in ("frontend/dist/old.js", "frontend/public/yukkuri/local.png"):
-        extra = root / relative
-        extra.parent.mkdir(parents=True, exist_ok=True)
-        extra.write_bytes(b"not for release")
-    monkeypatch.setattr(packaging, "build_frontend", synthetic_build)
-    monkeypatch.setattr(packaging, "smoke_start", lambda extracted: packaging.static_assets(extracted / "frontend/dist"))
+def test_rejects_mismatched_sha_tag_and_dirty_checkout(release, tmp_path):
+    root, commit, _ = release
+    staging = tmp_path / "stage"
+    with pytest.raises(ValueError, match="full public release commit SHA"):
+        packaging.stage_sources(root, staging, VERSION, "b" * len(commit))
 
-    archive = packaging.package(root, expected)
+    other = git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit-tree", "HEAD^{tree}", "-m", "Different snapshot")
+    git(root, "tag", VERSION, other)
+    with pytest.raises(ValueError, match="points to a different commit"):
+        packaging.stage_sources(root, staging, VERSION, commit)
+
+    (root / "LICENSE").write_text("local change", encoding="utf-8")
+    with pytest.raises(ValueError, match="clean checkout"):
+        packaging.stage_sources(root, staging, VERSION, commit)
+    assert not staging.exists()
+
+
+def test_sdk_archive_must_match_lock_and_hash(release, tmp_path, monkeypatch):
+    root, _, _ = release
+    lock = root / "scripts/portable/app.lock"
+    source = tmp_path / packaging.SDK_SOURCE
+    source.write_bytes(b"synthetic SDK source")
+    notices = tmp_path / "notices"
+    with pytest.raises(ValueError, match="SHA-256"):
+        packaging.bundle_sdk_source(notices, source, lock)
+
+    monkeypatch.setattr(packaging, "SDK_SHA256", hashlib.sha256(source.read_bytes()).hexdigest())
+    packaging.bundle_sdk_source(notices, source, lock)
+    assert (notices / packaging.SDK_SOURCE).read_bytes() == source.read_bytes()
+
+    lock.write_text("bilibili-api-python==0.0.1 --hash=sha256:example", encoding="utf-8")
+    with pytest.raises(ValueError, match="locked SDK version"):
+        packaging.bundle_sdk_source(notices, source, lock)
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or platform.machine() != "AMD64" or sys.version_info[:3] != packaging.PYTHON,
+    reason="portable build orchestration requires the pinned Windows toolchain",
+)
+def test_portable_output_is_replaced_only_after_extracted_smoke(release, monkeypatch, tmp_path):
+    root, commit, development = release
+    archive = root / packaging.ARCHIVE
+    archive.parent.mkdir()
+    archive.write_bytes(b"previous artifact")
+
+    def freeze(_python, _stage, work, name, _entry, *_options):
+        frozen = work / name
+        frozen.mkdir()
+        (frozen / f"{name}.exe").write_bytes(b"synthetic exe")
+        return frozen
+
+    def fail(_root, _cwd):
+        raise ValueError("synthetic startup failure")
+
+    monkeypatch.setattr(packaging, "build_ui", lambda *_args: None)
+    monkeypatch.setattr(packaging, "build_environment", lambda *_args: Path("python.exe"))
+    monkeypatch.setattr(packaging, "freeze", freeze)
+    monkeypatch.setattr(packaging, "copy_python_licenses", lambda _python, path: path.mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(packaging.subprocess, "check_output", lambda *_args, **_kwargs: "6.0")
+    monkeypatch.setattr(packaging, "smoke_start", fail)
+    monkeypatch.setattr(packaging, "smoke_converter", lambda *_args: None)
+
+    sdk = tmp_path / packaging.SDK_SOURCE
+    sdk.write_bytes(b"synthetic SDK source")
+    monkeypatch.setattr(packaging, "SDK_SHA256", hashlib.sha256(sdk.read_bytes()).hexdigest())
+
+    with pytest.raises(ValueError, match="synthetic startup failure"):
+        packaging.build_zip(root, VERSION, commit, [], sdk, archive)
+    assert archive.read_bytes() == b"previous artifact"
+
+    monkeypatch.setattr(packaging, "smoke_start", lambda *_args: None)
+    packaging.build_zip(root, VERSION, commit, [], sdk, archive)
+    assert list(archive.parent.iterdir()) == [archive]
     with ZipFile(archive) as zipped:
-        assert json.loads(zipped.read("build-info.json"))["source_commit"] == expected
-        assert zipped.read("README.md") == (root / "README.md").read_bytes()
-        assert zipped.read("frontend/dist/assets/index.js") == b"synthetic script"
-        assert "frontend/dist/old.js" not in zipped.namelist()
-        assert "frontend/public/yukkuri/local.png" not in zipped.namelist()
-        assert zipped.read(packaging.PSD_SETUP) == (root / packaging.PSD_SETUP).read_bytes()
-        assert "launch-windows.cmd" in zipped.namelist()
-
-
-def test_refuses_stale_development_audit_inputs_before_build(release, monkeypatch):
-    root, expected = release
-    record = manifest_path(root)
-    manifest = json.loads(record.read_text(encoding="utf-8"))
-    relative = "docs/audit-report.md"
-    audit_report = root / relative
-    audit_report.parent.mkdir()
-    audit_report.write_bytes(b"development only")
-    manifest["files"][relative] = file_oid(root, relative, audit_report)
-    record.write_text(json.dumps(manifest), encoding="utf-8")
-    monkeypatch.setattr(packaging, "build_frontend", lambda frontend: pytest.fail("must not build"))
-
-    with pytest.raises(ValueError, match="development-only paths"):
-        packaging.package(root, expected)
-    assert not (root / packaging.ARCHIVE).exists()
-
-
-@pytest.mark.parametrize("modified", ["launch-windows.cmd", "README.md"])
-def test_refuses_unknown_or_modified_source_before_build(release, monkeypatch, modified):
-    root, expected = release
-    monkeypatch.setattr(packaging, "build_frontend", lambda frontend: pytest.fail("must not build"))
-    with pytest.raises(ValueError, match="does not match"):
-        packaging.package(root, "b" * len(expected))
-    (root / modified).write_bytes(b"changed locally")
-    with pytest.raises(ValueError, match="differs from the source commit"):
-        packaging.package(root, expected)
-
-
-@pytest.mark.parametrize("failure", ["build_frontend", "smoke_start"])
-def test_failure_preserves_previous_zip(release, monkeypatch, failure):
-    root, expected = release
-    original = root / packaging.ARCHIVE
-    original.parent.mkdir()
-    original.write_bytes(b"previous artifact")
-
-    def fail(path):
-        raise ValueError("synthetic failure")
-
-    monkeypatch.setattr(packaging, "build_frontend", synthetic_build)
-    monkeypatch.setattr(packaging, failure, fail)
-    with pytest.raises(ValueError, match="synthetic failure"):
-        packaging.package(root, expected)
-    assert original.read_bytes() == b"previous artifact"
-    assert list(original.parent.iterdir()) == [original]
+        metadata = json.loads(zipped.read("build-info.json"))
+        assert (metadata["version"], metadata["release_commit"], metadata["source_commit"]) == (
+            VERSION, commit, development
+        )
+        assert f"{packaging.WORKBENCH}.exe" in zipped.namelist()
+        assert f"tools/yukkuri/{packaging.CONVERTER}.exe" in zipped.namelist()
+        assert f"licenses/Workbench/{packaging.SDK_SOURCE}" in zipped.namelist()
+        assert not any(name.endswith(".cmd") for name in zipped.namelist())

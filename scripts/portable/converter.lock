@@ -1,0 +1,7 @@
+# CPython 3.12 x64 on Windows. SHA-256 values pin the PyPI distributions.
+aggdraw==1.5.0 --hash=sha256:2105b563c161852874cd3cae0e27b83c122db716416675c2041a310342cb9dac
+attrs==26.1.0 --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309
+numpy==2.2.6 --hash=sha256:c1f9540be57940698ed329904db803cf7a402f3fc200bfe599334c9bd84a40b2
+pillow==13.0.0 --hash=sha256:ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b
+psd-tools[composite]==1.27.0 --hash=sha256:12ddb3cda410084895a097993535a694adb142749d502de6179f2d867dbfe13e
+scipy==1.16.3 --hash=sha256:56edc65510d1331dae01ef9b658d428e33ed48b4f77b1d51caf479a0253f96dc

@@ -21,6 +21,8 @@ class Worker:
         self.execute = execute
         self.poll_interval = poll_interval
         self.connection = connection if connection is not None else SendConnection()
+        self.stopping = asyncio.Event()
+        self.sends_drained = asyncio.Event()
 
     async def _database(self, action, *args, attempts: int | None = None):
         while True:
@@ -48,7 +50,7 @@ class Worker:
             group.create_task(self._run_send_queue())
 
     async def _run_download_queue(self) -> None:
-        while True:
+        while not self.stopping.is_set():
             record = await self._database(self.tasks.claim, "download")
             if record is None:
                 await asyncio.sleep(self.poll_interval)
@@ -57,7 +59,7 @@ class Worker:
 
     async def _run_analysis_queue(self) -> None:
         async with asyncio.TaskGroup() as group:
-            while True:
+            while not self.stopping.is_set():
                 record = await self._database(self.tasks.claim, "classify")
                 if record is None:
                     await asyncio.sleep(self.poll_interval)
@@ -65,7 +67,7 @@ class Worker:
                 group.create_task(self._run_task(record))
 
     async def _run_task(self, record: TaskRecord) -> None:
-        while True:
+        while not self.stopping.is_set():
             batch = await self._database(self.tasks.next_batch, record.task.id)
             if batch is None:
                 return
@@ -74,25 +76,41 @@ class Worker:
                 return
 
     async def _run_send_queue(self) -> None:
-        async with asyncio.TaskGroup() as group:
-            active = {}
-            while True:
-                if not active:
-                    await self.connection.ready.wait()
-                if len(active) < 2 and self.connection.ready.is_set():
-                    work = await self._database(self.tasks.next_send_work, tuple(active.values()))
-                    if work is not None:
-                        active[group.create_task(self._execute_batch(work))] = work
+        try:
+            async with asyncio.TaskGroup() as group:
+                active = {}
+                while not self.stopping.is_set():
+                    if not active and not await self._wait_send_connection():
+                        break
+                    if len(active) < 2 and self.connection.ready.is_set():
+                        work = await self._database(self.tasks.next_send_work, tuple(active.values()))
+                        if work is not None:
+                            active[group.create_task(self._execute_batch(work))] = work
+                            continue
+                    if not active:
+                        await asyncio.sleep(self.poll_interval)
                         continue
-                if not active:
-                    await asyncio.sleep(self.poll_interval)
-                    continue
-                done, _ = await asyncio.wait(
-                    active, timeout=self.poll_interval if len(active) == 1 else None,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for worker in done:
-                    del active[worker]
+                    done, _ = await asyncio.wait(
+                        active, timeout=self.poll_interval if len(active) == 1 else None,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for worker in done:
+                        del active[worker]
+        finally:
+            self.sends_drained.set()
+
+    async def _wait_send_connection(self) -> bool:
+        if self.connection.ready.is_set():
+            return True
+        ready = asyncio.create_task(self.connection.ready.wait())
+        stopped = asyncio.create_task(self.stopping.wait())
+        try:
+            await asyncio.wait((ready, stopped), return_when=asyncio.FIRST_COMPLETED)
+            return not self.stopping.is_set()
+        finally:
+            for task in (ready, stopped):
+                task.cancel()
+            await asyncio.gather(ready, stopped, return_exceptions=True)
 
     async def _execute_batch(self, batch: BatchWork):
         if isinstance(batch, SendWork):
@@ -108,8 +126,10 @@ class Worker:
         failure = None
         result = None
         try:
-            if isinstance(batch, SendWork) and not self.connection.ready.is_set():
+            if isinstance(batch, SendWork) and (self.stopping.is_set() or not self.connection.ready.is_set()):
                 result = SendResult(outcome="deferred")
+            elif self.stopping.is_set():
+                return None
             else:
                 result = await self.execute(batch)
         except BatchError as exc:

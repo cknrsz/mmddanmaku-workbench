@@ -5,6 +5,10 @@ import os
 from pathlib import Path
 
 
+class DataDirectoryBusy(RuntimeError):
+    pass
+
+
 @contextmanager
 def data_directory_lock(root: Path) -> Iterator[None]:
     root.mkdir(parents=True, exist_ok=True)
@@ -21,7 +25,7 @@ def data_directory_lock(root: Path) -> Iterator[None]:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             if error.errno in {EACCES, EAGAIN, EDEADLK}:
-                raise RuntimeError("此数据目录已由另一工作台实例使用") from None
+                raise DataDirectoryBusy("此数据目录已由另一工作台实例使用") from None
             raise
         yield
     finally:

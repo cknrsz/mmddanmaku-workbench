@@ -190,7 +190,20 @@ export function SettingsDialog({
     }
   }
 
-  const yukkuriHelp = () => confirm({ title: "油库里拉绳", message: "将当前用于切换UI外观的拉绳组件切换为油库里琪露诺/大妖精。\n需自行下载相应素材：\n油库里琪露诺：https://booth.pm/downloadables/5221454?variation_id=10373165\n油库里大妖精：https://booth.pm/downloadables/5221490?variation_id=10373209\n将两份psd文件放入 frontend\\public\\yukkuri 文件夹下，双击 setup-yukkuri-assets.cmd 即可。", confirmLabel: "知道了", cancelLabel: null });
+  const yukkuriHelp = () => confirm({
+    title: "油库里拉绳",
+    message: [
+      "将当前用于切换UI外观的拉绳组件切换为油库里琪露诺/大妖精。",
+      "需自行下载相应素材：",
+      "油库里琪露诺：https://booth.pm/downloadables/5221454?variation_id=10373165",
+      "油库里大妖精：https://booth.pm/downloadables/5221490?variation_id=10373209",
+      import.meta.env.VITE_DANMAKU_PORTABLE === "1"
+        ? "将两份psd文件放入 data\\yukkuri\\PSD 文件夹下，双击 tools\\yukkuri\\转换油库里素材.exe 即可。"
+        : "将两份psd文件放入 frontend\\public\\yukkuri 文件夹下，双击 setup-yukkuri-assets.cmd 即可。",
+    ].join("\n"),
+    confirmLabel: "知道了",
+    cancelLabel: null,
+  });
   async function toggleYukkuri(enabled: boolean) {
     if (!await onYukkuriChange(enabled)) await yukkuriHelp();
   }

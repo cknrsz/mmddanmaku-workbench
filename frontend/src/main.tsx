@@ -4,6 +4,7 @@ import { QuestionProvider, useQuestion } from "./components/QuestionDialog";
 import { readHealth } from "./api/health";
 import { flushDiagnostics, installBrowserDiagnostics, setDiagnosticSession } from "./api/diagnostics";
 import { setCsrfSession } from "./api/localCsrf";
+import { watchPortablePage } from "./api/portablePage";
 import { DiagnosticBoundary } from "./components/DiagnosticBoundary";
 import {
   ApiError, BilibiliAccountRole, BilibiliLoginStatus, cancelSendTask, decideOverduePublication, getBilibiliLogin,
@@ -46,6 +47,7 @@ function Startup() {
     return () => yukkuriRequest.current?.abort();
   }, [changeYukkuri]);
   const [darkTheme, setDarkTheme] = useState(() => document.documentElement.dataset.theme === "dark");
+  const portable = import.meta.env.VITE_DANMAKU_PORTABLE === "1";
   const [backend, setBackend] = useState<"connecting" | "connected" | "disconnected">("connecting");
   const [session, setSession] = useState<Session>();
   const [connection, setConnection] = useState(0);
@@ -81,6 +83,10 @@ function Startup() {
   const accountId = bilibiliLogin?.profile?.account_id;
   const secondaryProfile = (dualAccountDraft ?? dualAccountEnabled) ? logins.secondary?.profile : undefined;
   const checkSecondary = dualAccountEnabled === true || dualAccountDraft === true;
+
+  useEffect(() => {
+    if (portable && session) return watchPortablePage();
+  }, [portable, session]);
 
   useLayoutEffect(() => {
     const theme = darkTheme ? "dark" : "light";
@@ -121,6 +127,7 @@ function Startup() {
     const controller = new AbortController();
     let timer: number | undefined;
     let sessionOpened = false;
+    let consecutiveFailures = 0;
     async function checkBackend() {
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]);
@@ -137,13 +144,17 @@ function Startup() {
           });
         }
         if (!controller.signal.aborted) {
+          consecutiveFailures = 0;
           setBackend("connected");
           void flushDiagnostics().then((result) => {
             if (!controller.signal.aborted && result === "session_expired") reconnect();
           });
         }
       } catch {
-        if (!controller.signal.aborted) setBackend("disconnected");
+        if (!controller.signal.aborted) {
+          consecutiveFailures += 1;
+          if (!portable || consecutiveFailures >= 3) setBackend("disconnected");
+        }
       } finally {
         if (!controller.signal.aborted) timer = window.setTimeout(checkBackend, 1000);
       }
@@ -153,7 +164,7 @@ function Startup() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [connection, reconnect]);
+  }, [connection, portable, reconnect]);
 
   useEffect(() => {
     if (!session) return;
@@ -388,18 +399,20 @@ function Startup() {
   const cordHandleWidth = activeYukkuri ? yukkuriAvatarWidth : 20;
   // The handle is centered in the 48px cord slot. Leave 8px beside its left edge.
   const sendStatusInset = 24 + cordHandleWidth / 2 + 8;
-  const backendLabel = backend === "connected" ? "后端已连接" :
-    backend === "disconnected" ? "后端未连接" : "正在连接后端…";
+  const backendLabels = portable
+    ? { connecting: "正在启动工作台…", connected: "", disconnected: "暂时无法连接本地后台，正在重试" }
+    : { connecting: "正在连接后端…", connected: "后端已连接", disconnected: "后端未连接" };
+  const backendLabel = backendLabels[backend];
 
   return (
     <main data-backend={backend} className="workbench flex h-dvh flex-col gap-4 overflow-x-clip bg-canvas px-3 py-3 sm:px-6 sm:py-4">
       <header className="relative flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-lg bg-canvas">
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
           <h1 className="text-lg font-semibold tracking-tight sm:text-2xl">弹幕迁移工作台</h1>
-          <p role="status" className="inline-flex items-center gap-1.5 text-xs text-ink-muted">
+          {backendLabel && <p role="status" className="inline-flex items-center gap-1.5 text-xs text-ink-muted">
             <span aria-hidden="true" className={`size-2 rounded-full ${backend === "connected" ? "bg-success-dot" : backend === "disconnected" ? "bg-danger-dot" : "bg-idle"}`} />
             {backendLabel}
-          </p>
+          </p>}
         </div>
         <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1 sm:gap-2">
           {session && <>
