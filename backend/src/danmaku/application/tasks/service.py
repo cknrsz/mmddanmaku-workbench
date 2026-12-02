@@ -156,10 +156,12 @@ class Tasks:
     @staticmethod
     def _same_send_confirmation(repository: Repository, existing: TaskRecord, command: SendCreate) -> bool:
         explicit = command.confirmation.explicit_secondary
-        if existing.secondary_confirmation_explicit is not None:
-            return explicit == existing.secondary_confirmation_explicit
         assert isinstance(existing.inputs, SendCreate)
         saved = existing.inputs.confirmation
+        if ("primary_level" in saved.model_fields_set) != ("primary_level" in command.confirmation.model_fields_set):
+            return False
+        if existing.secondary_confirmation_explicit is not None:
+            return explicit == existing.secondary_confirmation_explicit
         if saved.secondary_account_id is not None or saved.secondary_level is not None:
             return explicit
         if not explicit:

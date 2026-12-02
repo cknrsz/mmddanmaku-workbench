@@ -135,6 +135,10 @@ class SendBatch(BaseModel):
         return accounts
 
 
+class SendPreviewItem(SendItem):
+    level_skip: bool = False
+
+
 class SendPreview(BaseModel):
     revision: int
     review_confirmation: str | None = None
@@ -145,15 +149,18 @@ class SendPreview(BaseModel):
     duration_mismatch_message: str | None = None
     duplicate_count: int = 0
     unstable_count: int = 0
+    level_skip_count: int = 0
+    primary_only_extra_skip_count: int = 0
     uploader_skip_count: int = 0
     uploader_owner_unknown: bool = False
     preload_uses_saved_time: bool = False
+    primary_level: int | None = None
     secondary_account_id: NumericId | None = None
     secondary_level: int | None = None
     source: SourcePart
     source_parts: list[SourcePart]
     target: VideoPart
-    items: list[SendItem]
+    items: list[SendPreviewItem]
     next_cursor: str | None
     cues: list[Cue]
 

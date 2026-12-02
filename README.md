@@ -164,8 +164,8 @@ ChatGPT 登录按钮使用 OpenAI DevKit 提供的官方标识。 [标识来源]
 
 出于版权考虑，**本项目不提供原始素材或生成后的 PNG 文件**，请用户自行下载：
 
-- **琪露诺（ゆっくりチルノ）**：[下载 PSD](https://booth.pm/downloadables/5221454?variation_id=10373165)
-- **大妖精（ゆっくり大妖精）**：[下载 PSD](https://booth.pm/downloadables/5221490?variation_id=10373209)
+- **琪露诺（ゆっくりチルノ）**：[配布页面](https://booth.pm/en/items/6141823)  [下载 PSD](https://booth.pm/downloadables/5221454?variation_id=10373165)
+- **大妖精（ゆっくり大妖精）**：[配布页面](https://booth.pm/en/items/6141847)  [下载 PSD](https://booth.pm/downloadables/5221490?variation_id=10373209)
 
 **安装方法：**
 

@@ -90,8 +90,8 @@ export function ReviewCategoryOptions({ hasNeedsReview }: { hasNeedsReview: bool
   </>;
 }
 
-function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, onPreview }: {
-  projectId: string; runId: string; analysisSkipped: boolean; csrf: string; onUnauthorized: () => void;
+function ReviewTable({ projectId, runId, analysisSkipped, csrf, sendInQueue, onUnauthorized, onPreview }: {
+  projectId: string; runId: string; analysisSkipped: boolean; csrf: string; sendInQueue: boolean; onUnauthorized: () => void;
   onPreview: (ready: ReviewReady) => Promise<void>;
 }) {
   const { choose, confirm, prompt } = useQuestion();
@@ -275,7 +275,7 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
   }, [currentPage]);
 
   async function openPreview() {
-    if (!results || busy || loadError) return;
+    if (!results || busy || loadError || sendInQueue) return;
     await saveReview(() => {
       setSaveError("");
       return onPreview({ run_id: runId, revision: results.revision });
@@ -312,8 +312,9 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
           <button type="button" className="secondary" disabled={busy || !rows.length || !!loadError}
             onClick={() => void toggleSelection()}>{selectionLabel}</button>
         </Tooltip>
-        <button className="primary" disabled={busy || !results || !!loadError}
+        <button className="primary" disabled={busy || !results || !!loadError || sendInQueue}
           onClick={() => void openPreview()}>前往预览&amp;发送</button>
+        {sendInQueue && <p role="status" className="text-warning">投递任务正在进行，请先取消该投递</p>}
       </div>
       <p role="status" className="text-sm text-ink-muted">
         {saving ? "正在保存…" : loading ? "正在读取…" : results && !loadError
@@ -387,8 +388,9 @@ function ReviewTable({ projectId, runId, analysisSkipped, csrf, onUnauthorized, 
   </div>;
 }
 
-export function ReviewPanel({ projectId, preferredRunId, csrf, onUnauthorized, onPreview }: {
-  projectId: string; csrf: string; onUnauthorized: () => void; onPreview: (ready: ReviewReady) => Promise<void>;
+export function ReviewPanel({ projectId, preferredRunId, csrf, sendInQueue, onUnauthorized, onPreview }: {
+  projectId: string; csrf: string; sendInQueue: boolean; onUnauthorized: () => void;
+  onPreview: (ready: ReviewReady) => Promise<void>;
   preferredRunId?: string;
 }) {
   const [runs, setRuns] = useState<AnalysisRun[]>([]);
@@ -461,7 +463,7 @@ export function ReviewPanel({ projectId, preferredRunId, csrf, onUnauthorized, o
     </div>
     {error && <p role="alert" className="text-sm text-danger">{error}</p>}
     {selectedRun ? <ReviewTable key={selectedRun.id} projectId={projectId} runId={selectedRun.id} csrf={csrf}
-      analysisSkipped={selectedRun.strategy === "skipped"}
+      analysisSkipped={selectedRun.strategy === "skipped"} sendInQueue={sendInQueue}
       onUnauthorized={onUnauthorized} onPreview={onPreview} /> :
       !error && <p className="text-sm text-ink-muted">
       {loading ? "正在读取运行…" : "请选择分析成功或已跳过分析的运行。"}

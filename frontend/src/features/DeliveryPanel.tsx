@@ -99,6 +99,7 @@ const errorLabels: Record<string, string> = {
   delivery_unknown: "回执未确认", delivery_rejected: "发送器明确拒绝", send_rate_limited: "发送限流",
   unsupported_effect: "效果不支持", manual_skip: "人工跳过", duplicate_live_delivery: "已有真实投递记录",
   send_uploader_not_owner: "发送账号不是稿件所有者，已跳过 UP 主弹幕",
+  insufficient_account_level: "账号等级不足，已跳过该弹幕",
   send_uploader_owner_unknown: "无法核实稿件所有者",
   unstable_source: "缺少稳定弹幕 ID", bilibili_delivery_rejected: "B 站明确拒绝", bilibili_video_unavailable: "B 站视频不可用",
   bilibili_credential_missing: "登录凭据缺失", bilibili_credential_rejected: "B 站未确认登录",

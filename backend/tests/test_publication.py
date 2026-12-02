@@ -40,6 +40,7 @@ class Platform:
         self.detail_checks = 0
         self.logged_in = True
         self.account_id = ACCOUNT
+        self.account_level = None
         self.public_http_error = False
         self.detail_http_error = False
 
@@ -57,7 +58,8 @@ class Platform:
         if path == "/x/web-interface/nav":
             if not self.logged_in:
                 return httpx.Response(200, json={"code": -101})
-            return self.ok({"isLogin": True, "mid": int(self.account_id)})
+            return self.ok({"isLogin": True, "mid": int(self.account_id),
+                            "level_info": {"current_level": self.account_level}})
         if path == "/login/exit/v2":
             return self.ok({})
         if path == "/x/web-interface/view":
@@ -468,6 +470,27 @@ def test_automatic_check_dispatches_early_publication_without_confirmation(setup
         assert client.get(f"{API}/preload/overdue").json() is None
         assert [work.task_id for work in sender.calls] == [task["id"]]
         assert not platform.probes
+
+
+def test_publication_rechecks_account_level_before_first_request(setup):
+    clock, platform, open_test_client, _ = setup
+    sender = ScriptedSender()
+    platform.account_level = 3
+    with open_test_client(sender) as client:
+        headers = initialize(client)
+        task, _ = stage(client, headers, create(client, headers), 101, count=2)
+        assert task["progress"]["done"] == 0
+        platform.account_level = 2
+        clock.now = platform.times[BVIDS[0]] - 10
+        platform.creator_published[BVIDS[0]] = clock.now
+        check(client)
+        done = wait_task(client, task["id"], "succeeded")
+        assert not sender.calls
+        assert not done["checkpoint"]["publication_first_pending"]
+        assert done["progress"]["skipped"] == 2 and done["progress"]["failed"] == 0
+        skipped = deliveries(client, task["id"], status="skipped")["items"]
+        assert len(skipped) == 2
+        assert all(row["error_code"] == "insufficient_account_level" and not row["attempts"] for row in skipped)
 
 
 def test_pending_manual_confirmation_allows_other_batches_and_remembers_deferred_dispatch(setup, monkeypatch):

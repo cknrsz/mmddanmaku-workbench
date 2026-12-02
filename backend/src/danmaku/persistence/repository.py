@@ -364,6 +364,8 @@ class SqliteRepository:
             data = record.model_dump(exclude={"task"})
             if isinstance(record.inputs, SendCreate):
                 data["inputs"]["secondary_confirmation_explicit"] = record.inputs.confirmation.explicit_secondary
+                if "primary_level" not in record.inputs.confirmation.model_fields_set:
+                    data["inputs"]["confirmation"].pop("primary_level")
             row = TaskRow(**data, **values)
             self.session.add(row)
             self.session.flush()

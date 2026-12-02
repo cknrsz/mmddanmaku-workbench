@@ -242,7 +242,7 @@ export function SettingsDialog({
                     onDualAccountDraftChange(dualAccountEnabled);
                   }} />
                   启用双账号投递
-                </label><button type="button" aria-label="双账号投递说明" className="help-button" onClick={() => void confirm({ title: "双账号投递说明", message: "添加次账号以加快迁移速度\n若次账号等级为lv3及以上，则与主账号平分任务\n若次账号等级为lv2，则只承担滚动弹幕，并尝试与主账号平分任务\n若次账号等级为lv1，则只承担白色滚动弹幕，并尝试与主账号平分任务\n若账号等级为lv0，请先转正答题。", confirmLabel: "知道了", cancelLabel: null })}>?</button></div>
+                </label><button type="button" aria-label="双账号投递说明" className="help-button" onClick={() => void confirm({ title: "双账号投递说明", message: "主、次账号按各自等级尽量平分任务。\nLv3 及以上可发送本工具支持的普通弹幕，Lv2 仅可发送普通滚动弹幕，Lv1 仅可发送白色普通滚动弹幕。Lv0 请先答题转正。\nUP 主弹幕仅由等级达到 Lv3 的稿件所有者主账号发送。", confirmLabel: "知道了", cancelLabel: null })}>?</button></div>
                 {draft.sending.dualAccountEnabled && <div className="space-y-2">
                   {!secondaryLogin && !secondaryError && <p role="status" className="text-sm">
                     正在检查次账号登录…

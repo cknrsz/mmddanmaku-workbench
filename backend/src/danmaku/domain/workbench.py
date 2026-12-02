@@ -159,6 +159,7 @@ class SendReplacement(Command):
 class SendConfirmation(Command):
     target_cid: NumericId
     account_id: NumericId
+    primary_level: Annotated[int, Field(strict=True, ge=0)] | None = None
     secondary_account_id: NumericId | None = None
     secondary_level: Annotated[int, Field(strict=True, ge=1)] | None = None
     primary_only: bool = False

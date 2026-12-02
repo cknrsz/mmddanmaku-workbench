@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError, BilibiliSettings, createSend, getBilibiliSettings, getSendPreview, SendItem,
-  SendPreview as Preview, SendReplacement, Task,
+  SendPreview as Preview, SendPreviewItem, SendReplacement, Task,
 } from "../api/workbench";
 import { useQuestion } from "../components/QuestionDialog";
 import { formatDuration } from "../formatDuration";
@@ -20,6 +20,31 @@ export function SendAttributes({ item, accountRole = item.account_role }: {
     {item.effect_differences.map((effect) => <span key={effect} className="text-warning"> · {effects[effect]}</span>)}
     {accountRole && (accountRole === "secondary" ? " · 次账号发送" : " · 主账号发送")}
   </span>;
+}
+
+export function SendPreviewRow({ item }: { item: SendPreviewItem }) {
+  return <li className="break-words rounded-md border border-line bg-panel px-3 py-2">
+    <div>{item.text}</div><SendAttributes item={item} />
+    {item.level_skip && <p className="text-warning">账号等级不足，将跳过该弹幕</p>}
+  </li>;
+}
+
+export function SendPreviewWarnings({ preview }: {
+  preview: Pick<Preview, "level_skip_count" | "uploader_skip_count" | "preload_uses_saved_time">;
+}) {
+  return <>
+    {preview.level_skip_count > 0 && <p role="status" className="font-semibold text-warning">
+      账号等级不足，部分弹幕无法发送
+    </p>}
+    {preview.uploader_skip_count > 0 && <p role="status" className="font-semibold text-warning">
+      {preview.preload_uses_saved_time
+        ? "当前登录的主账号非该计划任务的账号，UP主弹幕不会被发送"
+        : "当前登录的主账号不是目标稿件的所有者，UP主弹幕不会被发送"}。
+    </p>}
+    {preview.preload_uses_saved_time && <p role="status" className="font-semibold text-warning">
+      当前账号无法核对原稿件的定时公开信息，软件无法自动感知稿件改期。
+    </p>}
+  </>;
 }
 
 export function SendPreview({
@@ -55,6 +80,7 @@ export function SendPreview({
     const controller = new AbortController();
     let pageCursor: string | undefined;
     async function loadPreview() {
+      pageCursor = undefined;
       const first = await getSendPreview(projectId, runId, undefined, controller.signal);
       if (first.revision !== revision || first.review_confirmation !== reviewConfirmation) return first;
 
@@ -68,7 +94,12 @@ export function SendPreview({
       }
       return { ...first, items, next_cursor: nextCursor };
     }
-    loadPreview().then((result) => {
+    loadPreview().catch((error: unknown) => {
+      if (!controller.signal.aborted && error instanceof ApiError && error.status === 400 && pageCursor) {
+        return loadPreview();
+      }
+      throw error;
+    }).then((result) => {
       if (!controller.signal.aborted) setPreview(result);
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
@@ -121,11 +152,17 @@ export function SendPreview({
 
   async function submit(primaryOnly: boolean) {
     if (!canSubmit || !preview || !reviewConfirmation || !accountId || pending) return;
+    if (primaryOnly && preview.primary_only_extra_skip_count > 0 && !await confirm({
+      title: publishAt ? "是否仅使用主账号预装？" : "是否仅使用主账号发送？",
+      message: `主账号等级不足，仅使用主账号会额外跳过 ${preview.primary_only_extra_skip_count} 条弹幕。`,
+      confirmLabel: publishAt ? "继续预装" : "继续发送",
+    })) return;
     if (preview.duration_mismatch_message && !await confirm({
       title: "是否继续真实投递？", message: preview.duration_mismatch_message, confirmLabel: "继续投递",
     })) return;
     const confirmation = {
       target_cid: preview.target.cid, account_id: accountId,
+      primary_level: preview.primary_level,
       secondary_account_id: primaryOnly ? null : preview.secondary_account_id ?? null,
       secondary_level: primaryOnly ? null : preview.secondary_level ?? null,
       ...(primaryOnly ? { primary_only: true } : {}),
@@ -136,7 +173,7 @@ export function SendPreview({
     setError("");
     const accountKey = primaryOnly ? `${accountId}:primary-only` : confirmation.secondary_account_id
       ? `${accountId}:${confirmation.secondary_account_id}:${confirmation.secondary_level}` : accountId;
-    const storageKey = `danmaku:send:${projectId}:${runId}:${revision}:${reviewConfirmation}:live:${accountKey}`;
+    const storageKey = `danmaku:send:${projectId}:${runId}:${revision}:${reviewConfirmation}:live:${accountKey}:lv=${confirmation.primary_level}`;
     try {
       const key = sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
       sessionStorage.setItem(storageKey, key);
@@ -200,9 +237,7 @@ export function SendPreview({
         aria-label={preview.outside_count ? "越界弹幕" : "真实投递已选弹幕"}
         tabIndex={0}
         className="min-h-16 max-h-[36rem] w-full space-y-2 overflow-y-auto overscroll-contain focus-visible:-outline-offset-2">
-        {preview.items.map((item) => <li key={item.item_id} className="break-words rounded-md border border-line bg-panel px-3 py-2">
-          <div>{item.text}</div><SendAttributes item={item} />
-        </li>)}
+        {preview.items.map((item) => <SendPreviewRow key={item.item_id} item={item} />)}
       </ul>}
       <div className="w-full shrink-0 space-y-2">
         {!reviewCurrent && <p role="alert" className="text-warning">审核确认已过期，请重新核对。
@@ -229,16 +264,9 @@ export function SendPreview({
           <span>我确认使用 UID {accountId}
             {preview.secondary_account_id && ` 和次账号 UID ${preview.secondary_account_id}`}
             {" "}向 {preview.target.bvid} P{preview.target.page} 发送已选弹幕。</span>
-          {preview.uploader_skip_count > 0 && <strong className="text-warning">
-            {preview.preload_uses_saved_time
-              ? "当前登录的主账号非该计划任务的账号，UP主弹幕不会被发送"
-              : "当前登录的主账号不是目标稿件的所有者，UP主弹幕不会被发送"}。
-          </strong>}
         </label> : <p>{settingsLoading ? "正在读取 B 站账号设置…" :
           settings ? "请在右上角登录 B 站。" : "无法读取 B 站账号设置。"}</p>)}
-        {preview.preload_uses_saved_time && <p role="status" className="font-semibold text-warning">
-          当前账号无法核对原稿件的定时公开信息，软件无法自动感知稿件改期。
-        </p>}
+        <SendPreviewWarnings preview={preview} />
         <div className="flex flex-wrap gap-2">
           <button className="primary" disabled={pending || !canSubmit}
             onClick={() => void submit(false)}>{pending ? "正在创建…" : publishAt ? "确认预装弹幕" : "确认并发送"}</button>

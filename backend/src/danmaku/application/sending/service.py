@@ -24,7 +24,7 @@ from danmaku.domain.sending import (
     Attempt, BilibiliAccount, BilibiliAccountRole, BilibiliSendDiagnostic, Delivery, DeliveryFilter, DeliveryPage,
     DeliveryView, EffectDifference, LiveSendCooldown, RateLimitScope,
     ResolveDelivery,
-    DANMAKU_FREQUENCY_LIMIT_CODE, LIVE_CAPABILITIES, SendBatch, SendItem, SendPreview, SendRate, SendResult,
+    DANMAKU_FREQUENCY_LIMIT_CODE, LIVE_CAPABILITIES, SendBatch, SendItem, SendPreview, SendPreviewItem, SendRate, SendResult,
     SendTiming, SendWork,
 )
 from danmaku.domain.workbench import (
@@ -50,6 +50,8 @@ RATE_LIMIT = ErrorInfo(code="send_rate_limited", message="发送限流，等待�
 REPEATED_FAILURES = ErrorInfo(code="send_repeated_failures", message="连续发送失败，正在延长冷却", retryable=True)
 FAILED_REVIEW = ErrorInfo(code="send_failed_review", message="本批次有失败弹幕，请选择重试或继续下一批")
 PARTIAL = ErrorInfo(code="send_partial", message="部分投递失败")
+LEVEL_SKIP = "insufficient_account_level"
+SKIPPED_ERRORS = {"duplicate_live_delivery", "send_uploader_not_owner", LEVEL_SKIP}
 BLOCKED_MESSAGES = {
     "bilibili_credential_missing": "请重新保存该账号的登录凭据",
     "bilibili_credential_rejected": "B 站未确认登录，请更新该账号的凭据",
@@ -158,57 +160,77 @@ def delivery_preflight_error(item: SendItem, confirmed: set[str]) -> str | None:
     return None
 
 
-def resend_preflight_error(delivery: Delivery) -> str | None:
+def resend_preflight_error(delivery: Delivery, item: SendItem | None = None) -> str | None:
+    if item is None:
+        item = normalize_send_effects(delivery.item)
     confirmed = {delivery.item.stable_key} if delivery.error_code == "duplicate_live_delivery" else set()
-    return delivery_preflight_error(normalize_send_effects(delivery.item), confirmed)
+    return delivery_preflight_error(item, confirmed)
 
 
 def uploader_delivery_error(item: SendItem, batch: SendBatch) -> str | None:
     if not item.checkbox_type:
         return None
+    return uploader_account_error(batch)
+
+
+def uploader_account_error(batch: SendBatch) -> str | None:
     if batch.target.owner_id is None:
         return "send_uploader_owner_unknown"
     return "send_uploader_not_owner" if batch.target.owner_id != batch.account_id else None
 
 
-def delivery_view(row: Delivery, batch: SendBatch) -> DeliveryView:
+def delivery_view(
+    row: Delivery, batch: SendBatch, levels: dict[BilibiliAccountRole, int | None],
+) -> DeliveryView:
     eligible_status = row.status in {"withdrawn", "skipped", "failed"}
-    preflight_error = (uploader_delivery_error(row.item, batch) or resend_preflight_error(row)
-                       if eligible_status else None)
+    preflight_error = None
+    if eligible_status:
+        item = normalize_send_effects(row.item)
+        preflight_error = uploader_delivery_error(item, batch) or resend_preflight_error(row, item)
+        if levels and not eligible_roles(item, levels):
+            preflight_error = preflight_error or LEVEL_SKIP
     return DeliveryView(**(row.model_dump() | {"error_code": row.error_code or preflight_error}),
-                        can_resend=eligible_status and preflight_error is None)
+                        can_resend=eligible_status and bool(levels) and preflight_error is None)
 
 
-def can_share_item(item: SendItem, level: int) -> bool:
-    return not item.checkbox_type and (
+def can_send_item(item: SendItem, role: BilibiliAccountRole, level: int | None) -> bool:
+    if level is None:
+        return role == "primary"
+    if item.checkbox_type:
+        return role == "primary" and level >= 3
+    return (
         level >= 3 or (level >= 1 and item.mode == 1 and (level == 2 or item.color_rgb == 0xFFFFFF))
     )
 
 
+def eligible_roles(
+    item: SendItem, levels: dict[BilibiliAccountRole, int | None],
+) -> list[BilibiliAccountRole]:
+    return [role for role, level in levels.items() if can_send_item(item, role, level)]
+
+
 def assign_accounts(
-    items: list[SendItem], confirmed: set[str], level: int, *, skip_uploader: bool = False,
-) -> list[SendItem]:
-    sendable = [item for item in items
-                if not (skip_uploader and item.checkbox_type) and delivery_preflight_error(item, confirmed) is None]
-    eligible = [item for item in sendable if can_share_item(item, level)]
-    if level >= 3:
-        secondary = {item.item_id for item in eligible[1::2]}
-    else:
-        # Reserve half the whole batch, including rows that only the primary can send.
-        quota = min(len(eligible), len(sendable) // 2)
-        candidates = {item.item_id for item in eligible}
-        secondary = set()
-        remaining = len(candidates)
-        for index, item in enumerate(sendable):
-            if item.item_id in candidates:
-                primary_count = index - len(secondary)
-                if quota and (remaining == quota or primary_count > len(secondary)):
-                    secondary.add(item.item_id)
-                    quota -= 1
-                remaining -= 1
-    sendable_ids = {item.item_id for item in sendable}
-    return [item.model_copy(update={"account_role": "secondary" if item.item_id in secondary else "primary"})
-            if item.item_id in sendable_ids else item for item in items]
+    items: list[SendItem], confirmed: set[str], levels: dict[BilibiliAccountRole, int | None],
+    *, uploader_error: str | None = None,
+) -> list[tuple[SendItem, str | None]]:
+    candidates = []
+    counts: Counter[BilibiliAccountRole] = Counter()
+    for item in items:
+        error = (uploader_error if item.checkbox_type else None) or delivery_preflight_error(item, confirmed)
+        roles = [] if error else eligible_roles(item, levels)
+        if len(roles) == 1:
+            counts[roles[0]] += 1
+        candidates.append((item, error or (LEVEL_SKIP if levels and not roles else None), roles))
+
+    assigned = []
+    for item, error, roles in candidates:
+        role = min(roles, key=lambda value: (counts[value], value == "secondary")) if roles else None
+        if len(roles) == 2:
+            counts[role] += 1
+        if item.account_role != role:
+            item = item.model_copy(update={"account_role": role})
+        assigned.append((item, error))
+    return assigned
 
 
 def delivery_progress(progress: TaskProgress, *, done=0, failed=0, skipped=0, unknown=0, withdrawn=0) -> TaskProgress:
@@ -376,11 +398,22 @@ class Sending:
             uses_saved_time = plan is not None and account_id is not None and account_id != plan.account_id
             uploader_count = sum(bool(item.checkbox_type) for item in selected) if live_target else 0
             uploader_skip = uploader_count if owner_id and account_id and owner_id != account_id else 0
+            uploader_error = ("send_uploader_not_owner" if uploader_skip else
+                              "send_uploader_owner_unknown" if uploader_count and not owner_id else None)
             secondary = self._secondary(repository, actor.id) if account else None
-            level = secondary.level if secondary else None
-            items = (assign_accounts(selected, keys, level or 0, skip_uploader=bool(uploader_skip))
-                     if live_target and not outside else selected)
+            primary_level = account.level if account else None
+            levels: dict[BilibiliAccountRole, int | None] = {}
+            if live_target and account:
+                levels["primary"] = primary_level
+            if live_target and secondary:
+                levels["secondary"] = secondary.level
+            assigned = assign_accounts(selected, keys, levels, uploader_error=uploader_error)
+            level_skips = {item.item_id for item, error in assigned if error == LEVEL_SKIP}
+            extra_skips = sum(item.account_role == "secondary" and not can_send_item(item, "primary", primary_level)
+                              for item, _ in assigned)
+            roles = {item.item_id: item.account_role for item, _ in assigned} if not outside else {}
             secondary_id = secondary.account_id if secondary else None
+            level = secondary.level if secondary else None
             for record in repository.send_queue_records(actor.id, project_id):
                 batch = repository.send_batch(record.task.id)
                 if batch.run_id != run_id or batch.review_revision != revision or outside:
@@ -399,20 +432,25 @@ class Sending:
                         if row.attempts and row.status != "pending" else row.item.account_role
                     ) for row in rows
                 }
-                items = [item.model_copy(update={"account_role": roles.get(item.item_id, item.account_role)})
-                         for item in items]
+                level_skips = {row.item.item_id for row in rows
+                               if row.status == "skipped" and row.error_code == LEVEL_SKIP}
+                extra_skips = 0
                 break
+            roles.update(dict.fromkeys(level_skips))
             if uploader_skip:
-                items = [item.model_copy(update={"account_role": None}) if item.checkbox_type else item for item in items]
-            samples = outside or items
-            preflight = Counter(delivery_preflight_error(item, keys) for item in items
+                roles.update(dict.fromkeys(item.item_id for item in selected if item.checkbox_type))
+            samples = outside or selected
+            preflight = Counter(delivery_preflight_error(item, keys) for item in selected
                                 if not (uploader_skip and item.checkbox_type))
             scope = ["send-preview", project_id, run_id, str(revision), confirmation or "",
-                     "live", secondary_id or "", str(level), owner_id or "", account_id or "", str(uses_saved_time)]
+                     "live", secondary_id or "", str(level), owner_id or "", account_id or "",
+                     str(primary_level), str(uses_saved_time)]
             after = decode_cursor(scope, cursor, valid_id=lambda value: value.isascii() and value.isdecimal()
                                   and len(value) <= 12 and 0 < int(value) < len(samples))
             start = int(after) if after else 0
-            shown = samples[start:start + limit]
+            shown = [SendPreviewItem(**(item.model_dump() | {
+                "account_role": roles.get(item.item_id), "level_skip": item.item_id in level_skips,
+            })) for item in samples[start:start + limit]]
             end = start + len(shown)
             next_cursor = encode_cursor(scope, str(end)) if end < len(samples) else None
             cues = []
@@ -425,14 +463,15 @@ class Sending:
             mismatch = duration_mismatch_message(source, target)
             return SendPreview(revision=revision, review_confirmation=confirmation,
                                source=source, source_parts=source_parts, target=target,
-                               selected_count=len(items),
+                               selected_count=len(selected),
                                outside_count=len(outside), unsupported_count=preflight["unsupported_effect"],
                                live_target=live_target, duration_mismatch_message=mismatch,
                                duplicate_count=preflight["duplicate_live_delivery"],
                                unstable_count=preflight["unstable_source"],
+                               level_skip_count=len(level_skips), primary_only_extra_skip_count=extra_skips,
                                uploader_skip_count=uploader_skip, uploader_owner_unknown=bool(uploader_count and not owner_id),
                                preload_uses_saved_time=uses_saved_time,
-                               secondary_account_id=secondary_id, secondary_level=level,
+                               primary_level=primary_level, secondary_account_id=secondary_id, secondary_level=level,
                                items=shown, next_cursor=next_cursor, cues=cues)
 
     @staticmethod
@@ -484,18 +523,21 @@ class Sending:
         secondary = None if confirmation.primary_only else self._secondary(repository, actor.id)
         secondary_id = secondary.account_id if secondary else None
         level = secondary.level if secondary else None
-        if (confirmation.explicit_secondary
-                and (confirmation.secondary_account_id, confirmation.secondary_level) != (secondary_id, level)):
-            raise WorkbenchError(409, "send_accounts_changed", "次账号或等级已更新，请重新确认投递预览")
+        if (("primary_level" in confirmation.model_fields_set and confirmation.primary_level != account.level)
+                or (confirmation.explicit_secondary
+                    and (confirmation.secondary_account_id, confirmation.secondary_level) != (secondary_id, level))):
+            raise WorkbenchError(409, "send_accounts_changed", "发送账号或等级已更新，请重新确认投递预览")
         keys = repository.live_send_keys(project_id, target.cid)
         batch = SendBatch(id=task_id, run_id=run.id, review_revision=revision, target=target,
                           account_id=account.account_id, secondary_account_id=secondary_id)
         deliveries = []
-        for position, frozen in enumerate(assign_accounts(selected, keys, level or 0, skip_uploader=skip_uploader), 1):
-            error = uploader_delivery_error(frozen, batch) or delivery_preflight_error(frozen, keys)
-            status = "skipped" if error in {"duplicate_live_delivery", "send_uploader_not_owner"} else "failed" if error else "pending"
-            if error == "send_uploader_not_owner":
-                frozen = frozen.model_copy(update={"account_role": None})
+        levels: dict[BilibiliAccountRole, int | None] = {"primary": account.level}
+        if secondary:
+            levels["secondary"] = level
+        assigned = assign_accounts(selected, keys, levels,
+                                   uploader_error="send_uploader_not_owner" if skip_uploader else None)
+        for position, (frozen, error) in enumerate(assigned, 1):
+            status = "skipped" if error in SKIPPED_ERRORS else "failed" if error else "pending"
             deliveries.append(Delivery(id=f"{position:012d}", item=frozen, status=status, error_code=error))
         return batch, deliveries
 
@@ -638,22 +680,31 @@ class Sending:
         if not pending:
             return advance(repository, record, checkpoint=checkpoint)
         confirmed = repository.live_send_keys(task.project_id, batch.target.cid)
-        for row, item in zip(pending, assign_accounts([row.item for row in pending], confirmed, secondary.level or 0)):
-            if row.item.account_role == item.account_role:
-                continue
-            self._reassign_pending(repository, task.id, row, item)
+        assigned = assign_accounts([normalize_send_effects(row.item) for row in pending], confirmed,
+                                   {"primary": primary.level, "secondary": secondary.level},
+                                   uploader_error=uploader_account_error(batch))
+        skipped = 0
+        for row, (item, error) in zip(pending, assigned, strict=True):
+            if error == LEVEL_SKIP:
+                self._skip_for_level(repository, task.id, row)
+                skipped += 1
+                if checkpoint.publication_first_delivery_id == row.id:
+                    checkpoint = self._next_publication_candidate(checkpoint)
+            elif error is None and row.item != item:
+                self._reassign_pending(repository, task.id, row, item)
+        progress = delivery_progress(task.progress, done=skipped, skipped=skipped)
         batch = batch.model_copy(update={"secondary_account_id": secondary.account_id})
         repository.save_send_batch(batch)
         states, _ = self._account_schedule(repository, batch, {}, self.clock(),
                                            primary_only=False, publication=checkpoint)
         checkpoint = checkpoint.model_copy(update={"primary_only": False, "accounts": states})
         if task.state == "paused":
-            return advance(repository, record, checkpoint=checkpoint)
+            return advance(repository, record, checkpoint=checkpoint, progress=progress)
         if task.state == "queued":
-            return advance(repository, record, checkpoint=checkpoint, next_attempt_at=None)
+            return advance(repository, record, checkpoint=checkpoint, next_attempt_at=None, progress=progress)
         # Let the worker claim the task again with its new account schedule.
         record.task = task.model_copy(update={"checkpoint": checkpoint})
-        return self._advance_schedule(repository, record, batch, states, task.progress, ready_state="queued")
+        return self._advance_schedule(repository, record, batch, states, progress, ready_state="queued")
 
     def needs_primary_fallback(self, repository: Repository, record: TaskRecord) -> bool:
         checkpoint = record.task.checkpoint
@@ -663,24 +714,56 @@ class Sending:
         secondary_id = repository.send_batch(record.task.id).secondary_account_id
         if secondary_id is None:
             return False
+        return self._batch_secondary(repository, record.created_by, secondary_id) is None
+
+    def _batch_secondary(
+        self, repository: Repository, owner_id: str, secondary_id: str,
+    ) -> BilibiliAccount | None:
         try:
-            secondary = self._secondary(repository, record.created_by)
+            secondary = self._secondary(repository, owner_id)
         except WorkbenchError as exc:
             if exc.info.code != "credential_store_unavailable":
                 raise
-            return True
-        return secondary is None or secondary.account_id != secondary_id
+            return None
+        return secondary if secondary and secondary.account_id == secondary_id else None
+
+    def _batch_levels(
+        self, repository: Repository, record: TaskRecord, batch: SendBatch,
+    ) -> dict[BilibiliAccountRole, int | None]:
+        levels: dict[BilibiliAccountRole, int | None] = {}
+        primary = repository.bilibili_account(record.created_by)
+        if primary and primary.account_id == batch.account_id:
+            levels["primary"] = primary.level
+        if batch.secondary_account_id and not record.task.checkpoint.primary_only:
+            secondary = self._batch_secondary(repository, record.created_by, batch.secondary_account_id)
+            if secondary:
+                levels["secondary"] = secondary.level
+        return levels
+
+    @staticmethod
+    def _skip_for_level(repository: Repository, task_id: str, row: Delivery) -> None:
+        Sending._replace_delivery_item(repository, task_id, row, row.item.model_copy(update={"account_role": None}))
+        row.status = "skipped"
+        row.error_code = LEVEL_SKIP
+        row.bilibili_error = None
+        row.clear_resend()
+        repository.save_delivery(task_id, row)
 
     @staticmethod
     def _reassign_pending(repository: Repository, task_id: str, row: Delivery, item: SendItem) -> None:
         assert row.status == "pending"
-        # Older attempts may rely on the original delivery role.
-        for attempt in row.attempts:
-            if attempt.account_role is None:
-                attempt.account_role = row.item.account_role or "primary"
-                repository.save_attempt(task_id, row.id, attempt)
-        row.item = item
+        Sending._replace_delivery_item(repository, task_id, row, item)
         repository.save_delivery(task_id, row)
+
+    @staticmethod
+    def _replace_delivery_item(repository: Repository, task_id: str, row: Delivery, item: SendItem) -> None:
+        if row.item.account_role != item.account_role:
+            # Older attempts may rely on the original delivery role.
+            for attempt in row.attempts:
+                if attempt.account_role is None:
+                    attempt.account_role = row.item.account_role or "primary"
+                    repository.save_attempt(task_id, row.id, attempt)
+        row.item = item
 
     def idle_dual_role(self, repository: Repository, record: TaskRecord,
                        batch: SendBatch) -> BilibiliAccountRole | None:
@@ -699,8 +782,8 @@ class Sending:
     def pending_share(self, repository: Repository, record: TaskRecord, batch: SendBatch,
                       idle: BilibiliAccountRole) -> list[Delivery]:
         task = record.task
-        account = repository.bilibili_account(record.created_by, idle)
-        if account is None or account.account_id != batch.accounts()[idle] or not account.level:
+        levels = self._batch_levels(repository, record, batch)
+        if idle not in levels:
             return []
         shared_wait = repository.shared_send_cooldown(batch.target.cid)
         if shared_wait is not None and shared_wait.deadline > self.clock():
@@ -711,11 +794,17 @@ class Sending:
         in_flight = self._in_flight(repository, task.id)
         confirmed = repository.live_send_keys(task.project_id, batch.target.cid)
         pending = [row for row in repository.deliveries(task.id, "pending", "", task.progress.total, role=donor)
-                   if delivery_preflight_error(row.item, confirmed) is None]
+                   if delivery_preflight_error(row.item, confirmed) is None
+                   and uploader_delivery_error(row.item, batch) is None]
         active_keys = {row.item.stable_key for row in in_flight.values()}
-        eligible = [row for row in pending
-                    if row.item.stable_key not in active_keys and can_share_item(row.item, account.level)]
-        if len(pending) == 1 and not in_flight and eligible:
+        forced, flexible = [], []
+        donor_count = 0
+        for row in pending:
+            donor_eligible = donor in levels and can_send_item(row.item, donor, levels[donor])
+            donor_count += int(donor_eligible)
+            if row.item.stable_key not in active_keys and can_send_item(row.item, idle, levels[idle]):
+                (flexible if donor_eligible else forced).append(row)
+        if donor_count == 1 and not in_flight and not forced and flexible:
             # Transfer the last item only when it can go sooner, so two idle accounts cannot swap it back.
             now = self.clock()
             waits = {role: repository.live_cooldown(uid) for role, uid in batch.accounts().items()}
@@ -723,8 +812,8 @@ class Sending:
             if ready_at[idle] >= ready_at[donor]:
                 return []
         # Give the idle account the extra item when the remaining counts cannot be equal.
-        quota = (len(pending) + len(in_flight) + 1) // 2
-        return eligible[:quota]
+        quota = (donor_count + len(forced) + len(in_flight) + 1) // 2
+        return forced + flexible[:max(0, quota - len(forced))]
 
     def share_pending(self, repository: Repository, record: TaskRecord, batch: SendBatch,
                       idle: BilibiliAccountRole) -> bool:
@@ -776,7 +865,8 @@ class Sending:
             checkpoint = task.checkpoint
             assert isinstance(checkpoint, SendCheckpoint)
         batch = repository.send_batch(task.id)
-        if self.needs_primary_fallback(repository, record):
+        levels = self._batch_levels(repository, record, batch)
+        if batch.secondary_account_id and not checkpoint.primary_only and "secondary" not in levels:
             checkpoint = checkpoint.model_copy(update={"primary_only": True})
             task = advance(repository, record, checkpoint=checkpoint)
         accounts = batch.accounts()
@@ -793,6 +883,7 @@ class Sending:
                 if other is not None and other.task.project_id == task.project_id:
                     active_keys.add(work.item.stable_key)
         progress = task.progress
+        allocation_changed = False
         now = self.clock()
         while True:
             states, pending = self._account_schedule(
@@ -805,19 +896,47 @@ class Sending:
             if only_role is not None:
                 pending = {role: row for role, row in pending.items() if role == only_role}
             blocked = None
+            reassigned = False
             for role, row in pending.items():
                 row.item = normalize_send_effects(row.item)
                 reason = delivery_preflight_error(row.item, set())
                 if repository.has_live_send_key(task.project_id, batch.target.cid, row.item.stable_key):
                     reason = "duplicate_live_delivery"
+                if reason is None and row.item.checkbox_type and batch.target.owner_id is not None:
+                    reason = uploader_account_error(batch)
+                if reason is None and role in levels and not can_send_item(row.item, role, levels[role]):
+                    replacements = eligible_roles(row.item, levels)
+                    if replacements and row.item.checkbox_type and uploader_account_error(batch):
+                        replacements = []
+                    if replacements:
+                        self._reassign_pending(repository, task.id, row,
+                                               row.item.model_copy(update={"account_role": replacements[0]}))
+                        reassigned = True
+                    else:
+                        reason = LEVEL_SKIP
+                    if not allocation_changed:
+                        checkpoint = checkpoint.model_copy(update={"share_count": checkpoint.share_count + 1})
+                        record.task = task.model_copy(update={"checkpoint": checkpoint})
+                        allocation_changed = True
+                    if reassigned:
+                        break
                 if reason is None and retry_budget(row, accounts[role]).exhausted:
                     reason = RATE_LIMIT.code
                 if reason:
                     blocked = row
                     break
+            if reassigned:
+                continue
             if blocked is not None:
-                duplicate = reason == "duplicate_live_delivery"
-                blocked.status = "skipped" if duplicate else "failed"
+                if reason == LEVEL_SKIP:
+                    self._skip_for_level(repository, task.id, blocked)
+                    if checkpoint.publication_first_delivery_id == blocked.id:
+                        checkpoint = self._next_publication_candidate(checkpoint)
+                        record.task = task.model_copy(update={"checkpoint": checkpoint})
+                    progress = delivery_progress(progress, done=1, skipped=1)
+                    continue
+                skipped = reason in SKIPPED_ERRORS
+                blocked.status = "skipped" if skipped else "failed"
                 blocked.error_code = reason
                 if reason != RATE_LIMIT.code:
                     blocked.bilibili_error = None
@@ -826,15 +945,15 @@ class Sending:
                     task = record.task = task.model_copy(update={"checkpoint": checkpoint})
                 blocked.clear_resend()
                 repository.save_delivery(task.id, blocked)
-                progress = delivery_progress(progress, done=1, skipped=int(duplicate), failed=int(not duplicate))
+                progress = delivery_progress(progress, done=1, skipped=int(skipped), failed=int(not skipped))
                 continue
             ready = [(role, row) for role, row in pending.items() if states[role].state == "ready"
                      and accounts[role] not in active_accounts and row.item.stable_key not in active_keys]
             if not ready:
                 if only_role is not None:
-                    if progress != task.progress:
+                    if allocation_changed or progress != task.progress:
                         advance(repository, record, progress=progress)
-                elif (progress != task.progress or (batch.secondary_account_id and states != checkpoint.accounts)
+                elif (allocation_changed or progress != task.progress or (batch.secondary_account_id and states != checkpoint.accounts)
                       or (not in_flight and not any(state.state == "ready" for state in states.values()))):
                     self._advance_schedule(repository, record, batch, states, progress)
                 return None
@@ -973,6 +1092,10 @@ class Sending:
             "publication_first_pending": False, "publication_first_delivery_id": None,
             "publication_first_needs_review": False, "publication_retry_at": None,
         })
+
+    @staticmethod
+    def _next_publication_candidate(checkpoint: SendCheckpoint) -> SendCheckpoint:
+        return checkpoint.model_copy(update={"publication_first_delivery_id": None, "publication_retry_at": None})
 
     @staticmethod
     def _publication_review_checkpoint(checkpoint: SendCheckpoint, delivery_id: str) -> SendCheckpoint:
@@ -1459,10 +1582,11 @@ class Sending:
             missing = set(track or ()) - {row.id for row in rows}
             tracked = repository.deliveries_by_id(task_id, missing) if missing else []
             batch = repository.send_batch(task_id)
-            return DeliveryPage(items=[delivery_view(row, batch) for row in rows], next_cursor=next_cursor,
+            levels = self._batch_levels(repository, record, batch)
+            return DeliveryPage(items=[delivery_view(row, batch, levels) for row in rows], next_cursor=next_cursor,
                                 batch=batch, task_version=record.task.version,
                                 total_count=total_count,
-                                tracked_items=[delivery_view(row, batch) for row in tracked])
+                                tracked_items=[delivery_view(row, batch, levels) for row in tracked])
 
     def change_delivery(
         self, actor: Principal, task_id: str, delivery_id: str, command: TaskControl, *, resend: bool,
@@ -1498,8 +1622,15 @@ class Sending:
             raise WorkbenchError(409, "delivery_resend_unavailable", "当前条目无法重新发送")
         if task.progress.unknown:
             raise WorkbenchError(409, "delivery_unknown", "请先核对未知投递")
-        if uploader_delivery_error(delivery.item, batch) is not None or resend_preflight_error(delivery) is not None:
+        item = normalize_send_effects(delivery.item)
+        if uploader_delivery_error(item, batch) is not None or resend_preflight_error(delivery, item) is not None:
             raise WorkbenchError(409, "delivery_resend_unavailable", "该弹幕未通过发送前检查，请查看详细信息")
+        levels = self._batch_levels(repository, record, batch)
+        if not levels:
+            raise WorkbenchError(409, "bilibili_account_changed", BLOCKED_MESSAGES["bilibili_account_changed"])
+        roles = eligible_roles(item, levels)
+        if not roles:
+            raise WorkbenchError(409, "delivery_resend_unavailable", "账号等级不足，无法重新发送该弹幕")
         plan = None
         if may_reattach_publication(repository, task):
             if (repository.has_project_send_in_queue(task.project_id)
@@ -1513,12 +1644,13 @@ class Sending:
                     raise WorkbenchError(409, "bilibili_account_changed", "请切回确认原批次时使用的主账号")
         if origin == "failed":
             self._record_failed_retry(repository, task_id, delivery, actor)
+        role = item.account_role if item.account_role in roles else roles[0]
+        self._replace_delivery_item(repository, task_id, delivery, item.model_copy(update={"account_role": role}))
         delivery.status = "pending"
         delivery.resending = True
         delivery.resend_priority = repository.has_later_send_attempt(task_id, delivery.id)
         if delivery.resend_priority:
             delivery.resend_wait_for = tuple(row.id for row in self._in_flight(repository, task_id).values())
-        delivery.item = normalize_send_effects(delivery.item)
         delivery.error_code = None
         delivery.bilibili_error = None
         repository.save_delivery(task_id, delivery)

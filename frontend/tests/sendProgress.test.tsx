@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import type { Task } from "../src/api/workbench";
 import { QuestionProvider } from "../src/components/QuestionDialog";
 import { SendProgress } from "../src/features/SendProgress";
-import { SendAttributes } from "../src/features/SendPreview";
+import { SendAttributes, SendPreviewRow, SendPreviewWarnings } from "../src/features/SendPreview";
 
 vi.mock("../src/features/DeliveryPanel", () => ({
   DeliveryPanel: ({ dual }: { dual: boolean }) => <div data-dual={dual} />,
@@ -163,4 +163,26 @@ it("formats negative send offsets as signed media time without a unit suffix", (
   }} />);
   expect(markup).toContain("-00:00.150");
   expect(markup).not.toContain("毫秒");
+});
+
+it("marks only the preview rows skipped due to account level", () => {
+  const item = {
+    item_id: "id:103", time_ms: 1000, text: "合成弹幕", font_size: 25, color_rgb: 0xFFFFFF, mode: 5,
+    checkbox_type: 0,
+  } as const;
+  const render = (level_skip: boolean) => renderToStaticMarkup(
+    <SendPreviewRow item={{ ...item, effect_differences: [], level_skip }} />,
+  );
+  expect(render(true)).toContain('<p class="text-warning">账号等级不足，将跳过该弹幕</p>');
+  expect(render(false)).not.toContain("账号等级不足");
+});
+
+it("renders account level, ownership and publication warnings as separate rows", () => {
+  const markup = renderToStaticMarkup(<SendPreviewWarnings preview={{
+    level_skip_count: 1, uploader_skip_count: 1, preload_uses_saved_time: true,
+  }} />);
+  expect(markup.match(/<p role="status" class="font-semibold text-warning">/g)).toHaveLength(3);
+  expect(markup).toContain("账号等级不足，部分弹幕无法发送</p>");
+  expect(markup).toContain("UP主弹幕不会被发送。</p>");
+  expect(markup).toContain("软件无法自动感知稿件改期。</p>");
 });

@@ -277,6 +277,10 @@ export function ProjectWorkflow({
   const stageActive = activeTasks.some(Boolean);
   const currentAnalysis = inputs?.workflow?.analysis_id ? tasks[inputs.workflow.analysis_id] : undefined;
   const review = inputs?.workflow?.review;
+  const sendInQueue = inputs?.send_in_queue ?? false;
+  const replacement = reconfirmation?.workflow.review?.token === review?.token ? reconfirmation?.task : undefined;
+  const canPreviewPending = !!review && !sendInQueue;
+  const canShowPreview = canPreviewPending || !!replacement;
   const currentAnalysisReviewable = !!currentAnalysis && analysisReviewable(currentAnalysis.state);
   const canReview = !!latestReviewRun || currentAnalysisReviewable;
   const latestDeliveryStep = ordered.find((task) => task.kind === "send" ||
@@ -357,7 +361,8 @@ export function ProjectWorkflow({
   const initialStage = sentAfterAnalysis || review ? 3 : reviewCurrent ? 2 : available[1] ? 1 : 0;
   const visible = stage !== undefined && available[stage] ? stage : initialStage;
   const returnedSendId = sends[0]?.checkpoint.publication === "returned" ? sends[0].id : undefined;
-  const showPreview = !!review && (sendPane === "preview" || (!sendPane && (!sentAfterAnalysis || !!returnedSendId)));
+  const showPreview = canShowPreview &&
+    (sendPane === "preview" || (!sendPane && (!sentAfterAnalysis || !!returnedSendId)));
   const selectedSend = showPreview ? undefined : tasks[sendPane ?? ""] ?? sends[0];
 
   const inputsLoaded = inputs !== undefined;
@@ -367,8 +372,6 @@ export function ProjectWorkflow({
     showReconfirmation(openReconfirmation);
     onReconfirmationOpened?.(openReconfirmation);
   }, [inputsLoaded, openReconfirmation, onReconfirmationOpened]);
-
-  const replacement = reconfirmation?.workflow.review?.token === review?.token ? reconfirmation?.task : undefined;
 
   useLayoutEffect(() => {
     visibleSend.current = visible === 3 && inputsLoaded ? selectedSend : undefined;
@@ -436,13 +439,14 @@ export function ProjectWorkflow({
             onInputsChanged={readInputs} onWorkflow={updateWorkflow} onUnauthorized={onUnauthorized} />
         </div>}
         {visible === 2 && <ReviewPanel key={reviewRefresh} projectId={id} preferredRunId={reviewRun ?? review?.run_id}
-          csrf={csrf} onUnauthorized={onUnauthorized} onPreview={openPreview} />}
+          csrf={csrf} sendInQueue={sendInQueue} onUnauthorized={onUnauthorized} onPreview={openPreview} />}
       {visible === 3 && <div className={`flex h-full flex-col gap-3 ${selectedSend ? "min-h-[22rem]" : ""}`}>
           {sends.length > 0 && <div className="flex shrink-0 flex-wrap items-center gap-2">
             <label className="flex items-center gap-2 text-sm">发送记录
               <select className="min-w-0 rounded-md border border-line-strong bg-panel px-2 py-1"
                 value={selectedSend?.id ?? "preview"} onChange={(event) => setSendPane(event.currentTarget.value)}>
-                {review && <option value="preview">预览待发送弹幕</option>}
+                {canPreviewPending && <option value="preview">预览待发送弹幕</option>}
+                {sendInQueue && replacement && <option value="preview">重新确认投递</option>}
                 {sends.map((task, index) => <option key={task.id} value={task.id}>
                   {index === 0 ? "最近一次发送" : `倒数第 ${index + 1} 次发送`}
                 </option>)}
@@ -457,9 +461,9 @@ export function ProjectWorkflow({
             onTaskMissing={removeTask}
             onControl={onSendControl} onPublicationChange={onPublicationChange}
             onUnauthorized={onUnauthorized} onReconfirm={reconfirm} />
-            : review && <SendPreview key={`${review.run_id}:${review.revision}:${review.token}:${bilibiliVersion}:${inputs.send_in_queue}:${previewPlanKey}`}
+            : canShowPreview && review && <SendPreview key={`${review.run_id}:${review.revision}:${review.token}:${bilibiliVersion}:${sendInQueue}:${previewPlanKey}`}
               projectId={id} runId={review.run_id} revision={review.revision} reviewConfirmation={review.token} csrf={csrf}
-              sendInQueue={inputs.send_in_queue && !replacement}
+              sendInQueue={sendInQueue && !replacement}
               replaces={replacement}
               onReplacementConflict={() => {
                 setReconfirmation(undefined);

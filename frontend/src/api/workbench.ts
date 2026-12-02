@@ -438,6 +438,7 @@ export const resetReview = (projectId: string, runId: string, expectedRevision: 
 
 export type SendConfirmation = {
   target_cid: string; account_id: string; secondary_account_id?: string | null; secondary_level?: number | null;
+  primary_level?: number | null;
   primary_only?: boolean;
   skip_uploader_comments?: boolean;
   allow_saved_publication_time?: boolean;
@@ -512,13 +513,16 @@ export type SendItem = {
   account_role?: BilibiliAccountRole | null;
   effect_differences: ("unsupported_mode" | "unsupported_color" | "unsupported_font_size")[];
 };
-export type SendPreview = Page<SendItem> & {
+export type SendPreviewItem = SendItem & { level_skip: boolean };
+export type SendPreview = Page<SendPreviewItem> & {
   review_confirmation: string | null;
   revision: number; selected_count: number; outside_count: number; unsupported_count: number;
   source: SourcePart; source_parts?: SourcePart[]; target: VideoPart; cues: ReviewCue[];
   mode: "live"; live_target: boolean; duplicate_count: number; unstable_count: number;
   duration_mismatch_message: string | null;
   secondary_account_id: string | null; secondary_level: number | null;
+  primary_level: number | null;
+  level_skip_count: number; primary_only_extra_skip_count: number;
   uploader_skip_count: number; uploader_owner_unknown: boolean; preload_uses_saved_time: boolean;
 };
 export type DeliveryStatus = "pending" | "in_flight" | "confirmed" | "failed" | "skipped" | "unknown" | "withdrawn";

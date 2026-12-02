@@ -600,7 +600,7 @@ def test_explicit_live_confirmation_effects_and_cross_snapshot_deduplication(tmp
 
 
 @pytest.mark.parametrize(("level", "secondary_ids"), [
-    (0, []), (1, ["id:2", "id:6"]), (2, ["id:2", "id:3", "id:5"]), (3, ["id:2", "id:4", "id:6"]),
+    (0, []), (1, ["id:2", "id:6"]), (2, ["id:2", "id:3", "id:5"]), (3, ["id:1", "id:3", "id:5"]),
 ])
 def test_assign_accounts(level, secondary_ids):
     base = SendItem(item_id="id:0", text="合成条目", time_ms=0, color_rgb=0xFFFFFF, font_size=25, mode=1)
@@ -608,10 +608,157 @@ def test_assign_accounts(level, secondary_ids):
         {"checkbox_type": 4}, {"mode": 5}, {}, {"color_rgb": 123}, {"mode": 4},
         {"color_rgb": 456}, {}, {"mode": 6, "effect_differences": ("unsupported_mode",)}, {},
     ])]
-    assigned = assign_accounts(items, {"id:8"}, level)
+    assigned = [item for item, _ in assign_accounts(items, {"id:8"}, {"primary": None, "secondary": level})]
     assert [row.item_id for row in assigned if row.account_role == "secondary"] == secondary_ids
     assert assigned[0].account_role == "primary"
     assert [row.item_id for row in assigned if row.account_role is None] == ["id:7", "id:8"]
+
+
+@pytest.mark.parametrize(("primary", "secondary", "expected"), [
+    (0, 1, [None, "secondary", None, None]),
+    (1, 2, [None, "primary", "secondary", None]),
+    (2, 1, [None, "secondary", "primary", None]),
+    (2, 2, [None, "primary", "secondary", None]),
+    (2, 3, [None, "primary", "primary", "secondary"]),
+    (3, 2, ["primary", "secondary", "secondary", "primary"]),
+    (None, 0, ["primary", "primary", "primary", "primary"]),
+    (0, 0, [None, None, None, None]),
+])
+def test_assign_accounts_checks_both_levels(primary, secondary, expected):
+    base = SendItem(item_id="id:0", text="合成条目", time_ms=0, color_rgb=0xFFFFFF, font_size=25, mode=1)
+    items = [base.model_copy(update={"item_id": f"id:{index}", **changes}) for index, changes in enumerate([
+        {"checkbox_type": 4, "mode": 5}, {}, {"color_rgb": 123}, {"mode": 5},
+    ])]
+    assigned = assign_accounts(items, set(), {"primary": primary, "secondary": secondary})
+    assert [item.account_role for item, _ in assigned] == expected
+    assert [error for _, error in assigned] == [
+        "insufficient_account_level" if role is None else None for role in expected
+    ]
+
+
+@pytest.mark.parametrize("primary_only", [False, True])
+def test_level_preview_confirmation_and_skipped_ledger(tmp_path, transport, primary_only):
+    gateway, calls = transport
+    with open_client(tmp_path, live_source=FakeSource([sample(0)]), bilibili_transport=gateway,
+                     credential_store=MemoryCredentialStore()) as client:
+        headers = connect_session(client)
+        assert account_settings(client, headers).status_code == 200
+        no_send_delay(client, headers)
+        settings = client.app.state.bilibili_settings
+        settings.save_level(LOCAL_OWNER_ID, "primary", ACCOUNT, 2)
+        save_secondary(client, 3)
+        enable_dual(client, headers)
+        project, run = make_run(client, headers)
+        review = f"{API}/projects/{project}/review"
+        page = get_review(client, review, run)
+        ordinary = next(item for item in page["items"] if item["checkbox_type"] == 0)
+        selected = patch_review(client, review, run, page["revision"], [ordinary["item_id"]], True, headers)
+        revision = selected.json()["revision"]
+        params = {"run_id": run, "limit": 1}
+        url = f"{API}/projects/{project}/send-preview"
+        preview = client.get(url, params=params).json()
+        assert preview["primary_level"] == 2
+        assert preview["level_skip_count"] == 1 and preview["primary_only_extra_skip_count"] == 1
+        [notice] = preview["items"]
+        assert notice["checkbox_type"] == 4 and notice["level_skip"] and notice["account_role"] is None
+        cursor = preview["next_cursor"]
+        [top] = client.get(url, params=params | {"cursor": cursor}).json()["items"]
+        assert not top["level_skip"] and top["account_role"] == "secondary"
+        confirmation = CONFIRM["confirmation"] | {
+            "primary_level": 2, "primary_only": primary_only,
+            "secondary_account_id": None if primary_only else SECONDARY,
+            "secondary_level": None if primary_only else 3,
+        }
+        settings.save_level(LOCAL_OWNER_ID, "primary", ACCOUNT, 3)
+        assert client.get(url, params=params | {"cursor": cursor}).status_code == 400
+        stale = submit(client, headers, project, run, revision, confirmation=confirmation)
+        assert stale.status_code == 409 and stale.json()["error"]["code"] == "send_accounts_changed"
+        settings.save_level(LOCAL_OWNER_ID, "primary", ACCOUNT, 2)
+        accepted = submit(client, headers, project, run, revision, confirmation=confirmation)
+        assert accepted.status_code == 202, accepted.text
+        task_id = accepted.json()["id"]
+        task = wait_task(client, task_id, "succeeded")
+        assert task["progress"]["done"] == 2 and task["progress"]["failed"] == 0
+        skipped = deliveries(client, task_id, status="skipped")["items"]
+        assert task["progress"]["skipped"] == len(skipped) == (2 if primary_only else 1)
+        assert all(row["error_code"] == "insufficient_account_level" and not row["attempts"] for row in skipped)
+        assert [call["msg"] for call in calls] == ([] if primary_only else [[ordinary["text"]]])
+        [up] = [row for row in skipped if row["item"]["checkbox_type"] == 4]
+        resend_url = f"{API}/tasks/{task_id}/deliveries/{up['id']}/resend"
+        assert not up["can_resend"]
+        assert client.post(resend_url, headers=headers, json={"expected_version": task["version"]}).status_code == 409
+        settings.save_level(LOCAL_OWNER_ID, "primary", ACCOUNT, 3)
+        replay = submit(client, headers, project, run, revision, confirmation=confirmation)
+        assert replay.status_code == 202 and replay.json()["id"] == task_id
+        assert deliveries(client, task_id, status="skipped")["items"][0]["can_resend"]
+        resent = client.post(resend_url, headers=headers, json={"expected_version": task["version"]})
+        assert resent.status_code == 202, resent.text
+        wait_task(client, task_id, "succeeded")
+        assert calls[-1]["checkbox_type"] == ["4"]
+
+
+@pytest.mark.parametrize("mode", ["dual", "automatic-fallback", "manual-fallback", "restart"])
+def test_level_changes_recheck_pending_roles_before_any_request(tmp_path, transport, live_clock, mode):
+    rows = [sample(0), sample(1, mode=1, color=0xFFFFFF)]
+    calls = []
+
+    class Sender:
+        async def send(self, work):
+            calls.append((work.item.text, work.account_role))
+            return SendResult(outcome="confirmed", receipt=str(76000 + len(calls)))
+
+    options = dict(live_source=FakeSource(rows), bilibili_transport=transport[0],
+                   credential_store=MemoryCredentialStore(), live_sender=Sender())
+    with open_client(tmp_path, **options) as client:
+        headers = connect_session(client)
+        assert account_settings(client, headers).status_code == 200
+        no_send_delay(client, headers)
+        settings = client.app.state.bilibili_settings
+        settings.save_level(LOCAL_OWNER_ID, "primary", ACCOUNT, 3)
+        save_secondary(client, 3)
+        enable_dual(client, headers)
+        project, run = make_run(client, headers)
+        revision = choose(client, headers, project, run, [(0, True), (1, True)])
+        with client.app.state.tasks.database(write=True) as repository:
+            for uid in (ACCOUNT, SECONDARY):
+                repository.save_live_cooldown(uid, LiveSendCooldown(live_clock.now + timedelta(seconds=30)))
+        task_id = submit(client, headers, project, run, revision, **CONFIRM).json()["id"]
+        wait_for_live_cooldown(client, task_id, live_clock.now)
+        assert not calls
+        settings.save_level(LOCAL_OWNER_ID, "primary", ACCOUNT, 2)
+        if mode == "automatic-fallback":
+            assert client.put(f"{API}/settings", headers=headers, json={
+                "sending": {"dual_account_enabled": False},
+            }).status_code == 200
+        elif mode == "manual-fallback":
+            assert client.post(f"{API}/tasks/{task_id}/send-primary-only", headers=headers).status_code == 202
+        elif mode == "restart":
+            save_secondary(client, 2)
+        if mode != "restart":
+            live_clock.advance(30)
+            task = wait_task(client, task_id, "succeeded")
+            if mode == "dual":
+                assert len(calls) == 2 and {text for text, _ in calls} == {row.text for row in rows}
+                assert dict(calls)[rows[0].text] == "secondary"
+                assert task["progress"]["skipped"] == 0
+            else:
+                assert calls == [(rows[1].text, "primary")]
+                assert task["progress"]["skipped"] == 1
+                [skipped] = deliveries(client, task_id, status="skipped")["items"]
+                assert skipped["error_code"] == "insufficient_account_level" and not skipped["attempts"]
+
+    if mode == "restart":
+        with open_client(tmp_path, **options) as client:
+            headers = connect_session(client)
+            task = client.get(f"{API}/tasks/{task_id}").json()
+            if task["state"] == "paused":
+                assert control(client, headers, task, "resume").status_code == 202
+            live_clock.advance(30)
+            task = wait_task(client, task_id, "succeeded")
+            assert calls == [(rows[1].text, "secondary")]
+            assert task["progress"]["skipped"] == 1 and task["progress"]["failed"] == 0
+            [skipped] = deliveries(client, task_id, status="skipped")["items"]
+            assert skipped["error_code"] == "insufficient_account_level" and not skipped["attempts"]
 
 
 @pytest.mark.parametrize("fallback", ["disable", "logout", "primary-logout", None])
