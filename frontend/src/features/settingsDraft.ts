@@ -1,5 +1,5 @@
 import {
-  ChatGPTEffort, ChatGPTModel, DEEPSEEK_ENDPOINT, DEEPSEEK_MODEL, ReasoningEffort,
+  ChatGPTEffort, ChatGPTModel, DEEPSEEK_ENDPOINT, DEEPSEEK_MODEL, GoogleModel, GoogleThinking, ReasoningEffort,
   SendTiming, SettingsUpdate, SettingsView,
 } from "../api/workbench";
 
@@ -19,10 +19,11 @@ export function repostNoticeLength(text: string) {
 
 export type SettingsDraft = {
   llm: {
-    provider: "deepseek" | "openai_compatible" | "chatgpt_subscription";
+    provider: "deepseek" | "openai_compatible" | "chatgpt_subscription" | "google_ai_studio";
     compatible: { baseUrl: string | null; model: string } | null;
     thinking: boolean; effort: ReasoningEffort; requirements: string; key: string; removeKey: boolean;
     chatGPT: { accountId: string | null; model: string; effort: ChatGPTEffort | null };
+    google: { model: string; effort: GoogleThinking | null; models: GoogleModel[] | null };
   };
   review: SettingsView["review"];
   sending: {
@@ -39,7 +40,7 @@ export function deepSeekEndpoint(settings: SettingsView) {
 }
 
 function modelProvider({ llm }: SettingsView): SettingsDraft["llm"]["provider"] {
-  if (llm.provider === "chatgpt_subscription") return llm.provider;
+  if (llm.provider === "chatgpt_subscription" || llm.provider === "google_ai_studio") return llm.provider;
   if (llm.provider === "openai_compatible" &&
       (llm.model !== DEEPSEEK_MODEL ||
         (llm.base_url !== DEEPSEEK_ENDPOINT && llm.base_url !== `${DEEPSEEK_ENDPOINT}/v1`))) {
@@ -53,6 +54,13 @@ export function defaultChatGPTEffort(model: ChatGPTModel, enabled: boolean) {
   if (!enabled && model.efforts.includes("none")) return "none";
   return efforts.find((effort) => effort === model.default_effort) ??
     efforts.find((effort) => effort === "medium") ?? efforts[0] ?? null;
+}
+
+export function withGoogleCatalog(draft: SettingsDraft["llm"]["google"], models: GoogleModel[]) {
+  const selected = models.find((model) => model.id === draft.model);
+  const effort = draft.effort && selected?.efforts.includes(draft.effort)
+    ? draft.effort : selected?.default_effort ?? draft.effort;
+  return { ...draft, models, effort };
 }
 
 export function makeSettingsDraft(settings: SettingsView): SettingsDraft {
@@ -69,6 +77,10 @@ export function makeSettingsDraft(settings: SettingsView): SettingsDraft {
       chatGPT: {
         accountId: settings.llm.chatgpt_account_id ?? null,
         model: chatGPT ? settings.llm.model : "", effort: settings.llm.chatgpt_effort ?? null,
+      },
+      google: {
+        model: provider === "google_ai_studio" ? settings.llm.model : "",
+        effort: settings.llm.google_thinking ?? null, models: null,
       },
     },
     review: { ...settings.review },
@@ -88,11 +100,28 @@ function intervalInSeconds(value: string) {
 export function reviewSettingsDraft(saved: SettingsView, draft: SettingsDraft) {
   const update: SettingsUpdate = {};
   const errors: Partial<Record<SettingsSection, string>> = {};
-  const { provider, compatible, thinking, effort, requirements, key, removeKey, chatGPT } = draft.llm;
+  const { provider, compatible, thinking, effort, requirements, key, removeKey, chatGPT, google } = draft.llm;
   const cleanedKey = key.trim();
   const cleanedRequirements = requirements.trim();
   const savedChatGPT = saved.llm.provider === "chatgpt_subscription";
-  if (provider === "chatgpt_subscription") {
+  if (provider === "google_ai_studio") {
+    const same = saved.llm.provider === provider && google.model === saved.llm.model &&
+      google.effort === (saved.llm.google_thinking ?? null);
+    if (!same || cleanedKey || removeKey || cleanedRequirements !== saved.llm.extra_requirements) {
+      const selected = google.models?.find((model) => model.id === google.model);
+      if (removeKey && !same) {
+        errors.llm = "请先保存当前模型和思考设置，再删除 Google 密钥。";
+      } else if ((!same || cleanedKey) && (!selected || !google.effort || !selected.efforts.includes(google.effort))) {
+        errors.llm = "请获取 Google 模型目录并选择可用的模型。";
+      } else {
+        update.llm = {
+          provider, base_url: null, model: google.model, google_thinking: google.effort,
+          extra_requirements: cleanedRequirements,
+          ...(removeKey ? { remove_api_key: true } : cleanedKey ? { api_key: cleanedKey } : {}),
+        };
+      }
+    }
+  } else if (provider === "chatgpt_subscription") {
     if (!savedChatGPT || chatGPT.accountId !== saved.llm.chatgpt_account_id || chatGPT.model !== saved.llm.model ||
         chatGPT.effort !== (saved.llm.chatgpt_effort ?? null) || cleanedRequirements !== saved.llm.extra_requirements) {
       if (!chatGPT.accountId || !chatGPT.model) {

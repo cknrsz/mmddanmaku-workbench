@@ -1,5 +1,7 @@
 # MMD弹幕迁移工作台
 
+**简体中文** | [English](README.en.md)
+
 一个用于 B 站弹幕搬运、智能筛选与批量投递的本地工具，主要面向东方 MMD 等字幕搬运视频。
 
 如果你想把原视频的弹幕搬运到自己的中文字幕版，但又不想把原来的翻译弹幕一起搬过来，可以使用本工具完成弹幕拉取、LLM 智能分析、人工审核和自动发送。除此之外，还支持双账号发送和预装弹幕（在视频公开后自动开始装填弹幕）。
@@ -8,7 +10,38 @@
 
 1. 在 Windows 11 x64 上，从 [GitHub Releases](https://github.com/cknrsz/mmddanmaku-workbench/releases) 下载 `danmaku-workbench-windows-portable-x64.zip`，完整解压到自己的可写目录。
 2. 双击 `弹幕迁移工作台.exe`，默认浏览器会打开工作台。请把 EXE 和 `_internal` 放在一起。日常使用无需安装 Python、Node.js 或其他依赖。
-3. 点击右上角的登录按钮，使用 B 站客户端扫码登录。在设置里配置用于弹幕分析的大模型。当前支持 DeepSeek V4.1 Flash 和通过 OAuth 登录的 ChatGPT。
+3. 点击右上角的登录按钮，使用 B 站客户端扫码登录。在「设置 → 弹幕 LLM 分析」配置供应商。支持 DeepSeek V4.1 Flash、通过 OAuth 登录的 ChatGPT，以及使用 API 密钥的 Google AI Studio。
+
+选择 Google AI Studio 后，输入 API 密钥并点击「获取模型」，再选择 Gemini 或 Gemma 4 并保存。已保存的密钥会在打开对应设置时自动加载目录。思考选项随模型变化。分析终端会显示 Gemini 返回的思考摘要或 Gemma 4 返回的思考文本。 [获取 Google AI Studio API 密钥](https://aistudio.google.com/apikey)
+
+## 工作流程
+
+```mermaid
+flowchart TD
+    A["原始视频"] --> B["拉取原始弹幕"]
+    B --> Q{"是否进行 LLM 智能分析？"}
+
+    Q -->|是| C["LLM 智能分析"]
+    S["日语和/或中文字幕文件"] --> C
+
+    C --> D["翻译及相关弹幕"]
+    C --> E["非翻译弹幕"]
+    C --> F["不确定的弹幕"]
+
+    D -->|默认排除| G["人工审核与确认"]
+    E -->|默认保留| G
+    F -->|默认排除、高亮并提供判断依据| G
+
+    Q -->|跳过，默认全选| G
+
+    G --> H["自动化弹幕投递队列"]
+    H --> I["带有中文字幕的新视频"]
+
+    style D fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style E fill:#dcfce7,stroke:#16a34a,color:#166534
+    style F fill:#fef3c7,stroke:#d97706,color:#92400e
+    style I fill:#dcfce7,stroke:#16a34a,color:#166534
+```
 
 ## 界面预览
 

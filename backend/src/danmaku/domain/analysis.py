@@ -2,12 +2,13 @@ from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, SecretStr, StringConstraints, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, computed_field, field_validator
 
 from danmaku.domain.chatgpt import ChatGPTEffort
+from danmaku.domain.google_ai import GoogleRequestOptions, GoogleThinking
 from danmaku.domain.workbench import Command, ErrorInfo, ReasoningEffort, TaskState
 
-Provider = Literal["mock", "openai_compatible", "chatgpt_subscription"]
+Provider = Literal["mock", "openai_compatible", "chatgpt_subscription", "google_ai_studio"]
 Strategy = Literal["full", "segmented", "bilingual", "single_subtitle", "skipped"]
 Category = Literal["translation", "other"]
 Operation = Literal["classify"]
@@ -20,6 +21,7 @@ class ModelOptions(BaseModel):
     thinking_enabled: bool = Field(default=True, strict=True)
     reasoning_effort: ReasoningEffort = "high"
     chatgpt_effort: ChatGPTEffort | None = None
+    google_thinking: GoogleThinking | None = None
     extra_requirements: Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)] = ""
 
 
@@ -29,6 +31,7 @@ class ModelConfig(ModelOptions):
     model: str
     version: int
     chatgpt_account_id: str | None = None
+    google_options: GoogleRequestOptions | None = None
 
     @property
     def uses_deepseek_thinking(self) -> bool:
@@ -45,13 +48,8 @@ class ModelConfig(ModelOptions):
 MOCK_CONFIG = ModelConfig(provider="mock", base_url=None, model="synthetic-v1", version=0)
 
 
-class ModelConfigInput(Command, ModelOptions):
-    provider: Provider
-    base_url: Annotated[str, StringConstraints(max_length=500)] | None = None
-    model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-    chatgpt_account_id: Annotated[str, StringConstraints(min_length=1, max_length=32)] | None = None
+class ModelKeyInput(Command):
     api_key: Annotated[SecretStr, Field(min_length=1, max_length=1024, json_schema_extra={"writeOnly": True})] | None = None
-    remove_api_key: bool = Field(default=False, strict=True)
 
     @field_validator("api_key")
     @classmethod
@@ -59,6 +57,14 @@ class ModelConfigInput(Command, ModelOptions):
         if value is not None and any(not 33 <= ord(character) <= 126 for character in value.get_secret_value()):
             raise ValueError("invalid API key")
         return value
+
+
+class ModelConfigInput(ModelKeyInput, ModelOptions):
+    provider: Provider
+    base_url: Annotated[str, StringConstraints(max_length=500)] | None = None
+    model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    chatgpt_account_id: Annotated[str, StringConstraints(min_length=1, max_length=32)] | None = None
+    remove_api_key: bool = Field(default=False, strict=True)
 
     @field_validator("base_url")
     @classmethod
@@ -85,6 +91,7 @@ class ModelConfigInput(Command, ModelOptions):
 class ModelSettings(ModelConfig):
     configured: bool
     deepseek_key_endpoint: str | None = None
+    google_key_configured: bool = False
 
     @computed_field(json_schema_extra={"deprecated": True})
     @property
@@ -132,6 +139,23 @@ class Classification(BaseModel):
 
 class AnalysisOutput(BaseModel):
     classifications: list[Classification] = Field(default_factory=list)
+
+
+class CategoryResponse(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    id: str
+    category: Category
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
+    cue_ids: list[str] = Field(default_factory=list, max_length=60)
+    evidence: Literal["sufficient", "insufficient"]
+    translation_request: bool = False
+    subtitle_or_translation_topic: bool = False
+
+
+class Categories(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    items: list[CategoryResponse]
+
 
 ConsoleStatus = Literal["succeeded", "failed", "cancelled"]
 

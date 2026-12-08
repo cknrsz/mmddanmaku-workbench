@@ -27,6 +27,7 @@ from danmaku.adapters.chatgpt_oauth import Authorization, OAuth
 from danmaku.adapters.chatgpt_responses import ChatGPTResponses
 from danmaku.adapters.chatgpt_storage import WindowsTokenProtection, session_lock
 from danmaku.adapters.credentials import MemoryCredentialStore
+from danmaku.adapters.google_ai import GoogleAI
 from danmaku.adapters.https import HttpsClient
 from danmaku.adapters.instance_lock import data_directory_lock
 from danmaku.adapters.llm import ChatCompletions, SyntheticModel
@@ -93,6 +94,7 @@ def create_app(
     bilibili_transport: httpx.AsyncBaseTransport | None = None,
     bilibili_download_transport: httpx.AsyncBaseTransport | None = None,
     chatgpt_transport: httpx.AsyncBaseTransport | None = None,
+    google_ai_transport: httpx.AsyncBaseTransport | None = None,
     static_dir: Path | None = None,
     poll_interval: float = 0.2,
     connection_probe: ConnectionProbe | None = None,
@@ -134,6 +136,7 @@ def create_app(
             async with (
                 HttpsClient("openai_compatible") as client,
                 HttpsClient("chatgpt", transport=chatgpt_transport) as chatgpt_client,
+                HttpsClient("google_ai_studio", transport=google_ai_transport) as google_client,
                 HttpsClient("bilibili_probe") as probe_client,
                 HttpsClient("bilibili_platform", transport=bilibili_transport, timeout=8) as platform_client,
                 BilibiliSession(bilibili_download_transport) as download_session,
@@ -143,7 +146,8 @@ def create_app(
                     partial(session_lock, root / "chatgpt-session.lock"), Authorization,
                 )
                 app.state.chatgpt = chatgpt
-                app.state.llm_settings = Settings(database, credentials, chatgpt)
+                google_ai = GoogleAI(google_client)
+                app.state.llm_settings = Settings(database, credentials, chatgpt, google_ai)
                 probe = connection_probe
                 if probe is None and live_sender is None and bilibili_transport is None:
                     probe = partial(probe_bilibili, probe_client)
@@ -183,6 +187,7 @@ def create_app(
                 providers = {
                     "mock": SyntheticModel(), "openai_compatible": ChatCompletions(client),
                     "chatgpt_subscription": ChatGPTResponses(chatgpt_client),
+                    "google_ai_studio": google_ai,
                 }
                 providers.update(model_providers or {})
                 analysis = Analyze(database, app.state.llm_settings, providers, tasks)

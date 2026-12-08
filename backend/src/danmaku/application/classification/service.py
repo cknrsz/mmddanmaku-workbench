@@ -4,10 +4,9 @@ import asyncio
 import json
 import logging
 import re
-from typing import Annotated, Literal
 from unicodedata import category as unicode_category
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, ValidationError
+from pydantic import SecretStr, ValidationError
 
 from danmaku.application.classification.console import AnalysisConsoles, ConsoleRun
 from danmaku.application.classification.model import (
@@ -24,7 +23,7 @@ from danmaku.application.tasks.state import require_task
 from danmaku.diagnostics import event
 from danmaku.domain.analysis import (
     ANALYSIS_STOPPED, ANALYSIS_TIMEOUT_SECONDS, AnalysisConsole, AnalysisInput, AnalysisOutput, AnalysisRun,
-    Category, Classification, ConsoleStatus, ModelConfig, ReasoningSummary,
+    Categories, Category, Classification, ConsoleStatus, ModelConfig, ReasoningSummary,
 )
 from danmaku.domain.inputs import Cue
 from danmaku.domain.workbench import AnalysisCheckpoint, ErrorInfo, Page, Principal, Task, TaskRecord, WorkbenchError
@@ -162,6 +161,7 @@ FAILURES = {
     "chatgpt_permission": "ChatGPT 拒绝了订阅请求，请检查账户权限和所在地区",
     "chatgpt_unsupported": "所选 ChatGPT 模型不支持此分析请求",
     "chatgpt_model_unavailable": "所选 ChatGPT 模型已不可用，请保存新模型后发起分析",
+    "google_model_unavailable": "所选 Google AI Studio 模型已不可用，请保存新模型后发起分析",
 }
 
 
@@ -171,22 +171,6 @@ def _model_failure_message(message: str, failure: ModelFailure) -> str:
     if failure.detail:
         message = f"{message}\n{failure.detail}"
     return message
-
-
-class CategoryResponse(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-    id: str
-    category: Category
-    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
-    cue_ids: list[str] = Field(default_factory=list, max_length=60)
-    evidence: Literal["sufficient", "insufficient"]
-    translation_request: bool = False
-    subtitle_or_translation_topic: bool = False
-
-
-class Categories(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-    items: list[CategoryResponse]
 
 
 def _categories(

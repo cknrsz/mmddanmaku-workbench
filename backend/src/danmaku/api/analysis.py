@@ -1,7 +1,8 @@
 from fastapi import APIRouter, Request, Response
 
 from danmaku.api.workbench import Cursor, Limit, ReadSession, WriteSession
-from danmaku.domain.analysis import AnalysisRun, Classification, ModelConfigInput, ModelSettings, ReusableAnalysis
+from danmaku.domain.analysis import AnalysisRun, Classification, ModelConfigInput, ModelKeyInput, ModelSettings, ReusableAnalysis
+from danmaku.domain.google_ai import GoogleCatalog
 from danmaku.domain.workbench import ErrorResponse, Page, ResourceId, Task
 
 router = APIRouter(responses={422: {"model": ErrorResponse}})
@@ -19,11 +20,19 @@ def model_settings(request: Request, response: Response, session: ReadSession) -
 
 
 @router.put("/settings/llm")
-def configure_model(
+async def configure_model(
     request: Request, response: Response, session: WriteSession, command: ModelConfigInput,
 ) -> ModelSettings:
     response.headers["Cache-Control"] = "no-store"
-    return request.app.state.llm_settings.put(session.principal, command)
+    return await request.app.state.llm_settings.put(session.principal, command)
+
+
+@router.post("/settings/llm/google-ai-studio/models")
+async def google_models(
+    request: Request, response: Response, session: WriteSession, command: ModelKeyInput,
+) -> GoogleCatalog:
+    response.headers["Cache-Control"] = "no-store"
+    return await request.app.state.llm_settings.google_catalog(session.principal.id, command.api_key)
 
 
 @router.get("/projects/{project_id}/runs")

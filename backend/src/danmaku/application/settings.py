@@ -1,7 +1,7 @@
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from danmaku.application.classification.settings import Settings
+from danmaku.application.classification.settings import GoogleSave, Settings
 from danmaku.application.credential_changes import credential_changes
 from danmaku.application.ports import UnitOfWork
 from danmaku.application.sending.settings import BilibiliSettings
@@ -24,13 +24,16 @@ class WorkbenchSettings:
                                 sending=repository.sending_settings(actor.id))
 
     async def put(self, actor: Principal, command: SettingsUpdate) -> SettingsView:
+        google = await self.llm.prepare_google(actor.id, command.llm)
         if command.bilibili is None:
-            return await run_in_threadpool(self._put, actor.id, command, None)
+            return await run_in_threadpool(self._put, actor.id, command, None, google)
         async with self.bilibili.login_lock:
             profile = await self.bilibili.profile(command.bilibili)
-            return await run_in_threadpool(self._put, actor.id, command, profile)
+            return await run_in_threadpool(self._put, actor.id, command, profile, google)
 
-    def _put(self, owner_id: str, command: SettingsUpdate, profile: BilibiliProfile | None) -> SettingsView:
+    def _put(
+        self, owner_id: str, command: SettingsUpdate, profile: BilibiliProfile | None, google: GoogleSave | None,
+    ) -> SettingsView:
         with credential_changes() as changes, self.database(write=True) as repository:
             sending = repository.sending_settings(owner_id)
             if command.sending is not None:
@@ -47,7 +50,7 @@ class WorkbenchSettings:
                 bilibili = self.bilibili.save(repository, owner_id, command.bilibili, profile.account_id, changes, profile)
             else:
                 bilibili = self.bilibili.view(repository, owner_id)
-            llm = (self.llm.save(repository, owner_id, command.llm, changes) if command.llm is not None
+            llm = (self.llm.save(repository, owner_id, command.llm, changes, google) if command.llm is not None
                    else self.llm.view(repository, owner_id))
             review = repository.review_settings(owner_id)
             if command.review is not None and command.review != review:

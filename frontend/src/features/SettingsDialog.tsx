@@ -1,76 +1,103 @@
 import { useQuestion } from "../components/QuestionDialog";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError, BilibiliLoginStatus, DEEPSEEK_MODEL, DEEPSEEK_MODEL_LABEL, getSettings,
   ReasoningEffort, saveSettings, SettingsView,
 } from "../api/workbench";
 import { ChatGPTSettings } from "./ChatGPTSettings";
+import { EditModelDraft, GoogleAISettings } from "./GoogleAISettings";
 import {
   deepSeekEndpoint, makeSettingsDraft, reviewSettingsDraft,
   MIN_SEND_INTERVAL_SECONDS, REPOST_NOTICE_LENGTH_WARNING, REPOST_NOTICE_MAX_LENGTH, repostNoticeLength,
   SettingsDraft, SettingsSection, settingsSections,
 } from "./settingsDraft";
 
-function ModelFields({ saved, value, onChange, csrf, onUnauthorized, onModelChanged }: {
-  saved: SettingsView; value: SettingsDraft["llm"]; onChange: (value: SettingsDraft["llm"]) => void;
+function ModelFields({ saved, value, edit, csrf, onUnauthorized, onModelChanged }: {
+  saved: SettingsView; value: SettingsDraft["llm"]; edit: EditModelDraft;
   csrf: string; onUnauthorized: () => void; onModelChanged: () => void;
 }) {
   const compatible = value.provider === "openai_compatible" ? value.compatible : null;
+  const google = value.provider === "google_ai_studio";
   const endpoint = compatible ? compatible.baseUrl : deepSeekEndpoint(saved);
-  const hasKey = saved.llm.base_url === endpoint ? saved.llm.configured
+  const compatibleKey = saved.llm.base_url === endpoint ? saved.llm.configured
     : value.provider === "deepseek" && saved.llm.deepseek_key_endpoint === endpoint;
+  const hasKey = google ? saved.llm.google_key_configured : compatibleKey;
   const chatGPT = value.provider === "chatgpt_subscription";
+  const canRemoveKey = !google || (saved.llm.provider === value.provider && saved.llm.model === value.google.model
+    && (saved.llm.google_thinking ?? null) === value.google.effort);
+  const providerField = <label className="field">供应商
+    <select value={value.provider} onChange={(event) => {
+      const provider = event.currentTarget.value as SettingsDraft["llm"]["provider"];
+      edit((draft) => ({ ...draft, provider, key: "", removeKey: false, google: { ...draft.google, models: null } }));
+    }}>
+      <option value="deepseek">DeepSeek</option>
+      {value.compatible && <option value="openai_compatible">OpenAI 兼容服务</option>}
+      <option value="chatgpt_subscription">ChatGPT订阅</option>
+      <option value="google_ai_studio">Google AI Studio</option>
+    </select>
+  </label>;
+  const keyFields = <>
+    {hasKey && <div className="flex flex-wrap items-center justify-between gap-2">
+      <span className="select-none text-sm">{value.removeKey ? "保存后删除密钥" : "API 密钥　••••••••　已保存"}</span>
+      {canRemoveKey && <button type="button" className="secondary"
+        onClick={() => edit((draft) => ({ ...draft, removeKey: !draft.removeKey,
+          key: google ? "" : draft.key, google: { ...draft.google, models: null } }))}>
+        {value.removeKey ? "撤销删除" : "删除密钥"}
+      </button>}
+    </div>}
+    {!value.removeKey && <label className="field">{hasKey ? "替换 API 密钥" : "API 密钥"}
+      <input name="api_key" type="password" autoComplete="new-password" maxLength={1024}
+        value={value.key} onChange={(event) => {
+          const key = event.currentTarget.value;
+          edit((draft) => ({ ...draft, key, google: google && key.trim() !== draft.key.trim()
+            ? { ...draft.google, models: null } : draft.google }));
+        }}
+        onCopy={(event) => event.preventDefault()} onCut={(event) => event.preventDefault()}
+        onDragStart={(event) => event.preventDefault()} />
+    </label>}
+  </>;
   return <div className="space-y-4">
     <div className="grid gap-3 sm:grid-cols-2">
-      <label className="field">供应商
-        <select value={value.provider} onChange={(event) => onChange({
-          ...value, provider: event.currentTarget.value as SettingsDraft["llm"]["provider"], key: "", removeKey: false,
-        })}>
-          <option value="deepseek">DeepSeek</option>
-          {value.compatible && <option value="openai_compatible">OpenAI 兼容服务</option>}
-          <option value="chatgpt_subscription">ChatGPT订阅</option>
+      {providerField}
+      {google ? <GoogleAISettings saved={saved.llm} value={value} edit={edit} csrf={csrf}
+        onUnauthorized={onUnauthorized} keyFields={keyFields} /> : !chatGPT && <label className="field">模型
+        <select name="model" value={compatible?.model ?? DEEPSEEK_MODEL}>
+          <option value={compatible?.model ?? DEEPSEEK_MODEL}>{compatible?.model ?? DEEPSEEK_MODEL_LABEL}</option>
         </select>
-      </label>
-      {!chatGPT && <label className="field">模型
-          <select name="model" value={compatible?.model ?? DEEPSEEK_MODEL}>
-            <option value={compatible?.model ?? DEEPSEEK_MODEL}>{compatible?.model ?? DEEPSEEK_MODEL_LABEL}</option>
-          </select>
-        </label>}
+      </label>}
     </div>
     {compatible && <div className="text-sm">
       <span>API 端点</span>
       <p className="break-all">{compatible.baseUrl}</p>
     </div>}
     {chatGPT ? <ChatGPTSettings csrf={csrf} value={value.chatGPT}
-      onChange={(chatGPT) => onChange({ ...value, chatGPT })}
-      onUnauthorized={onUnauthorized} onConnectionChanged={onModelChanged} /> : <>
-    {hasKey && <div className="flex flex-wrap items-center justify-between gap-2">
-      <span className="select-none text-sm">{value.removeKey ? "保存后删除密钥" : "API 密钥　••••••••　已保存"}</span>
-      <button type="button" className="secondary" onClick={() => onChange({ ...value, removeKey: !value.removeKey })}>
-        {value.removeKey ? "撤销删除" : "删除密钥"}
-      </button>
-    </div>}
-    {!value.removeKey && <label className="field">{hasKey ? "替换 API 密钥" : "API 密钥"}
-      <input name="api_key" type="password" autoComplete="new-password" maxLength={1024}
-        value={value.key} onChange={(event) => onChange({ ...value, key: event.currentTarget.value })}
-        onCopy={(event) => event.preventDefault()} onCut={(event) => event.preventDefault()}
-        onDragStart={(event) => event.preventDefault()} />
-    </label>}
-    <label className="flex items-center gap-2 text-sm">
-      <input type="checkbox" checked={value.thinking}
-        onChange={(event) => onChange({ ...value, thinking: event.currentTarget.checked })} />
-      启用思考
-    </label>
-    <label className={value.thinking ? "field" : "field opacity-60"}>思考强度
-      <select value={value.effort} disabled={!value.thinking}
-        onChange={(event) => onChange({ ...value, effort: event.currentTarget.value as ReasoningEffort })}>
-        <option value="low">低</option><option value="high">高</option><option value="max">最高</option>
-      </select>
-    </label>
+      onChange={(chatGPT) => edit((draft) => ({ ...draft, chatGPT }))}
+      onUnauthorized={onUnauthorized} onConnectionChanged={onModelChanged} /> : !google && <>
+      {keyFields}
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={value.thinking}
+          onChange={(event) => {
+            const thinking = event.currentTarget.checked;
+            edit((draft) => ({ ...draft, thinking }));
+          }} />
+        启用思考
+      </label>
+      <label className={value.thinking ? "field" : "field opacity-60"}>思考强度
+        <select value={value.effort} disabled={!value.thinking}
+          onChange={(event) => {
+            const effort = event.currentTarget.value as ReasoningEffort;
+            edit((draft) => ({ ...draft, effort }));
+          }}>
+          <option value="low">低</option><option value="high">高</option><option value="max">最高</option>
+        </select>
+      </label>
     </>}
     <label className="field">额外分析要求
       <textarea name="extra_requirements" rows={5} maxLength={4000} value={value.requirements}
-        onChange={(event) => onChange({ ...value, requirements: event.currentTarget.value })} />
+        onChange={(event) => {
+          const requirements = event.currentTarget.value;
+          edit((draft) => ({ ...draft, requirements }));
+        }} />
     </label>
   </div>;
 }
@@ -147,6 +174,14 @@ export function SettingsDialog({
     setError((current) => current?.section && current.section !== key ? current : undefined);
     setMessage("");
   }
+
+  const editModel = useCallback<EditModelDraft>((update, silent) => {
+    setDraft((current) => current && { ...current, llm: update(current.llm) });
+    if (!silent) {
+      setError((current) => current?.section && current.section !== "llm" ? current : undefined);
+      setMessage("");
+    }
+  }, []);
 
   function leave() {
     confirmExit.current?.close();
@@ -240,7 +275,7 @@ export function SettingsDialog({
             {saved && draft ? <fieldset disabled={saving}>
               {section === "llm" && <ModelFields saved={saved} value={draft.llm} csrf={csrf}
                 onUnauthorized={onUnauthorized} onModelChanged={onModelChanged}
-                onChange={(value) => edit("llm", value)} />}
+                edit={editModel} />}
               {section === "review" && <div className="flex items-center gap-2 text-sm"><label className="flex items-center gap-2">
                 <input type="checkbox" checked={draft.review.uncheck_small_by_default}
                   onChange={(event) => edit("review", { uncheck_small_by_default: event.currentTarget.checked })} />

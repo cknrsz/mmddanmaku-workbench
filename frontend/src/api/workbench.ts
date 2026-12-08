@@ -165,24 +165,36 @@ export const createTask = (
   request<Task>(`/projects/${projectId}/tasks`, write("POST",
     mode === "mock" ? { kind: "download", ...source } : { kind: "download", mode, ...source }, csrf, key));
 
-export type ModelProvider = "mock" | "openai_compatible" | "chatgpt_subscription";
+export type ModelProvider = "mock" | "openai_compatible" | "chatgpt_subscription" | "google_ai_studio";
 export const DEEPSEEK_MODEL = "deepseek-flash";
 export const DEEPSEEK_MODEL_LABEL = "DeepSeek V4.1 Flash";
 export const DEEPSEEK_ENDPOINT = "https://api.deepseek.com";
 export type ReasoningEffort = "low" | "high" | "max";
 export type ChatGPTEffort = ReasoningEffort | "none" | "minimal" | "medium" | "xhigh";
+export type GoogleThinking = "default" | "off" | "auto" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type GoogleModel = {
+  id: string; display_name: string; thinking_mode: "required" | "optional" | "none" | "default" | "gemma";
+  efforts: GoogleThinking[]; default_effort: GoogleThinking;
+};
 export type ModelConfig = {
   provider: ModelProvider; base_url: string | null; model: string; version: number;
   thinking_enabled: boolean; reasoning_effort: ReasoningEffort; extra_requirements: string;
   chatgpt_account_id?: string | null; chatgpt_effort?: ChatGPTEffort | null;
+  google_thinking?: GoogleThinking | null;
 };
 export type ModelSettings = ModelConfig & {
   configured: boolean; can_set_reasoning_effort: boolean; deepseek_key_endpoint?: string | null;
+  google_key_configured?: boolean;
 };
 export type ModelInput = Pick<ModelConfig, "provider" | "base_url" | "model">
   & Partial<Pick<ModelConfig, "thinking_enabled" | "reasoning_effort" | "extra_requirements" |
-    "chatgpt_account_id" | "chatgpt_effort">>
+    "chatgpt_account_id" | "chatgpt_effort" | "google_thinking">>
   & { api_key?: string; remove_api_key?: boolean };
+
+export const getGoogleModels = (csrf: string, key: string, signal?: AbortSignal) =>
+  request<{ models: GoogleModel[] }>("/settings/llm/google-ai-studio/models", {
+    ...write("POST", key ? { api_key: key } : {}, csrf), signal, cache: "no-store",
+  });
 
 export type ChatGPTStatus = {
   accounts: { id: string; label: string; connected: boolean; sharing: boolean }[];
