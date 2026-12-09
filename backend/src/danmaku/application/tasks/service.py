@@ -395,8 +395,16 @@ class Tasks:
             send_owners = set()
             for record in repository.interrupted():
                 if record.task.kind == "send":
-                    if record.task.checkpoint.publication == "pending":
+                    checkpoint = record.task.checkpoint
+                    assert isinstance(checkpoint, SendCheckpoint)
+                    if checkpoint.publication == "pending":
                         continue
+                    if checkpoint.runtime is not None and checkpoint.runtime.active_since is not None:
+                        # The last saved total is the last known running time after an unexpected stop.
+                        runtime = checkpoint.runtime.model_copy(update={"active_since": None})
+                        record.task = record.task.model_copy(update={
+                            "checkpoint": checkpoint.model_copy(update={"runtime": runtime}),
+                        })
                     send_owners.add(record.created_by)
                     if self.sending.recover(repository, record):
                         continue

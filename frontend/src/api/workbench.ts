@@ -54,6 +54,7 @@ export type Task = {
     automatic_retry_started?: boolean;
     source?: DownloadSource;
     completed_batches?: number; run_id?: string; batch_id?: string; started?: boolean;
+    runtime?: { elapsed_ms: number; active_since: string | null };
     source_snapshot_id?: string | null; analysis_reused?: boolean;
     next_send_task_id?: string | null; waiting_after_priority?: boolean; primary_only?: boolean; secondary_upgrade_id?: string | null; analysis_skipped?: boolean;
     share_count?: number;

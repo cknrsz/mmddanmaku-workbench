@@ -42,6 +42,20 @@ function PublicationCountdown({ publishAt, now }: { publishAt: number; now: numb
   </span>;
 }
 
+function SendRuntime({ elapsed_ms, active_since }: NonNullable<Task["checkpoint"]["runtime"]>) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (active_since === null) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active_since]);
+
+  const activeMs = active_since === null ? 0 : Math.max(0, now - Date.parse(active_since));
+  const elapsedMs = Math.floor((elapsed_ms + activeMs) / 1000) * 1000;
+  return <span className="whitespace-nowrap tabular-nums">已运行时间：{formatDurationSeconds(elapsedMs)}</span>;
+}
+
 function EstimatedRemainingTime({ remaining, rate }: { remaining: number | null; rate: number }) {
   const [remainingMs, setRemainingMs] = useState<number | null>(null);
 
@@ -59,7 +73,7 @@ function EstimatedRemainingTime({ remaining, rate }: { remaining: number | null;
     return () => window.clearInterval(timer);
   }, [remaining, rate]);
 
-  return <span className="ml-auto whitespace-nowrap tabular-nums">
+  return <span className="whitespace-nowrap tabular-nums">
     预计剩余时间：{remainingMs === null ? "暂不可用" : formatDurationSeconds(remainingMs)}
   </span>;
 }
@@ -292,7 +306,10 @@ export function SendProgress({
         {" · "}{done - task.progress.failed - task.progress.skipped - task.progress.withdrawn} 条成功
         {" · "}{task.progress.failed} 条失败 · {task.progress.skipped} 条跳过 · {task.progress.withdrawn} 条撤销 · {unknown} 条待核对
       </span>
-      {sending && <EstimatedRemainingTime remaining={remaining} rate={rate} />}
+      {(task.checkpoint.runtime || sending) && <span className="ml-auto flex flex-wrap justify-end gap-x-3 gap-y-1">
+        {task.checkpoint.runtime && <SendRuntime {...task.checkpoint.runtime} />}
+        {sending && <EstimatedRemainingTime remaining={remaining} rate={rate} />}
+      </span>}
     </p>
     <DeliveryPanel key={resetRevision} dual={dual} task={task} csrf={csrf} onTask={onTask} onTaskMissing={removeMissingDetails}
       onRetry={(next) => { if (onTask(next)) setInitial(next); }} onUnauthorized={onUnauthorized} />

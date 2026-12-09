@@ -147,6 +147,80 @@ def no_send_delay(client, _headers):
         ))
 
 
+@pytest.fixture
+def runtime_clock(monkeypatch):
+    class Clock(datetime):
+        value = datetime(2026, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz)
+
+        @classmethod
+        def advance(cls, seconds):
+            cls.value += timedelta(seconds=seconds)
+
+    monkeypatch.setattr("danmaku.main.Tasks", partial(Tasks, clock=lambda: Clock.now(UTC)))
+    monkeypatch.setattr("danmaku.application.tasks.state.datetime", Clock)
+    return Clock
+
+
+def test_send_runtime_accumulates_between_pauses_and_is_replayed(tmp_path, runtime_clock):
+    entered, release = Event(), Event()
+
+    async def hold_first_send():
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return SendResult(outcome="confirmed", receipt="76001")
+
+    sender = ScriptedSender(hold_first_send, "limited", "confirmed")
+    items = [send_source("合成弹幕甲", 1137, 0), send_source("合成弹幕乙", 1144, 1)]
+    with live_client(tmp_path, items, live_sender=sender) as client:
+        headers = connect_session(client)
+        assert client.put(f"{API}/settings/sending", headers=headers, json={
+            "item_min_seconds": 11, "item_max_seconds": 11, "rate_limit_seconds": 11,
+        }).status_code == 200
+        project, run = configure_live_run(client, headers)
+        revision = choose(client, headers, project, run, [(0, True), (1, True)])
+        initial = submit(client, headers, project, run, revision, **CONFIRM).json()
+        task_id = initial["id"]
+        assert "runtime" not in initial["checkpoint"]
+        try:
+            assert entered.wait(5)
+            active = wait_task(client, task_id, "running")
+            assert active["checkpoint"]["runtime"] == {"elapsed_ms": 0, "active_since": "2026-01-01T00:00:00Z"}
+            runtime_clock.advance(4)
+            pausing = control(client, headers, active, "pause").json()
+            assert pausing["state"] == "pausing"
+            assert pausing["checkpoint"]["runtime"] == {"elapsed_ms": 4000, "active_since": None}
+            runtime_clock.advance(10)
+        finally:
+            release.set()
+        paused = wait_task(client, task_id, "paused")
+        assert paused["checkpoint"]["runtime"] == pausing["checkpoint"]["runtime"]
+        runtime_clock.advance(90)
+        assert control(client, headers, paused, "resume").status_code == 202
+        backoff = wait_task(client, task_id, "backoff")
+        assert backoff["checkpoint"]["runtime"]["elapsed_ms"] == 4000
+        assert backoff["checkpoint"]["runtime"]["active_since"] is not None
+        runtime_clock.advance(3)
+        paused = control(client, headers, backoff, "pause").json()
+        assert paused["checkpoint"]["runtime"] == {"elapsed_ms": 7000, "active_since": None}
+        assert client.get(f"{API}/tasks/{task_id}").json() == paused
+
+        runtime_clock.advance(2)
+        resumed = control(client, headers, paused, "resume").json()
+        assert resumed["state"] == "backoff"
+        assert resumed["checkpoint"]["runtime"]["elapsed_ms"] == 7000
+        remaining = (datetime.fromisoformat(resumed["next_attempt_at"]) - runtime_clock.value).total_seconds()
+        runtime_clock.advance(remaining)
+        done = wait_task(client, task_id, "succeeded")
+        assert done["checkpoint"]["runtime"] == {"elapsed_ms": 7000 + int(remaining * 1000), "active_since": None}
+        events = event_frames(client.get(f"{API}/tasks/{task_id}/events"))
+        assert events[-1][2] == done
+
+
 def seed_send(client, project, run, revision, *, task_id="synthetic-batch", state="succeeded",
               status="confirmed", stable_key="id:2000", receipt=None, resolution=None):
     with client.app.state.tasks.database(write=True) as repository:
@@ -374,6 +448,7 @@ def test_send_priority_during_cooldown_preserves_account_deadline(tmp_path, paus
         assert response.status_code == 202
         queued = wait_task(client, first["id"], "paused" if pause_first else "queued")
         assert queued["checkpoint"]["waiting_after_priority"]
+        assert queued["checkpoint"]["runtime"]["active_since"] is None
         promoted = wait_task(client, last["id"], "backoff")
         assert queued["next_attempt_at"] == promoted["next_attempt_at"] == cooling["next_attempt_at"]
         assert [work.task_id for work in sender.calls] == [first["id"]]
@@ -1199,14 +1274,18 @@ def test_manual_confirmation_prioritizes_projects_waiting_batch(tmp_path):
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_restart_after_adapter_acceptance_does_not_replay_unknown(tmp_path, cancel):
+def test_restart_after_adapter_acceptance_does_not_replay_unknown(tmp_path, cancel, runtime_clock):
     accepted = Event()
+
+    async def confirm_first():
+        runtime_clock.advance(4)
+        return SendResult(outcome="confirmed", receipt="76001")
 
     async def lost_receipt():
         accepted.set()
         await asyncio.Event().wait()
 
-    sender = ScriptedSender("confirmed", lost_receipt)
+    sender = ScriptedSender(confirm_first, lost_receipt)
     client = live_client(tmp_path, [send_source("甲", 1000, 0), send_source("乙", 2000, 1), send_source("丙", 3000, 2)],
                                     live_sender=sender)
     with client:
@@ -1221,12 +1300,14 @@ def test_restart_after_adapter_acceptance_does_not_replay_unknown(tmp_path, canc
             active = wait_task(client, task_id, "running")
             assert control(client, headers, active, "send-cancel").json()["state"] == "cancelling"
     # Lifespan cancellation stops the worker before it can commit a response.
+    runtime_clock.advance(100)
     for restart in range(2):
         client = open_client(tmp_path, live_sender=sender)
         with client:
             headers = connect_session(client)
             state = "cancelled" if cancel else "paused"
             paused = wait_task(client, task_id, state)
+            assert paused["checkpoint"]["runtime"] == {"elapsed_ms": 4000, "active_since": None}
             assert paused["progress"] == {
                 "done": 1 + int(cancel), "total": 3, "failed": 0, "skipped": 0, "unknown": 1, "withdrawn": int(cancel),
             }

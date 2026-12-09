@@ -111,6 +111,31 @@ it.each([
   if (task.error) expect(markup).toContain(task.error.message);
 });
 
+it("shows the saved send runtime before the ETA and freezes it when paused or finished", () => {
+  vi.useFakeTimers();
+  const activeSince = "2099-01-01T00:00:00Z";
+  const render = (state: Task["state"], runtime?: Task["checkpoint"]["runtime"]) => renderToStaticMarkup(<QuestionProvider>
+    <SendProgress task={{ ...resumedTask, state, checkpoint: { started: !!runtime, runtime } }} csrf="synthetic-csrf"
+      onProgress={() => {}} onTask={() => true} onTaskMissing={() => {}} onControl={() => {}} onUnauthorized={() => {}} />
+  </QuestionProvider>);
+  try {
+    vi.setSystemTime(new Date("2099-01-01T00:00:02.500Z"));
+    expect(render("queued")).not.toContain("已运行时间");
+    expect(render("running", { elapsed_ms: 60_000, active_since: activeSince }))
+      .toMatch(/已运行时间：1分2秒.*预计剩余时间/);
+    const frozen = { elapsed_ms: 62_500, active_since: null };
+    vi.setSystemTime(new Date("2099-01-01T00:01:00Z"));
+    for (const state of ["pausing", "paused", "succeeded"] as const) {
+      const markup = render(state, frozen);
+      expect(markup).toContain("已运行时间：1分2秒");
+      expect(markup).not.toContain("预计剩余时间");
+    }
+    expect(render("backoff", { ...frozen, active_since: "2099-01-01T00:00:56Z" })).toContain("已运行时间：1分6秒");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("stacks account countdowns next to the send status and uses two delivery columns", () => {
   const task: Task = {
     ...resumedTask, state: "backoff",

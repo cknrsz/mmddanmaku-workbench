@@ -260,9 +260,15 @@ class SendAccountProgress(BaseModel):
     error: ErrorInfo | None = None
 
 
+class SendRuntime(BaseModel):
+    elapsed_ms: int = Field(ge=0)
+    active_since: datetime | None = None
+
+
 class SendCheckpoint(BaseModel):
     batch_id: str
     started: bool = False
+    runtime: SendRuntime | None = None
     automatic_retry_started: bool = False
     next_send_task_id: str | None = None
     priority_source: Literal["publication"] | None = None
@@ -283,6 +289,8 @@ class SendCheckpoint(BaseModel):
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         checkpoint = handler(self)
+        if self.runtime is None:
+            checkpoint.pop("runtime", None)
         if self.priority_source is None:
             checkpoint.pop("priority_source", None)
         if not self.publication_confirmed_public:
