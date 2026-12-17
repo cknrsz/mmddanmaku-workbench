@@ -20,7 +20,6 @@ class WorkbenchSettings:
         with self.database() as repository:
             return SettingsView(bilibili=self.bilibili.view(repository, actor.id),
                                 llm=self.llm.view(repository, actor.id),
-                                review=repository.review_settings(actor.id),
                                 sending=repository.sending_settings(actor.id))
 
     async def put(self, actor: Principal, command: SettingsUpdate) -> SettingsView:
@@ -52,8 +51,4 @@ class WorkbenchSettings:
                 bilibili = self.bilibili.view(repository, owner_id)
             llm = (self.llm.save(repository, owner_id, command.llm, changes, google) if command.llm is not None
                    else self.llm.view(repository, owner_id))
-            review = repository.review_settings(owner_id)
-            if command.review is not None and command.review != review:
-                review = command.review
-                repository.save_review_settings(owner_id, review)
-            return SettingsView(bilibili=bilibili, llm=llm, review=review, sending=sending)
+            return SettingsView(bilibili=bilibili, llm=llm, sending=sending)

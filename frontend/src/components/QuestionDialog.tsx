@@ -1,4 +1,5 @@
 import { createContext, ReactNode, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
+import { showModalDialog } from "../dialogLayer";
 
 type Question = {
   title: string;
@@ -23,7 +24,7 @@ function QuestionDialog({ question, onAnswer }: { question: Question; onAnswer: 
 
   useLayoutEffect(() => {
     const element = dialog.current!;
-    element.showModal();
+    showModalDialog(element);
     const editor = textarea.current ?? input.current;
     if (editor) {
       editor.focus();

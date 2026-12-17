@@ -6,6 +6,7 @@ from time import monotonic, sleep
 
 import httpx
 
+from danmaku.desktop_window import WAKE_FILE, WindowWakeServer, wake_existing_window
 from test_workbench import API, connect_session, create_project, download, wait_task
 
 
@@ -120,3 +121,18 @@ def test_data_directory_excludes_other_processes_on_different_ports_until_exit(t
         after_crash, after_crash_ready, _ = launch(stack, tmp_path, "after-crash", data)
         with httpx.Client(base_url=wait_for_origin(after_crash, after_crash_ready), trust_env=False) as client:
             assert client.get(f"{API}/health").status_code == 200
+
+
+def test_window_wake_channel_is_scoped_to_data_directory_and_cleans_up(tmp_path):
+    data = tmp_path / "data"
+    activated = []
+    server = WindowWakeServer(data, lambda: activated.append(True) or True)
+    server.start()
+    try:
+        assert (data / WAKE_FILE).is_file()
+        assert wake_existing_window(data)
+        assert activated == [True]
+        assert not wake_existing_window(tmp_path / "other-data")
+    finally:
+        server.stop()
+    assert not (data / WAKE_FILE).exists()

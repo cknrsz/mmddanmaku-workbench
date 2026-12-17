@@ -2,17 +2,25 @@ from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, computed_field, field_validator, model_validator
 
 from danmaku.domain.chatgpt import ChatGPTEffort
 from danmaku.domain.google_ai import GoogleRequestOptions, GoogleThinking
-from danmaku.domain.workbench import Command, ErrorInfo, ReasoningEffort, TaskState
+from danmaku.domain.inputs import Cue
+from danmaku.domain.presets import PresetSnapshot
+from danmaku.domain.workbench import (
+    BatchMode, Command, ErrorInfo, LimitSource, ReasoningEffort, ResourceId, SampleRecord, SampleSelection,
+    TaskState, TokenCountSource, TokenUsage,
+)
 
 Provider = Literal["mock", "openai_compatible", "chatgpt_subscription", "google_ai_studio"]
-Strategy = Literal["full", "segmented", "bilingual", "single_subtitle", "skipped"]
+Strategy = Literal["full", "segmented", "bilingual", "single_subtitle", "skipped", "generic_filter"]
 Category = Literal["translation", "other"]
-Operation = Literal["classify"]
+ResultKind = Literal["legacy_translation", "generic_filter"]
+FilterDecision = Literal["keep", "exclude", "review"]
+Operation = Literal["classify", "process"]
 PROMPT_VERSION = "6"
+PROCESS_PROTOCOL_VERSION = 1
 ANALYSIS_TIMEOUT_SECONDS = 15 * 60
 ANALYSIS_STOPPED = ErrorInfo(code="analysis_stopped", message="分析已停止")
 
@@ -99,16 +107,69 @@ class ModelSettings(ModelConfig):
         return self.supports_reasoning_effort
 
 
+class AnalysisPreflightRequest(Command):
+    snapshot_id: ResourceId
+    subtitle_version_id: ResourceId | None = None
+    foreign_subtitle_version_id: ResourceId | None = None
+    llm_config_version: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
+    reasoning_effort: ReasoningEffort | None = Field(
+        default=None, json_schema_extra={"deprecated": True},
+    )
+    preset_id: ResourceId | None = None
+    preset_version: Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)] | None = None
+    run_requirements: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
+    trial: Annotated[bool, Field(strict=True)] = False
+    sample: SampleSelection | None = None
+
+    @model_validator(mode="after")
+    def check_sample(self):
+        if self.preset_version is not None and self.preset_id is None:
+            raise ValueError("preset_version requires preset_id")
+        if self.sample is not None and not self.trial:
+            raise ValueError("sample selection is only valid for trial runs")
+        return self
+
+
+class AnalysisPreflightResponse(BaseModel):
+    item_count: int
+    model: str
+    provider: Provider
+    operation: Operation
+    input_tokens: int
+    input_source: TokenCountSource
+    estimated_json_output_tokens: int
+    estimated_thinking_tokens: int
+    estimated_output_tokens: int
+    estimated_total_tokens: int
+    context_limit: int
+    output_limit: int
+    limit_source: LimitSource
+    exceeds_output_limit: bool
+    exceeds_context_limit: bool
+    would_exceed: bool
+    recommended_batch_count: int
+    recommended_batch_item_limit: int | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
 class AnalysisInput(BaseModel):
     id: str
     project_id: str
     snapshot_id: str
     subtitle_version_id: str | None = None
-    japanese_subtitle_version_id: str | None = None
+    foreign_subtitle_version_id: str | None = None
     config: ModelConfig | None
     prompt_version: str | None = "1"
     strategy: Strategy | None = None
     reused_from_run_id: str | None = None
+    preset: PresetSnapshot | None = None
+    run_requirements: str = ""
+    output_protocol_version: int | None = None
+    trial: bool = False
+    sample: SampleRecord | None = None
+    batch_mode: BatchMode = "single"
+    batch_count: int = 1
+    force_single_batch: bool = False
 
 
 REVIEWABLE_RUN_STATES = frozenset({"succeeded"})
@@ -123,7 +184,7 @@ class ReusableAnalysis(BaseModel):
     run_id: str
     project_name: str
     chinese_subtitle: str | None
-    japanese_subtitle: str | None
+    foreign_subtitle: str | None
     model: str | None
     thinking_enabled: bool | None
     reasoning_effort: ReasoningEffort | None
@@ -135,10 +196,56 @@ class Classification(BaseModel):
     reason: str | None = None
     cue_ids: list[str] = Field(default_factory=list)
     diagnostic: str | None = None
+    result_kind: ResultKind | None = None
+    protocol_version: int | None = None
+    decision: FilterDecision | None = None
+
+
+class FilterDecisionResponse(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    id: str
+    decision: FilterDecision
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)] | None = None
+    cue_ids: list[str] = Field(default_factory=list, max_length=60)
+
+
+class FilterDecisions(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    items: list[FilterDecisionResponse]
+
+
+class TrialItem(BaseModel):
+    item_id: str
+    time_ms: int
+    text: str
+    color_rgb: int | None
+    font_size: int
+    mode: int
+    source_name: str | None = None
+    classification: Classification | None = None
+    evidence_cues: list[Cue] = Field(default_factory=list)
+
+
+class TrialCounts(BaseModel):
+    total: int = 0
+    keep: int = 0
+    exclude: int = 0
+    review: int = 0
+    translation: int = 0
+    other: int = 0
+    needs_review: int = 0
+
+
+class TrialRunResult(BaseModel):
+    run: AnalysisRun
+    counts: TrialCounts
+    items: list[TrialItem]
 
 
 class AnalysisOutput(BaseModel):
     classifications: list[Classification] = Field(default_factory=list)
+    batch_index: int | None = None
+    usage: TokenUsage | None = None
 
 
 class CategoryResponse(BaseModel):
@@ -176,4 +283,5 @@ class AnalysisConsole(BaseModel):
     summaries: list[ReasoningSummary] | None = None
     model: str
     status: ConsoleStatus
+    usage: TokenUsage | None = None
     created_at: datetime

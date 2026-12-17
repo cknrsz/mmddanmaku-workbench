@@ -16,8 +16,8 @@ import { ReviewPanel } from "./ReviewPanel";
 import { SendPreview } from "./SendPreview";
 import { SendProgress } from "./SendProgress";
 
-const stages = ["① 弹幕拉取", "② 弹幕智能分析", "③ 人工审核", "④ 弹幕发送"];
-const taskKinds: TaskKind[] = ["download", "classify", "send"];
+const stages = ["① 弹幕来源", "② 弹幕智能分析", "③ 人工审核", "④ 弹幕发送"];
+const taskKinds: TaskKind[] = ["download", "import", "classify", "send"];
 const taskViews: TaskView[] = ["attention", "history"];
 const taskLists = taskKinds.flatMap((kind) => taskViews.map((view) => ({ kind, view, key: `${kind}:${view}` })));
 type TaskListPosition = { next: TaskPageStart | null; loading?: true };
@@ -49,10 +49,10 @@ async function submitTask(storageKey: string, submit: (key: string) => Promise<T
 }
 
 export function ProjectWorkflow({
-  project, csrf, modelSettingsRevision, reviewRefresh, bilibiliVersion, openDelivery, openReconfirmation,
+  project, csrf, modelSettingsRevision, presetsRevision = 0, bilibiliVersion, openDelivery, openReconfirmation,
   onReconfirmationOpened, onActivity, sendRate, onSendControl, onPublicationChange, onUnauthorized,
 }: {
-  project: Project; csrf: string; modelSettingsRevision: number; reviewRefresh: number; bilibiliVersion: number;
+  project: Project; csrf: string; modelSettingsRevision: number; presetsRevision?: number; bilibiliVersion: number;
   openDelivery?: Task; openReconfirmation?: SendReconfirmation;
   onReconfirmationOpened?: (request: SendReconfirmation) => void;
   onActivity: (id: string, activity?: Project["activity"]) => void; onUnauthorized: () => void;
@@ -261,16 +261,22 @@ export function ProjectWorkflow({
   const ordered = Object.values(tasks).sort((left, right) => right.creation_order - left.creation_order);
   const downloads = ordered.filter((task) => task.kind === "download" &&
     !snapshots.some((snapshot) => snapshot.id === task.id && snapshot.range_kind === "merged"));
+  const imports = ordered.filter((task) => task.kind === "import" &&
+    !snapshots.some((snapshot) => snapshot.id === task.id && snapshot.range_kind === "merged"));
+  const activeImport = imports.find(taskActive);
   const analyses = ordered.filter((task) => task.kind === "classify");
+  const formalAnalyses = analyses.filter((task) => !task.checkpoint.trial);
+  const trialAnalyses = analyses.filter((task) => !!task.checkpoint.trial);
   const sends = ordered.filter((task) => task.kind === "send");
   const activeDownload = downloads.find(taskActive);
+  const activeFormalAnalysis = formalAnalyses.find(taskActive);
   const activeAnalysis = analyses.find(taskActive);
   const activeSend = sends.filter(taskActive).at(-1);
   const sendPlan = activeSend?.checkpoint;
   const previewPlanKey = `${activeSend?.id ?? ""}:${sendPlan?.secondary_upgrade_id ?? ""}:${sendPlan?.primary_only ?? false}:${!!sendPlan?.accounts?.secondary}:${sendPlan?.share_count ?? 0}`;
   const sending = sends.find(sendingInProject);
-  const activeTasks = [activeSend, activeAnalysis, activeDownload];
-  const runningTask = sending ?? [activeAnalysis, activeDownload].find(
+  const activeTasks = [activeSend, activeAnalysis, activeDownload, activeImport];
+  const runningTask = sending ?? [activeAnalysis, activeDownload, activeImport].find(
     (task) => task?.state === "running" || task?.state === "pausing",
   );
   const stageRunning = !!runningTask;
@@ -281,10 +287,10 @@ export function ProjectWorkflow({
   const replacement = reconfirmation?.workflow.review?.token === review?.token ? reconfirmation?.task : undefined;
   const canPreviewPending = !!review && !sendInQueue;
   const canShowPreview = canPreviewPending || !!replacement;
-  const currentAnalysisReviewable = !!currentAnalysis && analysisReviewable(currentAnalysis.state);
+  const currentAnalysisReviewable = !!currentAnalysis && !currentAnalysis.checkpoint.trial && analysisReviewable(currentAnalysis.state);
   const canReview = !!latestReviewRun || currentAnalysisReviewable;
   const latestDeliveryStep = ordered.find((task) => task.kind === "send" ||
-    (task.kind === "classify" && analysisReviewable(task.state)));
+    (task.kind === "classify" && !task.checkpoint.trial && analysisReviewable(task.state)));
   const readyToSend = !!review || latestDeliveryStep?.kind === "send";
   const hasDeliveryStep = readyToSend || !!latestDeliveryStep || canReview;
   const waitingStage = inputs && hasDeliveryStep && !ordered.some((task) => task.state === "paused")
@@ -305,8 +311,8 @@ export function ProjectWorkflow({
     }
   }
 
-  const watchedDownloads = downloads.filter(taskActive);
-  const pausedAnalyses = analyses.filter((task) => task.state === "paused");
+  const watchedDownloads = [...downloads, ...imports].filter(taskActive);
+  const pausedAnalyses = formalAnalyses.filter((task) => task.state === "paused");
   useEffect(() => {
     const listeners = watchedDownloads.map((task) => watchTask(task, acceptProgress, () => {}, onUnauthorized,
       { onMissing: removeTask }));
@@ -333,12 +339,13 @@ export function ProjectWorkflow({
     const task = await submitTask(`${key}:${JSON.stringify(input)}`,
       (key) => createAnalysis(id, key, csrf, input));
     if (!acceptTaskResult(task)) return;
+    if ("trial" in input && input.trial) return;
     updateWorkflow({
       snapshot_id: input.snapshot_id, chinese_subtitle_id: input.subtitle_version_id ?? null,
-      japanese_subtitle_id: input.japanese_subtitle_version_id ?? null, analysis_id: task.id, review: null,
+      foreign_subtitle_id: input.foreign_subtitle_version_id ?? null, analysis_id: task.id, review: null,
     });
-    setReviewRun(input.skip_analysis ? task.checkpoint.run_id ?? task.id : undefined);
-    if (input.skip_analysis) setStage(2);
+    setReviewRun("skip_analysis" in input && input.skip_analysis ? task.checkpoint.run_id ?? task.id : undefined);
+    if ("skip_analysis" in input && input.skip_analysis) setStage(2);
   }
 
   async function resume(task: Task) {
@@ -352,10 +359,14 @@ export function ProjectWorkflow({
     setStage(3);
   }
 
-  const available = [true, snapshots.length > 0 || analyses.length > 0, canReview, !!review || sends.length > 0];
+  const available = [true, snapshots.length > 0 || formalAnalyses.length > 0, canReview, !!review || sends.length > 0];
   const sentAfterAnalysis = !!sends[0] && (!currentAnalysis || sends[0].creation_order > currentAnalysis.creation_order);
+  const [settlingSendId, setSettlingSendId] = useState<string>();
+  const [settledSendId, setSettledSendId] = useState<string>();
+  const observedSendCompletion = useRef<{ initialized: boolean; id?: string }>({ initialized: false });
+  const completedSendId = sentAfterAnalysis && sendComplete(sends[0]) ? sends[0].id : undefined;
   const done = [available[1], currentAnalysisReviewable || !!review, !!review || sentAfterAnalysis,
-    sentAfterAnalysis && sendComplete(sends[0])];
+    sentAfterAnalysis && sendComplete(sends[0]) && settlingSendId !== sends[0].id];
   const current = done.findIndex((complete) => !complete);
   const reviewCurrent = currentAnalysis ? currentAnalysisReviewable : canReview;
   const initialStage = sentAfterAnalysis || review ? 3 : reviewCurrent ? 2 : available[1] ? 1 : 0;
@@ -364,6 +375,34 @@ export function ProjectWorkflow({
   const showPreview = canShowPreview &&
     (sendPane === "preview" || (!sendPane && (!sentAfterAnalysis || !!returnedSendId)));
   const selectedSend = showPreview ? undefined : tasks[sendPane ?? ""] ?? sends[0];
+  const completionSettling = !!selectedSend && settlingSendId === selectedSend.id;
+  const projectCompletionReady = (project.completed || done[3]) && !completionSettling;
+  const completionJustSettled = !!selectedSend && settledSendId === selectedSend.id && !completionSettling;
+
+  useLayoutEffect(() => {
+    const observed = observedSendCompletion.current;
+    if (!observed.initialized) {
+      if (!sends.length) return;
+      observedSendCompletion.current = { initialized: true, id: completedSendId };
+      return;
+    }
+    const previousId = observed.id;
+    observed.id = completedSendId;
+    if (!completedSendId) {
+      setSettlingSendId(undefined);
+      setSettledSendId(undefined);
+      return;
+    }
+    if (previousId !== completedSendId) {
+      setSettlingSendId(visible === 3 && selectedSend?.id === completedSendId ? completedSendId : undefined);
+      setSettledSendId(undefined);
+      return;
+    }
+    if (settlingSendId === completedSendId && (visible !== 3 || selectedSend?.id !== completedSendId)) {
+      setSettlingSendId(undefined);
+      setSettledSendId(undefined);
+    }
+  }, [sends.length, completedSendId, visible, selectedSend?.id, settlingSendId]);
 
   const inputsLoaded = inputs !== undefined;
   useEffect(() => {
@@ -393,12 +432,27 @@ export function ProjectWorkflow({
     sessionStorage.setItem(stageStorageKey, String(visible));
   }, [inputsLoaded, stage, stageStorageKey, visible]);
 
-  return <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
+  const sendRecordSelector = sends.length > 0 && <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
+    <label className="flex items-center gap-2 text-sm">发送记录
+      <select className="min-w-0 rounded-md border border-line-strong bg-panel px-2 py-1"
+        value={selectedSend?.id ?? "preview"} onChange={(event) => setSendPane(event.currentTarget.value)}>
+        {canPreviewPending && <option value="preview">预览待发送弹幕</option>}
+        {sendInQueue && replacement && <option value="preview">重新确认投递</option>}
+        {sends.map((task, index) => <option key={task.id} value={task.id}>
+          {index === 0 ? "最近一次发送" : `倒数第 ${index + 1} 次发送`}
+        </option>)}
+      </select>
+    </label>
+    {moreTasks("send", "attention", "更多待处理发送")}
+    {moreTasks("send", "history", "更多发送记录")}
+  </div>;
+
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden">
     <header className="shrink-0">
       <h2 className="text-lg font-semibold sm:text-xl"><ProjectName name={project.name} lines={1} /></h2>
       <p className="mt-0.5 text-sm text-ink-muted">目标视频 · {project.target_bvid} P{project.target_page}</p>
     </header>
-    <nav aria-label="项目工作区" className="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-4">
+    <nav aria-label="项目工作区" className="grid shrink-0 grid-cols-2 gap-2 px-1 sm:grid-cols-4">
       {stages.map((label, index) => <button key={label} type="button" aria-pressed={visible === index}
         disabled={!available[index]} className={`workflow-tab ${done[index] ? "workflow-done" :
           current === index ? "workflow-current" : "workflow-available"}`}
@@ -418,53 +472,54 @@ export function ProjectWorkflow({
       <button className="secondary" onClick={() => setRefresh((value) => value + 1)}>重试读取</button>
     </p>}
     {!inputs && !error && <p data-backend-notice role="status" className="text-sm text-ink-muted">正在读取项目…</p>}
-    {inputs && <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div hidden={visible !== 0}>
-          <InputPanel project={project} csrf={csrf} snapshots={snapshots}
+    {inputs && <div className={visible === 1 || visible === 2
+      ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+      : "min-h-0 flex-1 overflow-y-auto overscroll-contain"}>
+        <div hidden={visible !== 0} className="h-full min-h-full">
+          <InputPanel importSources={inputs.snapshots} imports={imports} selectedId={inputs.workflow?.snapshot_id ?? undefined}
+            moreImports={(listPositions["import:attention"]?.next || listPositions["import:history"]?.next) &&
+              <>{moreTasks("import", "attention", "更多待导入任务")}{moreTasks("import", "history", "更多导入记录")}</>}
+            onTask={acceptProgress} onDeleted={removeTask} reload={readInputs}
+            project={project} csrf={csrf} snapshots={snapshots}
             task={activeDownload ?? downloads.find((task) => task.state !== "paused")} downloads={downloads}
-            targetPart={inputs.parts?.target} mergeSnapshotIds={inputs.merge_snapshot_ids}
+            targetPart={inputs.parts?.target}
             moreAttention={moreTasks("download", "attention", "更多未结束下载")}
-            moreHistory={moreTasks("download", "history", "更多下载记录")}
             onDownload={download} onMerged={addMerged} onResume={resume} onUnauthorized={onUnauthorized} />
         </div>
-        {available[1] && <div hidden={visible !== 1}>
+        {available[1] && <div hidden={visible !== 1} className={visible === 1 ? "flex min-h-0 flex-1 flex-col" : undefined}>
           <AnalysisPanel projectId={id} csrf={csrf} inputs={inputs} snapshots={snapshots}
-            task={activeAnalysis ?? (currentAnalysis?.state === "paused" ? undefined : currentAnalysis)}
-            pausedTasks={pausedAnalyses} history={analyses.filter((task) => taskView(task) === "history")}
+            task={activeFormalAnalysis ?? (currentAnalysis?.state === "paused" ? undefined : currentAnalysis)}
+            trialTasks={trialAnalyses}
+            pausedTasks={pausedAnalyses} history={formalAnalyses.filter((task) => taskView(task) === "history")}
             moreAttention={moreTasks("classify", "attention", "更多未结束分析")}
-            moreHistory={moreTasks("classify", "history", "更多分析记录")} modelSettingsRevision={modelSettingsRevision}
+            moreHistory={moreTasks("classify", "history", "更多分析记录")}
+            modelSettingsRevision={modelSettingsRevision} presetsRevision={presetsRevision}
             onSubmit={analyse} onResume={resume}
             onStop={async (task) => { acceptTaskResult(await stopAnalysis(task.id, csrf)); }}
             onTask={acceptProgress} onTaskMissing={removeTask}
             onInputsChanged={readInputs} onWorkflow={updateWorkflow} onUnauthorized={onUnauthorized} />
         </div>}
-        {visible === 2 && <ReviewPanel key={reviewRefresh} projectId={id} preferredRunId={reviewRun ?? review?.run_id}
-          csrf={csrf} sendInQueue={sendInQueue} onUnauthorized={onUnauthorized} onPreview={openPreview} />}
-      {visible === 3 && <div className={`flex h-full flex-col gap-3 ${selectedSend ? "min-h-[22rem]" : ""}`}>
-          {sends.length > 0 && <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <label className="flex items-center gap-2 text-sm">发送记录
-              <select className="min-w-0 rounded-md border border-line-strong bg-panel px-2 py-1"
-                value={selectedSend?.id ?? "preview"} onChange={(event) => setSendPane(event.currentTarget.value)}>
-                {canPreviewPending && <option value="preview">预览待发送弹幕</option>}
-                {sendInQueue && replacement && <option value="preview">重新确认投递</option>}
-                {sends.map((task, index) => <option key={task.id} value={task.id}>
-                  {index === 0 ? "最近一次发送" : `倒数第 ${index + 1} 次发送`}
-                </option>)}
-              </select>
-            </label>
-            {moreTasks("send", "attention", "更多待处理发送")}
-            {moreTasks("send", "history", "更多发送记录")}
-          </div>}
+        {visible === 2 && <ReviewPanel projectId={id} preferredRunId={reviewRun ?? review?.run_id}
+          csrf={csrf} sendInQueue={sendInQueue} onUnauthorized={onUnauthorized} onPreview={openPreview}
+          onDerived={task => { acceptProgress(task); setStage(0); }} />}
+      {visible === 3 && <div className={`flex h-full flex-col ${selectedSend ? "min-h-[22rem]" : ""}`}>
           {selectedSend ? <SendProgress key={selectedSend.id} task={selectedSend} csrf={csrf} sendRate={sendRate}
             publicationStatus={project.publication_status} publishAt={project.preload_publish_at}
             resetRevision={taskResets[selectedSend.id]} onProgress={acceptProgress} onTask={acceptTaskResult}
             onTaskMissing={removeTask}
             onControl={onSendControl} onPublicationChange={onPublicationChange}
-            onUnauthorized={onUnauthorized} onReconfirm={reconfirm} />
-            : canShowPreview && review && <SendPreview key={`${review.run_id}:${review.revision}:${review.token}:${bilibiliVersion}:${sendInQueue}:${previewPlanKey}`}
-              projectId={id} runId={review.run_id} revision={review.revision} reviewConfirmation={review.token} csrf={csrf}
+            onUnauthorized={onUnauthorized} onReconfirm={reconfirm} recordSelector={sendRecordSelector}
+            projectCompleted={projectCompletionReady} completionSettling={completionSettling}
+            completionJustSettled={completionJustSettled}
+            onCompletionSettled={(taskId) => {
+              setSettlingSendId((current) => current === taskId ? undefined : current);
+              setSettledSendId(taskId);
+            }} />
+            : canShowPreview && review && <SendPreview key={`${review.run_id}:${review.token}:${bilibiliVersion}:${sendInQueue}:${previewPlanKey}`}
+              projectId={id} runId={review.run_id} reviewConfirmation={review.token} csrf={csrf}
               sendInQueue={sendInQueue && !replacement}
               replaces={replacement}
+              recordSelector={sendRecordSelector}
               onReplacementConflict={() => {
                 setReconfirmation(undefined);
                 setSendPane(replacement?.task_id);

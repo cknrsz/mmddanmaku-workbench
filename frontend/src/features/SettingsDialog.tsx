@@ -4,6 +4,7 @@ import {
   ApiError, BilibiliLoginStatus, DEEPSEEK_MODEL, DEEPSEEK_MODEL_LABEL, getSettings,
   ReasoningEffort, saveSettings, SettingsView,
 } from "../api/workbench";
+import { showModalDialog } from "../dialogLayer";
 import { ChatGPTSettings } from "./ChatGPTSettings";
 import { EditModelDraft, GoogleAISettings } from "./GoogleAISettings";
 import {
@@ -92,13 +93,6 @@ function ModelFields({ saved, value, edit, csrf, onUnauthorized, onModelChanged 
         </select>
       </label>
     </>}
-    <label className="field">额外分析要求
-      <textarea name="extra_requirements" rows={5} maxLength={4000} value={value.requirements}
-        onChange={(event) => {
-          const requirements = event.currentTarget.value;
-          edit((draft) => ({ ...draft, requirements }));
-        }} />
-    </label>
   </div>;
 }
 
@@ -124,13 +118,12 @@ function TimingFields({ value, onChange }: {
 }
 
 export function SettingsDialog({
-  yukkuri, yukkuriChecking, onYukkuriChange, csrf, onClose, onUnauthorized, onModelChanged, onReviewSaved, onDualAccountSaved, onDualAccountDraftChange,
+  yukkuri, yukkuriChecking, onYukkuriChange, csrf, onClose, onUnauthorized, onModelChanged, onDualAccountSaved, onDualAccountDraftChange,
   secondaryLogin, secondaryBusy, secondaryError, onSecondaryAction,
 }: {
   yukkuri: boolean; yukkuriChecking: boolean; onYukkuriChange: (enabled: boolean) => Promise<boolean>;
   csrf: string; onClose: () => void; onUnauthorized: () => void;
   onModelChanged: () => void;
-  onReviewSaved: () => void;
   onDualAccountSaved: (enabled: boolean) => void; onDualAccountDraftChange: (enabled: boolean) => void;
   secondaryLogin?: BilibiliLoginStatus; secondaryBusy: boolean; secondaryError: string; onSecondaryAction: () => void;
 }) {
@@ -149,7 +142,7 @@ export function SettingsDialog({
   const noticeError = section === "sending" && error?.section === "sending" &&
     error.message === REPOST_NOTICE_LENGTH_WARNING ? error : undefined;
 
-  useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => { showModalDialog(dialog.current); }, []);
 
   useEffect(() => {
     if (noticeError) repostNoticeInput.current?.focus();
@@ -191,7 +184,7 @@ export function SettingsDialog({
 
   function requestExit() {
     if (saving) return;
-    if (change?.dirty) confirmExit.current?.showModal();
+    if (change?.dirty) showModalDialog(confirmExit.current);
     else leave();
   }
 
@@ -212,7 +205,6 @@ export function SettingsDialog({
       setSaved(result);
       setDraft(makeSettingsDraft(result));
       if (result.llm.version !== saved.llm.version) onModelChanged();
-      if (result.review.uncheck_small_by_default !== saved.review.uncheck_small_by_default) onReviewSaved();
       onDualAccountSaved(result.sending.dual_account_enabled);
       if (exit) leave();
       else setMessage("设置已保存");
@@ -276,11 +268,6 @@ export function SettingsDialog({
               {section === "llm" && <ModelFields saved={saved} value={draft.llm} csrf={csrf}
                 onUnauthorized={onUnauthorized} onModelChanged={onModelChanged}
                 edit={editModel} />}
-              {section === "review" && <div className="flex items-center gap-2 text-sm"><label className="flex items-center gap-2">
-                <input type="checkbox" checked={draft.review.uncheck_small_by_default}
-                  onChange={(event) => edit("review", { uncheck_small_by_default: event.currentTarget.checked })} />
-                默认不勾选小字弹幕
-              </label><button type="button" aria-label="小字弹幕说明" className="help-button" onClick={() => void confirm({ title: "小字弹幕说明", message: "小字弹幕在曾经的MMD中往往是翻译内容", confirmLabel: "知道了", cancelLabel: null })}>?</button></div>}
               {section === "sending" && <div className="space-y-4">
                 <TimingFields value={draft.sending} onChange={(value) => edit("sending", value)} />
                 <div className="flex items-center gap-2 text-sm"><label className="flex items-center gap-2">

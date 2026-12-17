@@ -342,3 +342,60 @@ def test_catalog_validation_does_not_overwrite_concurrent_google_settings(tmp_pa
         assert saved.status_code == 200
         assert stale.status_code == 409 and stale.json()["error"]["code"] == "google_settings_changed"
         assert client.get(SETTINGS).json() == saved.json()
+
+
+def test_google_process_operation_uses_filter_schema_and_validates_failures(tmp_path):
+    captured_schemas = []
+    mode = "good"
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": [model(NEON)]})
+        payload = json.loads(request.content)
+        captured_schemas.append(payload["generationConfig"]["responseJsonSchema"])
+        if mode == "bad_extra":
+            reply = {"items": [{"id": "d1", "decision": "keep", "suggested_text": "forbidden"}]}
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse(
+                frame({"text": json.dumps(reply)}, finish="STOP"),
+            ))
+        if mode == "truncated":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse(
+                frame({"text": '{"items":[{"id":"d1"'}, finish="MAX_TOKENS"),
+            ))
+        if mode == "cred":
+            return httpx.Response(401, json={"error": {"message": "bad key"}})
+        reply = {"items": [{"id": "d1", "decision": "exclude", "reason": "广告"}]}
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse(
+            frame({"text": json.dumps(reply)}, finish="STOP"),
+        ))
+
+    with app_with_inputs(tmp_path, [source("广告弹幕", 1000, 0)],
+                         google_ai_transport=httpx.MockTransport(respond)) as client:
+        headers = connect_session(client)
+        saved = client.put(SETTINGS, headers=headers, json=google_config(NEON, "high", api_key=KEY)).json()
+        project, initial = prepare(client, headers)
+        preset = client.post(f"{API}/presets", headers=headers, json={
+            "format_version": 1, "name": "Google 广告筛选", "operations": ["filter"],
+            "subtitle_policy": "none", "instructions": "排除广告",
+        }).json()
+        body = {
+            "kind": "classify", "snapshot_id": initial["snapshot_id"], "llm_config_version": saved["version"],
+            "preset_id": preset["id"],
+        }
+
+        good = classify(client, project, body, headers, key="g-good").json()["id"]
+        wait_task(client, good, "succeeded")
+        assert results(client, project, good)[0]["decision"] == "exclude"
+        schema_props = captured_schemas[0]["properties"]["items"]["items"]["properties"]
+        assert "decision" in schema_props and "category" not in schema_props
+
+        for fault_mode, expected_state, expected_code in [
+            ("bad_extra", "failed", "llm_invalid_response"),
+            ("truncated", "failed", "llm_context_limit"),
+            ("cred", "paused", "llm_credential_rejected"),
+        ]:
+            mode = fault_mode
+            tid = classify(client, project, body, headers, key=f"g-{fault_mode}").json()["id"]
+            done = wait_task(client, tid, expected_state)
+            assert done["error"]["code"] == expected_code
+            assert results(client, project, tid) == []

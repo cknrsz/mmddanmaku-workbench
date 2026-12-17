@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import sqlite3
 import subprocess
@@ -52,10 +53,10 @@ def static_assets(dist: Path) -> dict[str, bytes]:
     return assets
 
 
-def fetch(port: int, route: str) -> bytes:
+def fetch(port: int, route: str, headers=None) -> bytes:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
     try:
-        connection.request("GET", route)
+        connection.request("GET", route, headers=headers or {})
         response = connection.getresponse()
         if response.status != 200:
             raise ValueError(f"Smoke check got HTTP {response.status} for {route}")
@@ -71,15 +72,41 @@ def runtime_env() -> dict[str, str]:
             "PATH": os.pathsep.join(map(str, (windows / "System32", windows)))}
 
 
+def request_status(port: int, method: str, route: str, headers=None) -> int:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request(method, route, headers=headers or {})
+        response = connection.getresponse()
+        response.read()
+        return response.status
+    finally:
+        connection.close()
+
+
+def guarded_health(port: int, window_cookie: dict[str, str]) -> bool:
+    if request_status(port, "GET", "/api/v1/health") != 403:
+        return False
+    try:
+        return json.loads(fetch(port, "/api/v1/health", window_cookie))["status"] == "ok"
+    except ValueError:
+        return False
+
+
 def smoke_start(root: Path, cwd: Path) -> None:
     assets = static_assets(root / "_internal/frontend/dist")
     exe = root / f"{WORKBENCH}.exe"
     env = runtime_env()
-    if subprocess.run([exe, "--check-runtime"], cwd=cwd, env=env, timeout=30).returncode:
+    if subprocess.run(
+        [exe], cwd=cwd, env={**env, "DANMAKU_INTERNAL_MODE": "check-runtime"}, timeout=30,
+    ).returncode:
         log = root / "data/logs/workbench.jsonl"
         detail = log.read_text(encoding="utf-8").splitlines()[-1] if log.is_file() else "no diagnostic log"
         raise ValueError(f"Extracted frozen dependencies failed validation: {detail}")
-    pages = []
+    token = secrets.token_hex(32)
+    window_cookie = {"Cookie": f"danmaku_window={token}"}
+    headless_env = {
+        **env, "DANMAKU_INTERNAL_MODE": "headless", "DANMAKU_INTERNAL_WINDOW_TOKEN": token,
+    }
     with socket.socket() as foreign:
         foreign.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
@@ -87,16 +114,18 @@ def smoke_start(root: Path, cwd: Path) -> None:
             foreign.listen()
         except OSError:
             pass  # An existing listener already exercises the collision path.
-        with subprocess.Popen([exe, "--no-browser"], cwd=cwd, env=env) as process:
+        with subprocess.Popen([exe], cwd=cwd, env=headless_env) as process:
             try:
-                marker = root / "data/.portable-instance.json"
+                marker = root / "data/.portable-port"
                 deadline = monotonic() + 45
+                port = None
                 while True:
                     if process.poll() is not None:
                         raise ValueError(f"Extracted workbench exited with code {process.returncode}.")
                     try:
-                        port = json.loads(marker.read_text(encoding="utf-8"))["port"]
-                        if json.loads(fetch(port, "/api/v1/health"))["status"] == "ok":
+                        candidate = int(marker.read_text(encoding="ascii"))
+                        if guarded_health(candidate, window_cookie):
+                            port = candidate
                             break
                     except (OSError, ValueError, http.client.HTTPException):
                         if monotonic() >= deadline:
@@ -104,11 +133,15 @@ def smoke_start(root: Path, cwd: Path) -> None:
                     sleep(0.2)
                 if port == 8000:
                     raise ValueError("Workbench used the occupied port.")
+                if request_status(port, "GET", "/") != 403:
+                    raise ValueError("An external browser could open the workbench without a window token.")
                 for route, expected in assets.items():
-                    if fetch(port, route) != expected:
+                    if fetch(port, route, window_cookie) != expected:
                         raise ValueError(f"Extracted backend served incorrect content for {route}.")
                 origin = f"http://127.0.0.1:{port}"
-                with_request = {"Origin": origin, "X-Danmaku-Local": "1", "Sec-Fetch-Site": "same-origin"}
+                with_request = {
+                    **window_cookie, "Origin": origin, "X-Danmaku-Local": "1", "Sec-Fetch-Site": "same-origin",
+                }
                 session = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 try:
                     session.request("POST", "/api/v1/session", headers=with_request)
@@ -119,39 +152,24 @@ def smoke_start(root: Path, cwd: Path) -> None:
                     reply.read()
                 finally:
                     session.close()
-                for _ in range(2):
-                    page = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                    try:
-                        page.request("GET", "/api/v1/portable/page",
-                                     headers={"Cookie": cookie, "Sec-Fetch-Site": "same-origin"})
-                        reply = page.getresponse()
-                    except (OSError, http.client.HTTPException):
-                        page.close()
-                        raise
-                    pages.append((page, reply))
-                    if reply.status != 200 or reply.readline() != b"data: false\n":
-                        raise ValueError("Extracted page presence stream is unavailable.")
-                subprocess.run([exe, "--no-browser"], cwd=cwd, env=env, check=True, timeout=10)
+                duplicate = subprocess.run([exe], cwd=cwd, env=headless_env, timeout=10)
+                if duplicate.returncode == 0:
+                    raise ValueError("A duplicate headless launch unexpectedly replaced the active instance.")
                 if process.poll() is not None:
                     raise ValueError("Duplicate launch interrupted the existing backend.")
-                page, reply = pages.pop()
-                reply.close()
-                page.close()
-                if json.loads(fetch(port, "/api/v1/health"))["status"] != "ok":
-                    raise ValueError("Closing one page interrupted the backend.")
-                page, reply = pages.pop()
-                reply.close()
-                page.close()
+                if json.loads(fetch(port, "/api/v1/health", window_cookie))["status"] != "ok":
+                    raise ValueError("A duplicate launch interrupted the backend.")
+                if request_status(port, "POST", "/api/v1/portable/shutdown") != 403:
+                    raise ValueError("The internal shutdown endpoint accepted an unauthenticated request.")
+                if request_status(port, "POST", "/api/v1/portable/shutdown", window_cookie) != 204:
+                    raise ValueError("The internal headless shutdown endpoint rejected its window token.")
                 if process.wait(timeout=25) != 0:
-                    raise ValueError("Extracted workbench failed to shut down after the last page.")
+                    raise ValueError("Extracted workbench failed to shut down cleanly.")
                 database = root / "data/workbench.sqlite3"
                 with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
                     if connection.execute("PRAGMA quick_check").fetchone() != ("ok",):
                         raise ValueError("Extracted workbench left an invalid database.")
             finally:
-                for page, reply in pages:
-                    reply.close()
-                    page.close()
                 if process.poll() is None:
                     process.terminate()
                 process.wait(timeout=10)

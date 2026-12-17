@@ -4,7 +4,7 @@ from hashlib import sha256
 from itertools import batched
 from json import dumps
 
-from sqlalchemy import delete, func, literal, select, tuple_
+from sqlalchemy import delete, func, literal, select, tuple_, union_all
 from sqlalchemy.dialects.sqlite import insert
 
 from danmaku.domain.inputs import (
@@ -12,7 +12,7 @@ from danmaku.domain.inputs import (
     SubtitleVersion, Workflow,
 )
 from danmaku.persistence.input_rows import (
-    CueRow, ProjectPartsRow, SnapshotRow, SourceItemRow, SourcePayloadRow, SourcePullRow, SubtitleRow, WorkflowRow,
+    CueRow, ImportChunkRow, ImportRequestRow, ProjectPartsRow, SnapshotRow, SourceItemRow, SourcePayloadRow, SourcePullRow, SubtitleRow, WorkflowRow,
 )
 from danmaku.persistence.repository import SqliteRepository, TaskRow
 
@@ -86,6 +86,47 @@ class InputRepository(SqliteRepository):
                 snapshot.last_pull = PullStatus.model_validate(pull)
         return snapshots
 
+    def import_request(self, project_id: str, key: str) -> tuple[str, str, bool] | None:
+        row = self.session.get(ImportRequestRow, (project_id, key))
+        return (row.digest, row.task_id, row.reused) if row else None
+
+    def remember_import(self, project_id: str, key: str, digest: str, task_id: str, reused: bool) -> None:
+        self.session.add(ImportRequestRow(project_id=project_id, key=key, digest=digest,
+                                          task_id=task_id, reused=reused))
+
+    def stage_derived(self, task_id: str, start: int, items: list[NormalizedItem]) -> None:
+        self.session.add(ImportChunkRow(task_id=task_id, start=start, items=[i.model_dump() for i in items]))
+
+    def take_derived(self, task_id: str, start: int) -> list[NormalizedItem]:
+        return [NormalizedItem.model_validate(i) for i in self._take_chunk(task_id, start)]
+
+    def stage_items(self, task_id: str, start: int, items: list[SourceItem]) -> None:
+        self.session.add(ImportChunkRow(task_id=task_id, start=start, items=[i.model_dump() for i in items]))
+
+    def take_items(self, task_id: str, start: int) -> list[SourceItem]:
+        return [SourceItem.model_validate(i) for i in self._take_chunk(task_id, start)]
+
+    def _take_chunk(self, task_id: str, start: int) -> list[dict]:
+        chunk = self.session.get(ImportChunkRow, (task_id, start))
+        if chunk is None:
+            raise ValueError("Missing import chunk")
+        self.session.delete(chunk)
+        return chunk.items
+
+    def overlapping_imports(self, ids: list[str], hashes: set[bytes]) -> set[str]:
+        matches = set()
+        for batch in batched(ids, 500):
+            rows = select(SourceItemRow.snapshot_id, SourcePayloadRow.raw_hash).join(
+                SourcePayloadRow, SourceItemRow.payload_id == SourcePayloadRow.id,
+            ).where(SourceItemRow.snapshot_id.in_(batch))
+            matches.update(sid for sid, value in self.session.execute(rows) if value in hashes)
+            # Unprocessed rows must participate too, including while a task is paused.
+            pending = select(ImportChunkRow.task_id, ImportChunkRow.items).where(ImportChunkRow.task_id.in_(batch))
+            for sid, items in self.session.execute(pending):
+                if sid not in matches and any(bytes.fromhex(_content_hash(i)) in hashes for i in items):
+                    matches.add(sid)
+        return matches
+
     def next_snapshot_sequence(self, project_id: str) -> int:
         maximum = self.session.scalar(self._snapshots(project_id).with_only_columns(
             func.max(SnapshotRow.summary["sequence"].as_integer()),
@@ -106,6 +147,8 @@ class InputRepository(SqliteRepository):
             summary["content_hash"] = snapshot.content_hash
         if snapshot.merged_name is not None:
             summary["merged_name"] = snapshot.merged_name
+        if snapshot.origin_names:
+            summary["origin_names"] = snapshot.origin_names
         if snapshot.member_parts:
             summary["member_parts"] = {member: part.model_dump() for member, part in snapshot.member_parts.items()}
         row = self.session.get(SnapshotRow, snapshot.id)
@@ -144,10 +187,48 @@ class InputRepository(SqliteRepository):
         rows = self.session.scalars(query.order_by(item.time_ms, item.source_key).limit(limit).offset(offset))
         return [SnapshotItem(id=row["source_key"], **row) for row in rows]
 
+    def snapshot_preview_items(
+        self, snapshot_ids: list[str], limit: int, *, offset: int = 0,
+    ) -> list[tuple[str, str, SnapshotItem]]:
+        item = SourceItemRow
+        parts = [
+            select(
+                (literal(f"{snapshot_id}:") + item.source_key).label("preview_key"),
+                item.snapshot_id.label("snapshot_id"), item.time_ms, item.normalized.label("normalized"),
+            ).where(*self._visible_snapshot_items(snapshot_id))
+            for snapshot_id in snapshot_ids
+        ]
+        preview = union_all(*parts).subquery()
+        rows = self.session.execute(
+            select(preview.c.preview_key, preview.c.snapshot_id, preview.c.normalized)
+            .order_by(preview.c.time_ms, preview.c.preview_key).limit(limit).offset(offset)
+        ).mappings()
+        items = []
+        for row in rows:
+            data = row["normalized"]
+            items.append((row["snapshot_id"], row["preview_key"], SnapshotItem(id=data["source_key"], **data)))
+        return items
+
+    def snapshot_export_items(self, snapshot_ids: list[str]) -> list[SnapshotItem]:
+        item = SourceItemRow
+        parts = [
+            select(
+                (literal(f"{snapshot_id}:") + item.source_key).label("preview_key"),
+                item.time_ms, item.normalized.label("normalized"),
+            ).where(*self._visible_snapshot_items(snapshot_id)) for snapshot_id in snapshot_ids
+        ]
+        preview = union_all(*parts).subquery()
+        rows = self.session.execute(
+            select(preview.c.time_ms, preview.c.normalized)
+            .order_by(preview.c.time_ms, preview.c.preview_key)
+        ).mappings()
+        return [SnapshotItem(id=row["normalized"]["source_key"], **row["normalized"]) for row in rows]
+
     def copy_snapshot_items(self, target_id: str, source_id: str) -> None:
         item = SourceItemRow
         key = literal(f"{source_id}:") + item.source_key
-        rows = select(literal(target_id), key, item.time_ms, item.payload_id, item.source_key).where(
+        delivery_key = func.coalesce(item.delivery_key, item.source_key)
+        rows = select(literal(target_id), key, item.time_ms, item.payload_id, delivery_key).where(
             item.snapshot_id == source_id, item.source_key != REPOST_NOTICE.source_key,
         )
         self.session.execute(insert(item.__table__).from_select(

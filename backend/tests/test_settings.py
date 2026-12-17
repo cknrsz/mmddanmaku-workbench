@@ -93,28 +93,32 @@ def test_send_interval_minimum_applies_to_both_settings_endpoints(tmp_path):
             assert client.get(f"{settings}/sending").json() == timing
 
 
-def test_review_settings_upgrade_from_schema_26(tmp_path):
+def test_removed_review_settings_are_rejected_and_removed_on_upgrade(tmp_path):
     path = f"{API}/settings"
     db = tmp_path / "workbench.sqlite3"
     with open_client(tmp_path) as client:
-        project = create_project(client, connect_session(client))
+        headers = connect_session(client)
+        assert set(client.get(path).json()) == {"bilibili", "llm", "sending"}
+        assert client.put(path, headers=headers, json={"review": {"uncheck_small_by_default": False}}).status_code == 422
 
-    # Version 26 tracked projects and review revisions but had no review settings table.
+    # Version 42 stored the removed small-font preference in this table.
     with closing(sqlite3.connect(db)) as connection, connection:
-        connection.execute("DROP TABLE review_settings")
-        connection.execute("UPDATE schema_version SET version = 26")
+        connection.execute(
+            "CREATE TABLE review_settings (owner_id VARCHAR PRIMARY KEY, uncheck_small_by_default BOOLEAN NOT NULL)"
+        )
+        connection.execute("INSERT INTO review_settings VALUES ('owner', 1)")
+        connection.execute("UPDATE schema_version SET version = 42")
 
     with open_client(tmp_path) as client:
         headers = connect_session(client)
-        assert client.get(f"{API}/projects/{project}").status_code == 200
-        assert client.get(path).json()["review"] == {"uncheck_small_by_default": True}
-        update = {"review": {"uncheck_small_by_default": False}}
-        assert client.put(path, headers=headers, json=update).json()["review"] == update["review"]
+        assert set(client.get(path).json()) == {"bilibili", "llm", "sending"}
+        assert client.put(path, headers=headers, json={"review": {"uncheck_small_by_default": False}}).status_code == 422
 
-    assert db.with_name("workbench.sqlite3.v26.bak").is_file()
-    with open_client(tmp_path) as client:
-        connect_session(client)
-        assert client.get(path).json()["review"] == update["review"]
+    assert db.with_name("workbench.sqlite3.v42.bak").is_file()
+    with closing(sqlite3.connect(db)) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'review_settings'"
+        ).fetchone() == (0,)
 
 
 def test_global_sending_settings_merge_explicit_values_and_validate_saved_interval(tmp_path):
@@ -143,9 +147,7 @@ def test_global_sending_settings_merge_explicit_values_and_validate_saved_interv
         assert update({"dual_account_enabled": None}) == before["sending"]
 
         for sending in ({"item_min_seconds": 26}, {"item_max_seconds": 19}, {"item_max_seconds": None}):
-            response = client.put(path, headers=headers, json={
-                "sending": sending, "review": {"uncheck_small_by_default": False},
-            })
+            response = client.put(path, headers=headers, json={"sending": sending})
             assert response.status_code == 422
             assert response.json()["error"]["code"] == "invalid_fields"
             assert client.get(path).json() == before
@@ -279,3 +281,42 @@ def test_frozen_model_config_rechecks_only_same_owner_and_full_endpoint(tmp_path
             assert failed.value.info.code == "llm_credential_missing"
         expected = [original, replacement] if change in {"rotate", "replacement_missing"} else [original]
         assert store.reads == expected
+
+
+def test_generic_process_ignores_global_extra_requirements_while_legacy_keeps_it(tmp_path):
+    from test_analysis import app_with_inputs, classify, prepare, source
+    from test_workbench import wait_task
+
+    seen = []
+
+    class RecordingModel:
+        async def generate(self, config, secret, operation, instructions, data):
+            seen.append((operation, instructions))
+            if operation == "process":
+                return {"items": [{"id": item["id"], "decision": "keep"} for item in data["items"]]}
+            return {"items": [{"id": item["id"], "category": "other", "evidence": "sufficient"} for item in data["items"]]}
+
+    with app_with_inputs(tmp_path, [source("测试弹幕", 1000, 1)], model=RecordingModel()) as client:
+        headers = connect_session(client)
+        saved = client.put(f"{API}/settings/llm", headers=headers, json={
+            "provider": "openai_compatible", "base_url": "https://model.example.invalid/v1",
+            "model": "synthetic-v1", "api_key": "synthetic-key", "extra_requirements": "GLOBAL_LEGACY_ONLY",
+        }).json()
+        project, base = prepare(client, headers)
+        preset = client.post(f"{API}/presets", headers=headers, json={
+            "format_version": 1, "name": "通用预设", "operations": ["filter"],
+            "subtitle_policy": "none", "instructions": "PRESET_RULE",
+        }).json()
+
+        legacy_id = classify(client, project, {**base, "llm_config_version": saved["version"]}, headers, key="leg").json()["id"]
+        wait_task(client, legacy_id, "succeeded")
+        generic_id = classify(client, project, {
+            "kind": "classify", "snapshot_id": base["snapshot_id"], "llm_config_version": saved["version"],
+            "preset_id": preset["id"], "run_requirements": "RUN_ONLY_REQ",
+        }, headers, key="gen").json()["id"]
+        wait_task(client, generic_id, "succeeded")
+
+        assert seen[0][0] == "classify" and "GLOBAL_LEGACY_ONLY" in seen[0][1]
+        assert seen[1][0] == "process"
+        assert "PRESET_RULE" in seen[1][1] and "RUN_ONLY_REQ" in seen[1][1]
+        assert "GLOBAL_LEGACY_ONLY" not in seen[1][1]

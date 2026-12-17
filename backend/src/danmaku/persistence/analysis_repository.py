@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Text, UniqueConstraint, delete, or_, select
+from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Text, UniqueConstraint, delete, or_, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from danmaku.domain.analysis import (
@@ -8,7 +8,8 @@ from danmaku.domain.analysis import (
     REVIEWABLE_RUN_STATES,
 )
 from danmaku.domain.inputs import NormalizedItem, REPOST_NOTICE, Snapshot
-from danmaku.domain.workbench import TaskState
+from danmaku.domain.presets import PresetSpec, PresetVersionView, PresetView
+from danmaku.domain.workbench import TaskState, TokenUsage, WorkbenchError
 from danmaku.persistence.input_repository import InputRepository
 from danmaku.persistence.input_rows import SnapshotRow, SourceItemRow
 from danmaku.persistence.repository import Base, ProjectRow, TaskRow
@@ -62,6 +63,19 @@ class AnalysisBatchRow(Base):
     diagnostic: Mapped[str | None]
 
 
+class AnalysisRunBatchRow(Base):
+    __tablename__ = "analysis_run_batches"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("analysis_runs.id", ondelete="CASCADE"), primary_key=True)
+    batch_index: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str]
+    item_keys: Mapped[list[str]] = mapped_column(JSON)
+    subtitle_start_ms: Mapped[int | None]
+    subtitle_end_ms: Mapped[int | None]
+    track_hints: Mapped[dict[str, str] | None] = mapped_column(JSON(none_as_null=True))
+    usage: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
+
 class ClassificationRow(Base):
     __tablename__ = "classifications"
     __table_args__ = (
@@ -95,6 +109,7 @@ class AnalysisConsoleRow(Base):
     reasoning: Mapped[str] = mapped_column(Text)
     output: Mapped[str] = mapped_column(Text)
     summaries: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True))
+    usage: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
     model: Mapped[str]
 
@@ -104,6 +119,27 @@ class AnalysisConsoleRow(Base):
         DateTime,
         default=lambda: datetime.now(UTC).replace(tzinfo=None),
     )
+
+
+class ProcessingPresetRow(Base):
+    __tablename__ = "processing_presets"
+    __table_args__ = (Index("ix_presets_owner", "owner_id", "updated_at"),)
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    owner_id: Mapped[str]
+    current_version: Mapped[int]
+    active: Mapped[bool] = mapped_column(Boolean)
+    created_at: Mapped[str]
+    updated_at: Mapped[str]
+
+
+class ProcessingPresetVersionRow(Base):
+    __tablename__ = "processing_preset_versions"
+
+    preset_id: Mapped[str] = mapped_column(ForeignKey("processing_presets.id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    spec: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[str]
 
 
 class AnalysisRepository(InputRepository):
@@ -141,14 +177,14 @@ class AnalysisRepository(InputRepository):
     def add_run(self, run: AnalysisInput) -> None:
         self.session.add(AnalysisRunRow(
             id=run.id, project_id=run.project_id, snapshot_id=run.snapshot_id,
-            primary_subtitle_id=run.subtitle_version_id or run.japanese_subtitle_version_id, inputs=run.model_dump(),
+            primary_subtitle_id=run.subtitle_version_id or run.foreign_subtitle_version_id, inputs=run.model_dump(),
         ))
 
     def subtitle_in_use(self, project_id: str, version_id: str) -> bool:
         reference = select(AnalysisRunRow.id).where(
             AnalysisRunRow.project_id == project_id,
             or_(AnalysisRunRow.primary_subtitle_id == version_id,
-                AnalysisRunRow.inputs["japanese_subtitle_version_id"].as_string() == version_id),
+                AnalysisRunRow.inputs["foreign_subtitle_version_id"].as_string() == version_id),
         )
         return bool(self.session.scalar(select(reference.exists())))
 
@@ -176,11 +212,23 @@ class AnalysisRepository(InputRepository):
     @staticmethod
     def _run(inputs: dict, state: TaskState, summary: dict) -> AnalysisRun:
         name = Snapshot.model_validate(summary).name
-        title = f"{name}（已跳过分析）" if inputs.get("strategy") == "skipped" else f"{name}分析"
+        preset = inputs.get("preset")
+        if inputs.get("strategy") == "skipped":
+            title = f"{name}（已跳过分析）"
+        elif inputs.get("trial"):
+            preset_name = preset.get("name") if isinstance(preset, dict) else None
+            title = f"[试运行] {name} · {preset_name}" if preset_name else f"[试运行] {name}分析"
+        elif isinstance(preset, dict) and preset.get("engine") == "generic":
+            title = f"{name} · {preset['name']}"
+        else:
+            title = f"{name}分析"
         return AnalysisRun(**inputs, state=state, name=title)
 
     def reviewable_runs(self, project_id: str, before: int | None, count: int) -> list[tuple[int, AnalysisRun]]:
-        query = self._runs(project_id).add_columns(TaskRow.order).where(TaskRow.state.in_(REVIEWABLE_RUN_STATES))
+        query = self._runs(project_id).add_columns(TaskRow.order).where(
+            TaskRow.state.in_(REVIEWABLE_RUN_STATES),
+            AnalysisRunRow.inputs["trial"].as_boolean().is_not(True),
+        )
         if before is not None:
             query = query.where(TaskRow.order < before)
         rows = self.session.execute(query.order_by(TaskRow.order.desc()).limit(count))
@@ -198,7 +246,9 @@ class AnalysisRepository(InputRepository):
                  .join(SnapshotRow, SnapshotRow.id == AnalysisRunRow.snapshot_id)
                  .where(ProjectRow.owner_id == owner_id, TaskRow.state == "succeeded",
                         SnapshotRow.summary["content_hash"].as_string() == content_hash,
-                        AnalysisRunRow.inputs["strategy"].as_string().is_distinct_from("skipped"))
+                        AnalysisRunRow.inputs["strategy"].as_string().is_distinct_from("skipped"),
+                        AnalysisRunRow.inputs["strategy"].as_string().is_distinct_from("generic_filter"),
+                        AnalysisRunRow.inputs["trial"].as_boolean().is_not(True))
                  .order_by(TaskRow.order.desc()))
         if run_id is not None:
             query = query.where(AnalysisRunRow.id == run_id)
@@ -225,6 +275,75 @@ class AnalysisRepository(InputRepository):
         )
         return [NormalizedItem.model_validate(row) for row in rows]
 
+    def analysis_source_items_by_keys(self, snapshot_id: str, keys: list[str]) -> list[NormalizedItem]:
+        if not keys:
+            return []
+        by_key: dict[str, NormalizedItem] = {}
+        item = SourceItemRow
+        for start in range(0, len(keys), 500):
+            chunk = keys[start:start + 500]
+            rows = self.session.execute(
+                select(item.source_key, item.normalized).where(
+                    item.snapshot_id == snapshot_id,
+                    item.source_key.in_(chunk),
+                    item.source_key != REPOST_NOTICE.source_key,
+                )
+            )
+            for source_key, normalized in rows:
+                by_key[source_key] = NormalizedItem.model_validate(normalized)
+        return [by_key[key] for key in keys if key in by_key]
+
+    def save_analysis_batches(self, run_id: str, batches: list[dict]) -> None:
+        if not batches:
+            return
+        self.session.execute(AnalysisRunBatchRow.__table__.insert(), [
+            {"run_id": run_id, **batch} for batch in batches
+        ])
+
+    def analysis_batches(self, run_id: str) -> list[dict]:
+        rows = self.session.scalars(
+            select(AnalysisRunBatchRow)
+            .where(AnalysisRunBatchRow.run_id == run_id)
+            .order_by(AnalysisRunBatchRow.batch_index)
+        )
+        return [
+            {
+                "batch_index": row.batch_index,
+                "status": row.status,
+                "item_keys": list(row.item_keys),
+                "subtitle_start_ms": row.subtitle_start_ms,
+                "subtitle_end_ms": row.subtitle_end_ms,
+                "track_hints": dict(row.track_hints) if row.track_hints else None,
+                "usage": TokenUsage.model_validate(row.usage) if row.usage else None,
+            }
+            for row in rows
+        ]
+
+    def analysis_batch(self, run_id: str, batch_index: int) -> dict | None:
+        row = self.session.get(AnalysisRunBatchRow, (run_id, batch_index))
+        if row is None:
+            return None
+        return {
+            "batch_index": row.batch_index,
+            "status": row.status,
+            "item_keys": list(row.item_keys),
+            "subtitle_start_ms": row.subtitle_start_ms,
+            "subtitle_end_ms": row.subtitle_end_ms,
+            "track_hints": dict(row.track_hints) if row.track_hints else None,
+            "usage": TokenUsage.model_validate(row.usage) if row.usage else None,
+        }
+
+    def mark_analysis_batch_in_flight(self, run_id: str, batch_index: int) -> None:
+        row = self.session.get(AnalysisRunBatchRow, (run_id, batch_index))
+        if row is not None and row.status != "completed":
+            row.status = "in_flight"
+
+    def complete_analysis_batch(self, run_id: str, batch_index: int, usage: TokenUsage | None) -> None:
+        row = self.session.get(AnalysisRunBatchRow, (run_id, batch_index))
+        if row is not None:
+            row.status = "completed"
+            row.usage = usage.model_dump(mode="json") if usage is not None else None
+
     def classifications(self, run_id: str, after: str, count: int) -> list[Classification]:
         rows = self.session.scalars(select(ClassificationRow.result).where(
             ClassificationRow.run_id == run_id, ClassificationRow.id > after,
@@ -243,7 +362,7 @@ class AnalysisRepository(InputRepository):
 
     def save_console(
         self, attempt_id: int, reasoning: str, output: str, status: ConsoleStatus,
-        summaries: list[ReasoningSummary] | None,
+        summaries: list[ReasoningSummary] | None, usage: TokenUsage | None = None,
     ) -> None:
         row = self.session.get(AnalysisConsoleRow, attempt_id)
         if row is not None:
@@ -251,6 +370,7 @@ class AnalysisRepository(InputRepository):
             row.output = output
             row.status = status
             row.summaries = [part.model_dump() for part in summaries] if summaries else None
+            row.usage = usage.model_dump(mode="json") if usage is not None else None
 
     def latest_console(self, run_id: str) -> AnalysisConsole | None:
         query = (
@@ -266,3 +386,192 @@ class AnalysisRepository(InputRepository):
             return None
         console = AnalysisConsole.model_validate(row, from_attributes=True)
         return console.model_copy(update={"created_at": row.created_at.replace(tzinfo=UTC)})
+
+    @staticmethod
+    def _preset_view(row: ProcessingPresetRow, spec_data: dict) -> PresetView:
+        spec = PresetSpec.model_validate(spec_data)
+        return PresetView(
+            id=row.id,
+            name=spec.name,
+            description=spec.description,
+            builtin=False,
+            active=row.active,
+            current_version=row.current_version,
+            engine="generic",
+            operations=spec.operations,
+            subtitle_policy=spec.subtitle_policy,
+            instructions=spec.instructions,
+            created_at=datetime.fromisoformat(row.created_at),
+            updated_at=datetime.fromisoformat(row.updated_at),
+        )
+
+    def list_presets(self, owner_id: str, *, include_inactive: bool = False) -> list[PresetView]:
+        query = (
+            select(ProcessingPresetRow, ProcessingPresetVersionRow.spec)
+            .join(
+                ProcessingPresetVersionRow,
+                (ProcessingPresetVersionRow.preset_id == ProcessingPresetRow.id)
+                & (ProcessingPresetVersionRow.version == ProcessingPresetRow.current_version),
+            )
+            .where(ProcessingPresetRow.owner_id == owner_id)
+        )
+        if not include_inactive:
+            query = query.where(ProcessingPresetRow.active.is_(True))
+        query = query.order_by(ProcessingPresetRow.updated_at.desc(), ProcessingPresetRow.id.desc())
+        return [self._preset_view(row, spec) for row, spec in self.session.execute(query)]
+
+    def get_preset(self, owner_id: str, preset_id: str) -> PresetView | None:
+        query = (
+            select(ProcessingPresetRow, ProcessingPresetVersionRow.spec)
+            .join(
+                ProcessingPresetVersionRow,
+                (ProcessingPresetVersionRow.preset_id == ProcessingPresetRow.id)
+                & (ProcessingPresetVersionRow.version == ProcessingPresetRow.current_version),
+            )
+            .where(ProcessingPresetRow.id == preset_id, ProcessingPresetRow.owner_id == owner_id)
+        )
+        result = self.session.execute(query).one_or_none()
+        return self._preset_view(*result) if result else None
+
+    def get_preset_version(self, owner_id: str, preset_id: str, version: int) -> tuple[PresetView, PresetVersionView] | None:
+        preset = self.get_preset(owner_id, preset_id)
+        if preset is None:
+            return None
+        version_row = self.session.get(ProcessingPresetVersionRow, (preset_id, version))
+        if version_row is None:
+            return None
+        return preset, PresetVersionView(
+            preset_id=preset_id,
+            version=version_row.version,
+            spec=PresetSpec.model_validate(version_row.spec),
+            created_at=datetime.fromisoformat(version_row.created_at),
+        )
+
+    def list_preset_versions(self, owner_id: str, preset_id: str) -> list[PresetVersionView] | None:
+        owner = self.session.scalar(
+            select(ProcessingPresetRow.id).where(
+                ProcessingPresetRow.id == preset_id, ProcessingPresetRow.owner_id == owner_id,
+            )
+        )
+        if owner is None:
+            return None
+        rows = self.session.scalars(
+            select(ProcessingPresetVersionRow)
+            .where(ProcessingPresetVersionRow.preset_id == preset_id)
+            .order_by(ProcessingPresetVersionRow.version.desc())
+        )
+        return [
+            PresetVersionView(
+                preset_id=row.preset_id,
+                version=row.version,
+                spec=PresetSpec.model_validate(row.spec),
+                created_at=datetime.fromisoformat(row.created_at),
+            )
+            for row in rows
+        ]
+
+    def create_preset(self, owner_id: str, preset_id: str, spec: PresetSpec, now: datetime) -> PresetView:
+        ts = now.astimezone(UTC).isoformat()
+        row = ProcessingPresetRow(
+            id=preset_id, owner_id=owner_id, current_version=1, active=True, created_at=ts, updated_at=ts,
+        )
+        version_row = ProcessingPresetVersionRow(
+            preset_id=preset_id, version=1, spec=spec.model_dump(), created_at=ts,
+        )
+        self.session.add(row)
+        self.session.flush()
+        self.session.add(version_row)
+        self.session.flush()
+        return self._preset_view(row, version_row.spec)
+
+    def update_preset(
+        self, owner_id: str, preset_id: str, expected_version: int, spec: PresetSpec, now: datetime,
+    ) -> PresetView:
+        current = self.get_preset(owner_id, preset_id)
+        if current is None:
+            raise WorkbenchError(404, "preset_not_found", "找不到预设")
+        if not current.active:
+            raise WorkbenchError(409, "preset_inactive", "预设已停用，无法继续修改")
+        if current.current_version != expected_version:
+            raise WorkbenchError(409, "version_conflict", "预设版本已更新，请刷新后重试")
+        if (
+            current.name == spec.name
+            and current.description == spec.description
+            and current.operations == spec.operations
+            and current.subtitle_policy == spec.subtitle_policy
+            and current.instructions == spec.instructions
+        ):
+            return current
+        ts = now.astimezone(UTC).isoformat()
+        next_version = expected_version + 1
+        result = self.session.execute(
+            update(ProcessingPresetRow)
+            .where(
+                ProcessingPresetRow.id == preset_id,
+                ProcessingPresetRow.owner_id == owner_id,
+                ProcessingPresetRow.current_version == expected_version,
+                ProcessingPresetRow.active.is_(True),
+            )
+            .values(current_version=next_version, updated_at=ts)
+        )
+        if result.rowcount != 1:
+            row = self.session.scalar(
+                select(ProcessingPresetRow).where(
+                    ProcessingPresetRow.id == preset_id, ProcessingPresetRow.owner_id == owner_id,
+                )
+            )
+            if row is None:
+                raise WorkbenchError(404, "preset_not_found", "找不到预设")
+            if not row.active:
+                raise WorkbenchError(409, "preset_inactive", "预设已停用，无法继续修改")
+            raise WorkbenchError(409, "version_conflict", "预设版本已更新，请刷新后重试")
+        self.session.add(ProcessingPresetVersionRow(
+            preset_id=preset_id, version=next_version, spec=spec.model_dump(), created_at=ts,
+        ))
+        self.session.flush()
+        view = self.get_preset(owner_id, preset_id)
+        assert view is not None
+        return view
+
+    def delete_preset(self, owner_id: str, preset_id: str) -> None:
+        result = self.session.execute(
+            delete(ProcessingPresetRow).where(
+                ProcessingPresetRow.id == preset_id,
+                ProcessingPresetRow.owner_id == owner_id,
+            )
+        )
+        if result.rowcount != 1:
+            raise WorkbenchError(404, "preset_not_found", "找不到预设")
+
+    def deactivate_preset(self, owner_id: str, preset_id: str, expected_version: int, now: datetime) -> PresetView:
+        ts = now.astimezone(UTC).isoformat()
+        result = self.session.execute(
+            update(ProcessingPresetRow)
+            .where(
+                ProcessingPresetRow.id == preset_id,
+                ProcessingPresetRow.owner_id == owner_id,
+                ProcessingPresetRow.current_version == expected_version,
+                ProcessingPresetRow.active.is_(True),
+            )
+            .values(active=False, updated_at=ts)
+        )
+        if result.rowcount != 1:
+            existing = self.get_preset(owner_id, preset_id)
+            if existing is None:
+                raise WorkbenchError(404, "preset_not_found", "找不到预设")
+            if not existing.active and existing.current_version == expected_version:
+                return existing
+            raise WorkbenchError(409, "version_conflict", "预设版本已更新，请刷新后重试")
+        view = self.get_preset(owner_id, preset_id)
+        assert view is not None
+        return view
+
+    def delete_preset(self, owner_id: str, preset_id: str) -> None:
+        result = self.session.execute(
+            delete(ProcessingPresetRow).where(
+                ProcessingPresetRow.id == preset_id,
+                ProcessingPresetRow.owner_id == owner_id,
+            )
+        )
+        if result.rowcount != 1:
+            raise WorkbenchError(404, "preset_not_found", "找不到预设")

@@ -149,7 +149,7 @@ export function ChatGPTSettings({ csrf, value, onChange, onUnauthorized, onConne
           })}>{busy ? "正在处理…" : "退出登录"}</button> : <button type="button" data-oai-siwc-button=""
           className="inline-flex min-h-10 items-center gap-2 rounded-md border border-transparent bg-black px-3.5 py-2 text-sm font-semibold text-white hover:bg-neutral-800 disabled:opacity-50"
           disabled={busy} onClick={() => void action(() => startChatGPTLogin(csrf, active?.id ?? null, false))}>
-          <img src={mark} alt="" width={21} height={21} aria-hidden="true" />Sign in with ChatGPT
+          <img src={mark} alt="" width={21} height={21} className="size-[1.3125rem]" aria-hidden="true" />Sign in with ChatGPT
         </button>}
         {active?.connected && !active.sharing && <button type="button" className="secondary"
           disabled={busy} onClick={() => void action(() => startChatGPTLogin(csrf, active.id, true))}>授权订阅用量</button>}
@@ -200,7 +200,7 @@ export function ChatGPTSettings({ csrf, value, onChange, onUnauthorized, onConne
           <input type="checkbox" checked={enabled} disabled={!canDisable}
             onChange={(event) => onChange({ ...value, effort: defaultChatGPTEffort(model, event.currentTarget.checked) })} />
           启用思考
-          {!canDisable && <span className="text-ink-muted">此模型要求思考</span>}
+          {!canDisable && <span className="text-warning">此模型要求思考</span>}
         </label>
         {enabled && <label className="field">思考强度
           <select value={effort ?? ""} onChange={(event) => onChange({ ...value, effort: event.currentTarget.value as ChatGPTEffort })}>

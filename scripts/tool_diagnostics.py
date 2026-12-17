@@ -27,6 +27,6 @@ def failure(stage, error=None):
 
 
 if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1] in {
-    "vite_configuration", "vite_proxy", "vite_dev", "vite_build",
+    "vite_build",
 }:
     failure(sys.argv[1])

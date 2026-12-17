@@ -1,4 +1,3 @@
-from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from collections.abc import Mapping
 from hashlib import sha256
 from typing import Protocol
@@ -6,8 +5,9 @@ from typing import Protocol
 from danmaku.application.ports import UnitOfWork
 from danmaku.application.projects import require_project
 from danmaku.domain.inputs import (
-    MAX_SUBTITLE_BYTES, ParsedSubtitle, SubtitleEncoding, SubtitleFormat, SubtitleLanguage, SubtitleVersion, Workflow,
+    MAX_SUBTITLE_BYTES, ParsedSubtitle, SubtitleFormat, SubtitleLanguage, SubtitleVersion, Workflow,
 )
+from danmaku.domain.text_encoding import decode_candidates
 from danmaku.domain.workbench import Principal, WorkbenchError
 
 
@@ -28,7 +28,7 @@ class Subtitles:
 
     def upload(
         self, actor: Principal, project_id: str, original: bytes,
-        format: SubtitleFormat, encoding: SubtitleEncoding, filename: str | None = None,
+        format: SubtitleFormat, filename: str | None = None,
         language: SubtitleLanguage | None = None,
     ) -> SubtitleVersion:
         with self.database() as repository:
@@ -36,16 +36,27 @@ class Subtitles:
             parts = repository.video_parts(project_id)
         if len(original) > MAX_SUBTITLE_BYTES:
             raise WorkbenchError(413, "subtitle_too_large", "字幕文件超过 2 MiB")
-        if format in {"srt", "txt"} and encoding == "utf-8" and original.startswith((BOM_UTF16_LE, BOM_UTF16_BE)):
-            encoding = "utf-16"
-        try:
-            text = original.decode("utf-8-sig" if encoding == "utf-8" else encoding)
-        except UnicodeError:
-            raise WorkbenchError(422, "subtitle_bad_encoding", "无法解码字幕，请指定文件编码后重试") from None
         duration = parts.target.duration_ms if parts else None
         if parts and parts.source and language is None:
             duration = min(parts.source.duration_ms, parts.target.duration_ms)
-        parsed = self.parse(text, format, duration)
+        selected = None
+        content_error = None
+        for encoding, text in decode_candidates(original):
+            try:
+                parsed = self.parse(text, format, duration)
+            except WorkbenchError as error:
+                if content_error is None:
+                    content_error = error
+                continue
+            selected = encoding, parsed
+            break
+        if selected is None:
+            if content_error is not None:
+                raise content_error
+            raise WorkbenchError(
+                422, "subtitle_bad_encoding", "无法识别字幕文件编码，请检查文件或换一份文件重试",
+            )
+        encoding, parsed = selected
         digest = sha256(original).hexdigest()
         parser_version = self.parser_versions[parsed.format]
         version_id = sha256(f"{project_id}:{format}:{encoding}:{parser_version}:{digest}".encode()).hexdigest()
@@ -86,7 +97,7 @@ class Subtitles:
             workflow = repository.workflow(project_id)
             if workflow is not None:
                 cleared = {
-                    field: None for field in ("japanese_subtitle_id", "chinese_subtitle_id")
+                    field: None for field in ("foreign_subtitle_id", "chinese_subtitle_id")
                     if getattr(workflow, field) == version_id
                 }
                 if cleared:

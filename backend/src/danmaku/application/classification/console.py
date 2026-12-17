@@ -5,8 +5,10 @@ from pydantic import BaseModel
 
 from danmaku.application.classification.model import ModelText, ReasoningItemEnded, SummaryKey, SummaryTextEvent
 from danmaku.domain.analysis import ReasoningSummary
+from danmaku.domain.workbench import TokenUsage
 
 _SUMMARY_TITLE = re.compile(r"\A\s*\*\*([^*\r\n]+?)\*\*(?=\s|$)")
+MAX_CONSOLE_SECTION_CHARS = 512 * 1024
 
 
 class ConsoleSummaries(BaseModel):
@@ -35,6 +37,41 @@ class ConsoleRun:
         self._active_summary: SummaryKey | None = None
         self._summaries_closed = False
         self._summary_version = 0
+        self._usage: TokenUsage | None = None
+        self._usage_version = 0
+        self._reset_generation = 0
+
+    @property
+    def has_model_output(self) -> bool:
+        return bool(self.reasoning.tell() or self.output.tell() or self._summary_version)
+
+    @property
+    def usage(self) -> TokenUsage | None:
+        return self._usage
+
+    def publish_usage(self, usage: TokenUsage) -> None:
+        if usage != self._usage:
+            self._usage = usage
+            self._usage_version += 1
+
+    def trim_for_next_batch(self, batch_header: str) -> None:
+        """Keep memory bounded across large multi-batch runs while preserving recent output."""
+        if self.output.tell() > MAX_CONSOLE_SECTION_CHARS:
+            tail = self.output.getvalue()[-MAX_CONSOLE_SECTION_CHARS // 2:]
+            self.output = StringIO(newline="\n")
+            self.output.write("…（早期批次原始输出已精简以节省内存，完整分类结果已写入数据库）\n\n")
+            self.output.write(tail)
+            self._reset_generation += 1
+        if self.reasoning.tell() > MAX_CONSOLE_SECTION_CHARS:
+            tail = self.reasoning.getvalue()[-MAX_CONSOLE_SECTION_CHARS // 2:]
+            self.reasoning = StringIO(newline="\n")
+            self.reasoning.write("…（早期批次思考文本已精简以节省内存）\n\n")
+            self.reasoning.write(tail)
+            self._reset_generation += 1
+        if batch_header:
+            if self.output.tell():
+                self.output.write("\n\n")
+            self.output.write(batch_header)
 
     def publish(self, section: ModelText, text: str) -> None:
         target = self.reasoning if section == "reasoning" else self.output
@@ -97,18 +134,30 @@ class ConsoleRun:
         return list(self._summary_parts.values()) or None
 
     @property
-    def position(self) -> tuple[int, int, int]:
-        return self.reasoning.tell(), self.output.tell(), self._summary_version
+    def position(self) -> tuple[int, int, int, int]:
+        return (
+            self.reasoning.tell(), self.output.tell(), self._summary_version, self._reset_generation,
+        )
 
-    def update(self, after: tuple[int, int, int] | None) -> ConsoleUpdate | None:
+    def usage_update(self, last_version: int | None) -> tuple[TokenUsage, int] | None:
+        if self._usage is not None and last_version != self._usage_version:
+            return self._usage, self._usage_version
+        return None
+
+    def update(self, after: tuple[int, int, int, int] | None) -> ConsoleUpdate | None:
         if after == self.position:
             return None
-        reasoning_start, output_start, summary_version = after or (0, 0, 0)
+        if after is None or after[3] != self._reset_generation:
+            reasoning_start, output_start, summary_version = 0, 0, -1
+            replace = True
+        else:
+            reasoning_start, output_start, summary_version, _ = after
+            replace = False
         self.reasoning.seek(reasoning_start)
         self.output.seek(output_start)
         parts = self.summary_parts if summary_version != self._summary_version else None
         return ConsoleUpdate(
-            replace=after is None, reasoning=self.reasoning.read(), output=self.output.read(),
+            replace=replace, reasoning=self.reasoning.read(), output=self.output.read(),
             summaries=ConsoleSummaries(parts=parts, active=self._active_summary) if parts is not None else None,
         )
 

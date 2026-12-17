@@ -3,6 +3,7 @@ import {
   ApiError, BilibiliAccountRole, BilibiliLoginStatus, BilibiliProfile, BilibiliQr, cancelBilibiliLogin,
   pollBilibiliLogin, startBilibiliLogin,
 } from "../api/workbench";
+import { showModalDialog } from "../dialogLayer";
 
 export function BilibiliLoginDialog({ csrf, role, onClose, onLogin, onUnauthorized }: {
   csrf: string; role: BilibiliAccountRole; onClose: () => void;
@@ -14,7 +15,7 @@ export function BilibiliLoginDialog({ csrf, role, onClose, onLogin, onUnauthoriz
   const [state, setState] = useState<"loading" | "waiting" | "scanned" | "expired" | "error">("loading");
   const [error, setError] = useState("");
 
-  useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => { showModalDialog(dialog.current); }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -92,7 +93,7 @@ export function BilibiliLoginDialog({ csrf, role, onClose, onLogin, onUnauthoriz
     </header>
     <div className="flex flex-col items-center px-6 py-6 text-center">
       <div className="grid size-56 place-items-center rounded-xl border border-line bg-white">
-        {showCode ? <img src={qr.image} width={208} height={208} alt="B 站登录二维码" />
+        {showCode ? <img src={qr.image} width={208} height={208} className="size-52" alt="B 站登录二维码" />
           : <div className="space-y-3 px-4 text-sm text-ink-muted">
             <p role="status">{state === "loading" ? "正在生成二维码…" : state === "expired" ? "二维码已失效" : "无法显示二维码"}</p>
             {state !== "loading" && <button type="button" className="secondary" onClick={regenerate}>刷新二维码</button>}
@@ -153,7 +154,7 @@ export function BilibiliAccountMenu({ primary, secondary, busy, onLogout }: {
       onClick={() => setOpen((value) => !value)}>
       <AccountAvatar profile={profile} className="size-full border border-line-strong" />
       {primary && secondary && <AccountAvatar profile={secondary}
-        className="absolute -right-[3px] -bottom-[3px] size-[18px] border-2 border-canvas text-[9px] leading-none" />}
+        className="absolute -right-[0.1875rem] -bottom-[0.1875rem] size-[1.125rem] border-2 border-canvas text-[0.5625rem] leading-none" />}
     </button>
     {open && <div ref={menu} className="absolute right-0 top-full z-20 mt-2 min-w-28 rounded-lg border border-line bg-panel p-1 shadow-lg">
       {primary && <button type="button" disabled={!!busy} onClick={() => onLogout("primary")} className={optionClass}>

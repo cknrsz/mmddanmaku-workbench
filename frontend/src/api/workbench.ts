@@ -33,13 +33,29 @@ export const publicationLabels = {
 
 export type TaskState =
   | "queued" | "running" | "backoff" | "pausing" | "paused" | "cancelling" | "cancelled" | "succeeded" | "failed" | "needs_review";
-export type TaskKind = "download" | "classify" | "send";
+export type TaskKind = "import" | "download" | "classify" | "send";
 export type TaskView = "attention" | "history";
 
 export type SendAccountProgress = {
   state: "ready" | "sending" | "waiting" | "finished";
   next_attempt_at: string | null;
   error: Task["error"];
+};
+
+export type TokenCountSource = "provider_api" | "local_estimate";
+export type LimitSource = "provider_catalog" | "known_model" | "conservative_default";
+export type BatchMode = "single" | "auto";
+export type TokenUsage = {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  context_tokens?: number | null;
+  estimated?: boolean;
+  input_source?: TokenCountSource | null;
+  batch_index?: number | null;
+  batch_count?: number | null;
+  cumulative_input_tokens?: number | null;
+  cumulative_output_tokens?: number | null;
 };
 
 export type Task = {
@@ -53,9 +69,11 @@ export type Task = {
   checkpoint: {
     automatic_retry_started?: boolean;
     source?: DownloadSource;
-    completed_batches?: number; run_id?: string; batch_id?: string; started?: boolean;
+    completed_batches?: number; total_batches?: number; in_flight_batch?: number | null;
+    token_usage?: TokenUsage | null;
+    run_id?: string; batch_id?: string; started?: boolean;
     runtime?: { elapsed_ms: number; active_since: string | null };
-    source_snapshot_id?: string | null; analysis_reused?: boolean;
+    source_snapshot_id?: string | null; analysis_reused?: boolean; trial?: boolean;
     next_send_task_id?: string | null; waiting_after_priority?: boolean; primary_only?: boolean; secondary_upgrade_id?: string | null; analysis_skipped?: boolean;
     share_count?: number;
     publication?: "pending" | "dispatch" | "returned" | null;
@@ -77,14 +95,21 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetchWithCsrfRecovery((options) => diagnosticFetch("api", `/api/v1${path}`, options), init);
+async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
+  const response = await fetchWithCsrfRecovery(
+    (options) => diagnosticFetch("api", `/api/v1${path}`, options), init,
+  );
   if (!response.ok) {
     const body = await diagnosticJson("api", response).catch(() => undefined);
     const error = new ApiError(response.status, body?.error?.message ?? "请求失败", body?.error?.code);
     if (!response.headers?.get("X-Request-ID") || response.status >= 500) report("http", "api", error, response);
     throw error;
   }
+  return response;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await requestResponse(path, init);
   if (response.status === 204) return undefined as T;
   return diagnosticJson("api", response);
 }
@@ -102,10 +127,11 @@ function withCursor(path: string, cursor?: string): string {
 }
 
 export function openLocalSession(signal?: AbortSignal) {
-  const connect = () => request<Session>("/session", {
-    method: "POST", headers: { "X-Danmaku-Local": "1" }, signal,
+  const headers = new Headers();
+  headers.set("X-Danmaku-Local", "1");
+  return request<Session>("/session", {
+    method: "POST", headers, signal,
   });
-  return navigator.locks ? navigator.locks.request("danmaku-session", { signal }, connect) : connect();
 }
 
 export const listProjects = (cursor?: string, signal?: AbortSignal) =>
@@ -231,23 +257,123 @@ export const logoutChatGPT = (csrf: string, account_id: string) =>
     `${chatGPTSettingsPath}/logout`, write("POST", { account_id }, csrf),
   );
 
-type AnalysisSubtitles = { subtitle_version_id?: string | null; japanese_subtitle_version_id?: string | null };
+export const BUILTIN_TRANSLATION_PRESET_ID = "builtin:migration_translation_filter";
+export type PresetOperation = "filter";
+export type SubtitlePolicy = "required" | "optional" | "none";
+export type PresetEngine = "legacy_translation" | "generic";
+export type PresetSpec = {
+  format_version: 1;
+  name: string;
+  description: string;
+  operations: PresetOperation[];
+  subtitle_policy: SubtitlePolicy;
+  instructions: string;
+};
+export type PresetSnapshot = {
+  preset_id: string;
+  version: number;
+  name: string;
+  description: string;
+  builtin: boolean;
+  engine: PresetEngine;
+  operations: PresetOperation[];
+  subtitle_policy: SubtitlePolicy;
+  instructions: string;
+};
+export type PresetVersionView = { preset_id: string; version: number; spec: PresetSpec; created_at: string };
+export type PresetView = {
+  id: string; name: string; description: string; builtin: boolean; active: boolean;
+  current_version: number; engine: PresetEngine; operations: PresetOperation[];
+  subtitle_policy: SubtitlePolicy; instructions: string;
+  created_at?: string | null; updated_at?: string | null;
+};
+export type PresetImportIssue = { field: string; message: string };
+export type PresetImportPreview = {
+  valid: boolean; token: string | null; preset: PresetSpec | null;
+  errors: PresetImportIssue[]; warnings: string[];
+};
+
+export type SampleSelection =
+  | { mode: "first"; count: number }
+  | { mode: "random"; count: number; seed?: number | null }
+  | { mode: "time_range"; start_ms: number; end_ms: number; max_count: number };
+export type SampleRecord = {
+  mode: "first" | "random" | "time_range";
+  count: number | null; seed: number | null;
+  start_ms: number | null; end_ms: number | null; max_count: number | null;
+  total_items: number; sampled_count: number; item_ids: string[];
+};
+export type FilterDecision = "keep" | "exclude" | "review";
+
+type AnalysisSubtitles = { subtitle_version_id?: string | null; foreign_subtitle_version_id?: string | null };
 export type AnalysisInput = { snapshot_id: string } & (
-  | (AnalysisSubtitles & { skip_analysis?: false; llm_config_version: number })
+  | (AnalysisSubtitles & {
+    skip_analysis?: false; llm_config_version: number;
+    preset_id?: string | null; preset_version?: number | null;
+    run_requirements?: string | null; trial?: boolean; sample?: SampleSelection | null;
+    batch_mode?: BatchMode; force_single_batch?: boolean;
+  })
   | (AnalysisSubtitles & { skip_analysis: true })
 );
+export type AnalysisPreflightInput = AnalysisSubtitles & {
+  snapshot_id: string;
+  llm_config_version: number;
+  preset_id?: string | null;
+  preset_version?: number | null;
+  run_requirements?: string | null;
+  trial?: boolean;
+  sample?: SampleSelection | null;
+};
+export type AnalysisPreflightResponse = {
+  item_count: number;
+  model: string;
+  provider: ModelProvider;
+  operation: "classify" | "process";
+  input_tokens: number;
+  input_source: TokenCountSource;
+  estimated_json_output_tokens: number;
+  estimated_thinking_tokens: number;
+  estimated_output_tokens: number;
+  estimated_total_tokens: number;
+  context_limit: number;
+  output_limit: number;
+  limit_source: LimitSource;
+  exceeds_output_limit: boolean;
+  exceeds_context_limit: boolean;
+  would_exceed: boolean;
+  recommended_batch_count: number;
+  recommended_batch_item_limit: number | null;
+  warnings: string[];
+};
 export type AnalysisRun = {
   name: string;
   id: string; project_id: string; snapshot_id: string; subtitle_version_id: string | null;
-  japanese_subtitle_version_id: string | null;
+  foreign_subtitle_version_id: string | null;
   config: ModelConfig | null; prompt_version: string | null;
-  strategy: "full" | "segmented" | "bilingual" | "single_subtitle" | "skipped" | null;
+  strategy: "full" | "segmented" | "bilingual" | "single_subtitle" | "skipped" | "generic_filter" | null;
   state: TaskState;
+  preset?: PresetSnapshot | null;
+  run_requirements?: string;
+  output_protocol_version?: number | null;
+  trial?: boolean;
+  sample?: SampleRecord | null;
 };
 export type Classification = {
   id: string; category: "translation" | "other" | null; reason: string | null;
   cue_ids: string[]; diagnostic: string | null;
+  result_kind?: "legacy_translation" | "generic_filter" | null;
+  protocol_version?: number | null;
+  decision?: FilterDecision | null;
 };
+export type TrialItem = {
+  item_id: string; time_ms: number; text: string; color_rgb: number | null; font_size: number; mode: number;
+  source_name?: string | null; classification: Classification | null; evidence_cues: ReviewCue[];
+};
+export type TrialCounts = {
+  total: number; keep: number; exclude: number; review: number;
+  translation: number; other: number; needs_review: number;
+};
+export type TrialRunResult = { run: AnalysisRun; counts: TrialCounts; items: TrialItem[] };
 
 export const getModelSettings = (signal?: AbortSignal) =>
   request<ModelSettings>("/settings/llm", { signal });
@@ -260,6 +386,12 @@ export const getSendTiming = (signal?: AbortSignal) =>
   request<SendTiming>("/settings/sending", { signal });
 export const saveSendTiming = (input: SendTiming, csrf: string) =>
   request<SendTiming>("/settings/sending", write("PUT", input, csrf));
+export const preflightAnalysis = (
+  projectId: string, input: AnalysisPreflightInput, csrf: string, signal?: AbortSignal,
+) => request<AnalysisPreflightResponse>(
+  `/projects/${projectId}/analysis/preflight`,
+  { ...write("POST", input, csrf), signal },
+);
 export const createAnalysis = (projectId: string, key: string, csrf: string, input: AnalysisInput) =>
   request<Task>(`/projects/${projectId}/tasks`, write("POST", { kind: "classify", ...input }, csrf, key));
 export function listReviewableRuns(projectId: string, cursor?: string, signal?: AbortSignal, limit?: number) {
@@ -272,6 +404,32 @@ export function listReviewableRuns(projectId: string, cursor?: string, signal?: 
 export const analysisReviewable = (state: TaskState) => state === "succeeded";
 export const getAnalysisRun = (projectId: string, runId: string, signal?: AbortSignal) =>
   request<AnalysisRun>(`/projects/${projectId}/runs/${runId}`, { signal });
+export const getTrialRunItems = (projectId: string, runId: string, signal?: AbortSignal) =>
+  request<TrialRunResult>(`/projects/${projectId}/runs/${runId}/trial-items`, { signal });
+
+export const listPresets = (includeInactive = false, signal?: AbortSignal) =>
+  request<PresetView[]>(`/presets${includeInactive ? "?include_inactive=true" : ""}`, { signal, cache: "no-store" });
+export const getPreset = (presetId: string, signal?: AbortSignal) =>
+  request<PresetView>(`/presets/${encodeURIComponent(presetId)}`, { signal, cache: "no-store" });
+export const listPresetVersions = (presetId: string, signal?: AbortSignal) =>
+  request<PresetVersionView[]>(`/presets/${encodeURIComponent(presetId)}/versions`, { signal, cache: "no-store" });
+export const createPreset = (spec: Omit<PresetSpec, "format_version"> & { format_version?: 1 }, csrf: string) =>
+  request<PresetView>("/presets", write("POST", { format_version: 1, ...spec }, csrf));
+export const updatePreset = (
+  presetId: string, spec: Omit<PresetSpec, "format_version"> & { format_version?: 1; expected_version: number }, csrf: string,
+) => request<PresetView>(`/presets/${encodeURIComponent(presetId)}`, write("PUT", { format_version: 1, ...spec }, csrf));
+export const duplicatePreset = (presetId: string, csrf: string, options?: { version?: number; name?: string }) =>
+  request<PresetView>(`/presets/${encodeURIComponent(presetId)}/duplicate`, write("POST", options ?? {}, csrf));
+export const deactivatePreset = (presetId: string, expectedVersion: number, csrf: string) =>
+  request<PresetView>(`/presets/${encodeURIComponent(presetId)}/deactivate`, write("POST", { expected_version: expectedVersion }, csrf));
+export const deletePreset = (presetId: string, csrf: string) =>
+  request<void>(`/presets/${encodeURIComponent(presetId)}`, write("DELETE", undefined, csrf));
+export const exportPreset = (presetId: string, signal?: AbortSignal) =>
+  request<PresetSpec>(`/presets/${encodeURIComponent(presetId)}/export`, { signal, cache: "no-store" });
+export const previewPresetImport = (content: string, csrf: string) =>
+  request<PresetImportPreview>("/presets/import/preview", write("POST", { content }, csrf));
+export const confirmPresetImport = (content: string, previewToken: string, csrf: string) =>
+  request<PresetView>("/presets/import", confirmed("POST", { content }, csrf, previewToken));
 export const getTask = (id: string, signal?: AbortSignal) =>
   request<Task>(`/tasks/${id}`, { signal });
 export const stopAnalysis = (taskId: string, csrf: string) =>
@@ -303,21 +461,32 @@ export type VideoPart = {
   bvid: string; page: number; cid: string; duration_ms: number; title: string;
   video_title?: string | null;
 };
-export type SourcePart = VideoPart | { cid: string; duration_ms: null };
+export type LocalPart = {
+  kind: "file" | "paste"; title: string; format: string; source_id: string; duration_ms: null;
+  parser_version: number; fingerprint: string; unordered_hash: string;
+};
+export type ManualPart = { kind: "manual"; title: string; source_id: string; duration_ms: null };
+export type SourcePart = { kind: "review"; title: string; run_id: string; snapshot_id: string; duration_ms: null } | LocalPart | ManualPart | VideoPart | { cid: string; duration_ms: null };
 export type SourceSnapshot = {
-  id: string; name: string; mode: DownloadMode; part: SourcePart; range_kind: "current_segments" | "synthetic" | "merged";
+  id: string; name: string; mode: DownloadMode | "local"; part: SourcePart; range_kind: "current_segments" | "synthetic" | "merged" | "imported" | "derived";
+  member_names?: Record<string, string>; outside_count?: number;
   state: "draft" | "complete"; segment_count: number; completed_segments: number;
   covered_until_ms: number; item_count: number;
   last_pull?: { task_id: string; completed_at: string | null; previous_completed_at: string | null; unchanged: boolean } | null;
 };
 export type SnapshotItem = {
+  source_name?: string | null;
   id: string; time_ms: number; text: string; font_size: number; color_rgb: number | null; mode: number;
 };
-export type SubtitleLanguage = "japanese" | "chinese";
-export type ReviewReady = { run_id: string; revision: number };
+export type SnapshotPreviewItem = SnapshotItem & {
+  snapshot_id: string;
+  snapshot_name: string;
+};
+export type SubtitleLanguage = "foreign" | "chinese";
+export type ReviewReady = { run_id: string };
 export type Workflow = {
   snapshot_id: string | null;
-  japanese_subtitle_id: string | null;
+  foreign_subtitle_id: string | null;
   chinese_subtitle_id: string | null;
   analysis_id: string | null;
   review: (ReviewReady & { token: string | null }) | null;
@@ -344,9 +513,52 @@ export function listSnapshotItems(projectId: string, snapshotId: string, positio
   const url = typeof position === "number" ? `${path}?page=${position}` : withCursor(path, position);
   return request<Page<SnapshotItem> & { total_count: number }>(url, { signal });
 }
-export const mergeSnapshots = (projectId: string, snapshotIds: string[], csrf: string, confirmed = false) =>
+export function listSnapshotPreview(projectId: string, snapshotIds: string[], page: number, signal?: AbortSignal) {
+  const params = new URLSearchParams();
+  snapshotIds.forEach((snapshotId) => params.append("snapshot_ids", snapshotId));
+  params.set("page", String(page));
+  return request<{ items: SnapshotPreviewItem[]; total_count: number }>(
+    `/projects/${projectId}/snapshots/preview?${params}`, { signal },
+  );
+}
+export const mergeSnapshots = (projectId: string, snapshotIds: string[], csrf: string, confirmed = false, selected = false) =>
   request<SourceSnapshot>(`/projects/${projectId}/snapshots/merge`,
-    write("POST", { snapshot_ids: snapshotIds, confirm_duration_mismatch: confirmed }, csrf));
+    write("POST", { snapshot_ids: snapshotIds, confirm_duration_mismatch: confirmed, ...(selected && { selection: "selected" }) }, csrf));
+export type ImportOptions = {
+  filename?: string;
+};
+export type ImportPreview = {
+  token: string; fingerprint: string; total: number; valid: number; blank_count: number; outside_count: number;
+  errors: { line: number | null; field: string; message: string }[];
+  sample: { time_ms: number; text: string; color: number | "special"; font_size: number; mode: number }[];
+  format: "csv" | "tsv" | "json" | null; encoding: "utf-8" | "utf-16" | "gb18030" | "shift_jis" | null;
+  duplicate: string | null; possible: string[];
+};
+export type ImportResult = { task: Task | null; snapshot: SourceSnapshot | null };
+export type ImportInput = { projectId: string; options: ImportOptions; body: Blob; csrf: string };
+function importRequest<T>({ projectId, options, body, csrf }: ImportInput, headers?: Record<string, string>) {
+  const query = new URLSearchParams();
+  if (options.filename) query.set("filename", options.filename);
+  const suffix = query.size ? `?${query}` : "";
+  return request<T>(`/projects/${projectId}/imports${headers ? "" : "/preview"}${suffix}`, {
+    method: "POST", headers: { "Content-Type": "application/octet-stream", "X-CSRF-Token": csrf, ...headers }, body,
+  });
+}
+export const previewImport = (input: ImportInput) => importRequest<ImportPreview>(input);
+export const confirmImport = (input: ImportInput, key: string, token: string, independent: boolean, accept: boolean) =>
+  importRequest<ImportResult>(input, {
+    "Idempotency-Key": key, "Preview-Token": token, Independent: String(independent), "Accept-Possible": String(accept),
+  });
+export type ManualDanmakuInput = { time_ms: number; text: string; color: string; font_size: number; mode: number };
+export const createManualSnapshot = (projectId: string, items: ManualDanmakuInput[], csrf: string, key: string) =>
+  request<SourceSnapshot>(`/projects/${projectId}/snapshots/manual`, write("POST", { items }, csrf, key));
+export type SnapshotExportFormat = "csv" | "tsv" | "json";
+export async function exportSnapshots(projectId: string, snapshotIds: string[], format: SnapshotExportFormat, csrf: string) {
+  const response = await requestResponse(`/projects/${projectId}/snapshots/export`,
+    write("POST", { snapshot_ids: snapshotIds, format }, csrf));
+  return response.blob();
+}
+export const deleteTask = (id: string, csrf: string) => request<void>(`/tasks/${id}`, write("DELETE", undefined, csrf));
 export const selectSnapshot = (projectId: string, snapshotId: string, csrf: string) =>
   request<Workflow>(`/projects/${projectId}/workflow/snapshot`, write("PUT", { snapshot_id: snapshotId }, csrf));
 export const markReviewReady = (projectId: string, ready: ReviewReady, csrf: string) =>
@@ -358,16 +570,26 @@ export const deleteSubtitle = (projectId: string, versionId: string, csrf: strin
   request<void>(`/projects/${projectId}/subtitles/${versionId}`, write("DELETE", undefined, csrf));
 /** Upload original bytes. TXT containing SRT is returned with SRT format and the original filename. */
 export const uploadSubtitle = (
-  id: string, file: File, format: "ass" | "srt" | "txt", encoding: string, csrf: string,
+  id: string, file: File, format: "ass" | "srt" | "txt", csrf: string,
   language?: SubtitleLanguage,
 ) => request<SubtitleVersion>(
-  `/projects/${id}/subtitles?${new URLSearchParams({ format, encoding, filename: file.name, ...(language ? { language } : {}) })}`,
+  `/projects/${id}/subtitles?${new URLSearchParams({ format, filename: file.name, ...(language ? { language } : {}) })}`,
   { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-CSRF-Token": csrf },
     body: file },
 );
 
 export type ReviewFilters = {
+  sources?: string[];
+  colors?: number[];
+  modes?: number[];
+  match_none?: boolean;
+  start_ms?: number;
+  end_ms?: number;
+  mode?: number;
+  color_rgb?: number;
+  font_size?: number;
   category?: "translation" | "needs_review" | "other";
+  decision?: FilterDecision;
   selected?: boolean;
   q?: string;
 };
@@ -375,6 +597,7 @@ export type ReviewCue = {
   id: string; start_ms: number; end_ms: number; plaintext: string; style: string; order: number; line: number;
 };
 export type ReviewRow = {
+  source_name?: string | null;
   offset_ms: number;
   text_edited: boolean;
   item_id: string; time_ms: number; text: string; color_rgb: number | null; font_size: number; mode: number;
@@ -382,9 +605,9 @@ export type ReviewRow = {
   classification: Classification | null; nearby_cues: ReviewCue[]; evidence_cues: ReviewCue[];
   selected: boolean; selection_source: "suggestion" | "manual";
 };
-export type ReviewPage = Page<ReviewRow> & { revision: number; selected_count: number; has_needs_review: boolean };
+export type ReviewPage = Page<ReviewRow> & { sources?: string[]; selected_count: number; has_needs_review: boolean };
 export type ReviewResults = Omit<ReviewPage, "next_cursor">;
-export type ReviewCommit = { revision: number; changed_count: number; selected_count: number };
+export type ReviewCommit = { changed_count: number; selected_count: number };
 
 export function listReview(
   projectId: string, runId: string, filters: ReviewFilters, cursor?: string,
@@ -393,8 +616,16 @@ export function listReview(
   const params = new URLSearchParams({ run_id: runId, limit: String(limit) });
   if (cursor) params.set("cursor", cursor);
   if (filters.category) params.set("category", filters.category);
+  if (filters.decision) params.set("decision", filters.decision);
   if (filters.selected !== undefined) params.set("selected", String(filters.selected));
   if (filters.q) params.set("q", filters.q);
+  if (filters.match_none) params.set("match_none", "true");
+  filters.colors?.forEach(color => params.append("colors", String(color)));
+  filters.modes?.forEach(mode => params.append("modes", String(mode)));
+  filters.sources?.forEach((name) => params.append("sources", name));
+  for (const key of ["start_ms", "end_ms", "mode", "font_size", "color_rgb"] as const) {
+    if (filters[key] !== undefined) params.set(key, String(filters[key]));
+  }
   return request<ReviewPage>(`/projects/${projectId}/review?${params}`, { signal });
 }
 
@@ -403,50 +634,47 @@ export async function loadReviewResults(
 ): Promise<ReviewResults> {
   const limit = 500;
   const first = await listReview(projectId, runId, filters, undefined, limit, signal);
-  const { revision, selected_count, has_needs_review } = first;
+  const { selected_count, has_needs_review } = first;
   const items = first.items.slice();
   let cursor = first.next_cursor;
   while (cursor) {
     const page = await listReview(projectId, runId, filters, cursor, limit, signal);
-    if (page.revision !== revision) {
-      throw new ApiError(409, "读取期间审核版本已更新，请重试读取。", "revision_conflict");
-    }
     items.push(...page.items);
     cursor = page.next_cursor;
   }
-  return { items, revision, selected_count, has_needs_review };
+  return { items, selected_count, has_needs_review, sources: first.sources };
 }
 
 export const updateReview = (
-  projectId: string, runId: string, expectedRevision: number, itemIds: string[], selected: boolean, csrf: string,
+  projectId: string, runId: string, itemIds: string[], selected: boolean, csrf: string,
 ) => request<ReviewCommit>(`/projects/${projectId}/review`, write("PATCH", {
-  run_id: runId, expected_revision: expectedRevision, item_ids: itemIds, selected,
+  run_id: runId, item_ids: itemIds, selected,
 }, csrf));
 
 export const updateReviewSelection = (
-  projectId: string, runId: string, expectedRevision: number, filters: ReviewFilters,
+  projectId: string, runId: string, filters: ReviewFilters,
   selected: boolean, csrf: string,
 ) => request<ReviewCommit>(`/projects/${projectId}/review/selection`, write("PATCH", {
-  run_id: runId, expected_revision: expectedRevision, filters, selected,
+  run_id: runId, filters, selected,
 }, csrf));
 
 export const updateReviewOffset = (
-  projectId: string, runId: string, expectedRevision: number, itemId: string,
+  projectId: string, runId: string, itemId: string,
   offsetMs: number, applyToFollowing: boolean, csrf: string,
 ) => request<ReviewCommit>(`/projects/${projectId}/review/offset`, write("PATCH", {
-  run_id: runId, expected_revision: expectedRevision, item_id: itemId,
+  run_id: runId, item_id: itemId,
   offset_ms: offsetMs, apply_to_following: applyToFollowing,
 }, csrf));
 
 export const updateReviewText = (
-  projectId: string, runId: string, expectedRevision: number, itemId: string, text: string | null, csrf: string,
+  projectId: string, runId: string, itemId: string, text: string | null, csrf: string,
 ) => request<ReviewCommit>(`/projects/${projectId}/review/text`, write("PATCH", {
-  run_id: runId, expected_revision: expectedRevision, item_id: itemId, text,
+  run_id: runId, item_id: itemId, text,
 }, csrf));
 
-export const resetReview = (projectId: string, runId: string, expectedRevision: number, csrf: string) =>
+export const resetReview = (projectId: string, runId: string, csrf: string) =>
   request<ReviewCommit>(`/projects/${projectId}/review/reset`, write("POST", {
-    run_id: runId, expected_revision: expectedRevision,
+    run_id: runId,
   }, csrf));
 
 export type SendConfirmation = {
@@ -462,9 +690,8 @@ export type BilibiliSettings = {
 export type SendingSettings = SendTiming & {
   dual_account_enabled: boolean; repost_notice_enabled: boolean; repost_notice_text: string;
 };
-export type ReviewSettings = { uncheck_small_by_default: boolean };
-export type SettingsView = { bilibili: BilibiliSettings; llm: ModelSettings; review: ReviewSettings; sending: SendingSettings };
-export type SettingsUpdate = { llm?: ModelInput; review?: ReviewSettings; sending?: Partial<SendingSettings> };
+export type SettingsView = { bilibili: BilibiliSettings; llm: ModelSettings; sending: SendingSettings };
+export type SettingsUpdate = { llm?: ModelInput; sending?: Partial<SendingSettings> };
 
 export const getSettings = (signal?: AbortSignal) =>
   request<SettingsView>("/settings", { signal });
@@ -526,10 +753,11 @@ export type SendItem = {
   account_role?: BilibiliAccountRole | null;
   effect_differences: ("unsupported_mode" | "unsupported_color" | "unsupported_font_size")[];
 };
-export type SendPreviewItem = SendItem & { level_skip: boolean };
+export type SendPreviewItem = SendItem & { source_name?: string | null; level_skip: boolean };
 export type SendPreview = Page<SendPreviewItem> & {
+  has_notice?: boolean;
   review_confirmation: string | null;
-  revision: number; selected_count: number; outside_count: number; unsupported_count: number;
+  selected_count: number; outside_count: number; unsupported_count: number;
   source: SourcePart; source_parts?: SourcePart[]; target: VideoPart; cues: ReviewCue[];
   mode: "live"; live_target: boolean; duplicate_count: number; unstable_count: number;
   duration_mismatch_message: string | null;
@@ -557,7 +785,7 @@ export type Delivery = {
 };
 export type DeliveryPage = Page<Delivery> & {
   batch: {
-    id: string; run_id: string; review_revision: number; mode: "live"; target: VideoPart; account_id: string;
+    id: string; run_id: string; mode: "live"; target: VideoPart; account_id: string;
     secondary_account_id?: string | null;
   };
   task_version: number;
@@ -572,11 +800,11 @@ export function getSendPreview(projectId: string, runId: string, cursor?: string
 }
 
 export const createSend = (
-  projectId: string, runId: string, revision: number, reviewConfirmation: string, key: string,
+  projectId: string, runId: string, reviewConfirmation: string, key: string,
   csrf: string, confirmation: SendConfirmation, replaces?: SendReplacement,
 ) =>
   request<Task>(`/projects/${projectId}/tasks`, write("POST", {
-    kind: "send", run_id: runId, expected_review_revision: revision, review_confirmation: reviewConfirmation, confirmation, replaces,
+    kind: "send", run_id: runId, review_confirmation: reviewConfirmation, confirmation, replaces,
   }, csrf, key));
 
 export function listDeliveries(
@@ -655,3 +883,55 @@ export const resolveDelivery = (
 ) => request<Omit<Delivery, "can_resend">>(`/tasks/${taskId}/deliveries/${deliveryId}/resolve`, write("POST", {
   expected_version: version, outcome,
 }, csrf));
+
+
+export type ReviewTarget = { run_id: string };
+export type ExportOptions = ReviewTarget & {
+  format: "json" | "csv" | "tsv" | "txt" | "report";
+  original_text: boolean; original_time: boolean; selected_only: boolean; compatible_only: boolean;
+};
+type Example = { text: string; time_ms: number; source: string; reason: string };
+export type ExportPreview = {
+  token: string; count: number; excluded: number; size: number; sample: Example[];
+  issues: Example[]; warnings: string[]; blocked: boolean;
+};
+export type TextOptions = ReviewTarget & {
+  filters: ReviewFilters; action: "replace" | "spaces"; find: string; replacement: string; include_edited: boolean;
+};
+export type TextPreview = {
+  token: string; matched: number; changed: number; skipped: Record<string, number>;
+  conflicts: number; sample: (Example & { after: string })[];
+};
+export type Duplicate = Example & { previous_ms: number; previous_source: string };
+
+function confirmed(method: string, body: object, csrf: string, token: string, key?: string) {
+  const init = write(method, body, csrf, key);
+  (init.headers as Headers).set("Preview-Token", token);
+  return init;
+}
+
+export const previewExport = (id: string, body: ExportOptions, csrf: string) =>
+  request<ExportPreview>("/projects/" + id + "/exports/preview", write("POST", body, csrf));
+
+export async function exportFile(id: string, body: ExportOptions, csrf: string, token?: string) {
+  const response = await requestResponse("/projects/" + id + "/exports", token ? confirmed("POST", body, csrf, token) : write("POST", body, csrf));
+  return response.blob();
+}
+
+export const previewText = (id: string, body: TextOptions, csrf: string) =>
+  request<TextPreview>("/projects/" + id + "/review/bulk-text/preview", write("POST", body, csrf));
+
+export const commitText = (id: string, body: TextOptions, csrf: string, token: string, key: string) =>
+  request<ReviewCommit>("/projects/" + id + "/review/bulk-text", confirmed("PATCH", body, csrf, token, key));
+
+export const duplicates = (id: string, body: ReviewTarget & { filters: ReviewFilters; window_ms: number }, csrf: string) =>
+  request<Duplicate[]>("/projects/" + id + "/review/duplicates", write("POST", body, csrf));
+
+export const deriveSnapshot = (id: string, body: ReviewTarget, csrf: string, key: string) =>
+  request<Task>("/projects/" + id + "/snapshots/from-review", write("POST", body, csrf, key));
+
+type DedupOptions = ReviewTarget & { filters: ReviewFilters; window_ms: number };
+export const previewDedup = (id: string, body: DedupOptions, csrf: string) =>
+  request<{ pairs: Duplicate[]; token: string }>("/projects/" + id + "/review/deduplicate/preview", write("POST", body, csrf));
+export const commitDedup = (id: string, body: DedupOptions, csrf: string, token: string, key: string) =>
+  request<ReviewCommit>("/projects/" + id + "/review/deduplicate", confirmed("PATCH", body, csrf, token, key));

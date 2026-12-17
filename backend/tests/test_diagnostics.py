@@ -4,9 +4,9 @@ import json
 import logging
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
+from threading import Thread
 
 from fastapi.testclient import TestClient
 from starlette.responses import StreamingResponse
@@ -17,7 +17,8 @@ import pytest
 from danmaku.adapters.chatgpt_oauth import OAuth
 from danmaku.adapters.llm import ChatCompletions
 from danmaku.application.classification.model import ModelFailure
-from danmaku.diagnostics import context, event, open_log, redact
+from danmaku.diagnostics import context, event, open_log, pywebview_logging, redact
+from danmaku.desktop_window import _with_context
 from danmaku.domain.analysis import ModelConfig
 from danmaku.domain.workbench import WorkbenchError
 from danmaku.main import create_app
@@ -96,6 +97,66 @@ def test_repeat_summary_and_write_recovery(tmp_path, capsys):
     assert [(row["task_id"], row.get("repeated")) for row in records(tmp_path)] == [
         ("task-a", None), ("task-b", None), ("task-a", 3),
     ]
+
+
+def test_launcher_failure_reason_and_exception_details_are_preserved(tmp_path):
+    sink = open_log(tmp_path)
+    try:
+        with context(sink):
+            try:
+                raise TypeError("synthetic cookie conversion failure")
+            except TypeError as exc:
+                event(
+                    "launcher", "desktop_window_failed", logging.ERROR, error=exc,
+                    reason="无法给桌面窗口设置访问凭据", timeout=20, renderer="edgechromium",
+                )
+    finally:
+        sink.close()
+    [entry] = records(tmp_path)
+    assert entry["reason"] == "无法给桌面窗口设置访问凭据"
+    assert entry["timeout"] == 20
+    assert entry["renderer"] == "edgechromium"
+    assert entry["exception"]["type"] == "builtins.TypeError"
+    assert entry["exception"]["message"] == "synthetic cookie conversion failure"
+
+
+def test_pywebview_errors_are_written_to_workbench_diagnostics(tmp_path):
+    sink = open_log(tmp_path)
+    try:
+        with pywebview_logging(sink):
+            try:
+                raise RuntimeError("synthetic WebView2 initialization failure")
+            except RuntimeError:
+                logging.getLogger("pywebview").exception(
+                    "WebView2 failed at https://example.invalid/callback?code=synthetic-secret"
+                )
+    finally:
+        sink.close()
+    [entry] = records(tmp_path)
+    assert entry["component"] == "desktop" and entry["event"] == "pywebview"
+    assert entry["exception"]["type"] == "builtins.RuntimeError"
+    assert entry["exception"]["message"] == "synthetic WebView2 initialization failure"
+    assert "synthetic-secret" not in json.dumps(entry)
+
+
+def test_pywebview_worker_threads_inherit_diagnostic_context(tmp_path):
+    sink = open_log(tmp_path)
+    try:
+        with context(sink):
+            worker = _with_context(lambda: event(
+                "launcher", "worker_failure", logging.ERROR,
+                reason="synthetic worker failure", error=RuntimeError("worker detail"),
+            ))
+            thread = Thread(target=worker)
+            thread.start()
+            thread.join(5)
+            assert not thread.is_alive()
+    finally:
+        sink.close()
+    [entry] = records(tmp_path)
+    assert entry["event"] == "worker_failure"
+    assert entry["reason"] == "synthetic worker failure"
+    assert entry["exception"]["message"] == "worker detail"
 
 
 def test_http_validation_and_sse_keep_correlation_and_business_response(tmp_path):
@@ -234,21 +295,12 @@ def test_provider_logs_allowlisted_error_fields_without_echoed_input(tmp_path):
     assert "opaque-private-response" not in json.dumps(row)
 
 
-def test_process_restart_retains_cli_failures(tmp_path):
-    args = [sys.executable, "-m", "danmaku", "--data-dir", str(tmp_path), "--port", "invalid"]
+def test_process_restart_retains_internal_launch_failures(tmp_path):
+    env = {**os.environ, "DANMAKU_DATA_DIR": str(tmp_path), "DANMAKU_INTERNAL_MODE": "headless"}
+    env.pop("DANMAKU_INTERNAL_WINDOW_TOKEN", None)
+    args = [sys.executable, "-m", "danmaku"]
     for _ in range(2):
-        result = subprocess.run(args, capture_output=True, timeout=10)
-        assert result.returncode == 2
-    entries = [item for item in records(tmp_path) if item["event"] == "invalid_arguments"]
-    assert len(entries) == 2 and all(item["exit_code"] == 2 for item in entries)
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows batch entry point")
-def test_bootstrap_records_missing_interpreter(tmp_path):
-    root = Path(__file__).resolve().parents[2]
-    (tmp_path / "scripts").mkdir()
-    for name in ("launch-windows.cmd", "scripts/bootstrap-diagnostics.cmd"):
-        shutil.copyfile(root / name, tmp_path / name)
-    result = subprocess.run(["cmd.exe", "/d", "/c", "launch-windows.cmd"], cwd=tmp_path, capture_output=True, timeout=10)
+        result = subprocess.run(args, env=env, capture_output=True, timeout=10)
     assert result.returncode == 1
-    assert "stage=launch_python_missing exit_code=1" in (tmp_path / "data/logs/bootstrap.log").read_text()
+    entries = [item for item in records(tmp_path) if item["event"] == "startup_failed"]
+    assert len(entries) == 2

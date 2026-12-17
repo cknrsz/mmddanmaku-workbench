@@ -8,7 +8,7 @@
 |1 · 本地存储与调度|SQLAlchemy 表、schema_version、会话与项目授权、凭据存储接口、任务队列和 SSE；以合成任务贯通 UI|重复创建只生成一条任务；并发状态更新只能提交一次；关闭页面后任务继续；重启后状态符合转换表；断线重连能补事件；验证跨项目读取和 CSRF 拒绝|
 |2 · 输入与预处理|ASS/SRT 上传、解析、视频分 P 选择、下载端口与 B站适配可用性验证、源快照|用中文 SRT、带标签和重叠台词的 ASS、坏编码和越界时间验证；中断重试不重复入库；源库无发送者与日期；下载覆盖范围可查。真实接入单列验证版本、权限、可取范围；不可用时报告原因，由用户审核是否接受本地文件导入方案|
 |3 · LLM 分析|模型配置、一次提交日中双语字幕和全部弹幕、翻译与其他二分类、分析版本、暂停与恢复|固定样例覆盖意译、引用台词的讨论、混合用途和证据不足；完整结果逐 ID 校验；超限、坏响应、429、断网和凭据错误可诊断；切换模型生成独立运行|
-|4 · 人工审核|桌面表格、同期字幕、筛选、单选与批量修改；展示分类依据与来源|万条合成记录可在同一列表中从头滚动到尾；审核选择刷新后保持；过期修订返回 409，无部分修改；重新分类后旧 run 和已审核选择可追溯|
+|4 · 人工审核|桌面表格、同期字幕、筛选、单选与批量修改；展示分类依据与来源|万条合成记录可在同一列表中从头滚动到尾；每次只保留当前选择，刷新后保持；整批提交不产生部分修改；重新分类后旧 run 和已审核选择可追溯|
 |5 · Mock 投递（已退役）|冻结勾选集合；默认模拟发送，任务监控、退避、暂停恢复、逐项账本与核对|用假发送器记录准确的目标、毫秒位置、字号、颜色、模式；未勾选条目零发送；模拟成功、明确失败、429、超时、回执前崩溃；检查重新启动不会自动重发 unknown；Mock 完成不阻挡未来 live|
 |6 · 真实投递与 Windows 交付|核实平台接入能力后接入真实发送器，能力矩阵、发送前确认、静态资源本地服务|真实发送需用户指定账号和目标视频并主动发起；在允许的小样本上核对时间与效果、可见回执和失败类型，分别记录已验证和不可用能力；打包环境验证本机启动、暂停和重启恢复|
 |7 · 远程部署（后续）|Linux Docker、持久卷、HTTPS 代理、身份提供方、数据库升级与备份恢复|验证证书和 Secure Cookie，跨用户授权、密钥隔离、代理下 SSE 重连；容器重建后保留任务、字幕与历史；用旧版本数据完成升级及备份恢复演练|
@@ -68,14 +68,14 @@
 
 ## 阶段 4 验收记录
 
-阶段 4 开发完成，待用户审核。桌面工作台可按分析运行审核弹幕、查看同期字幕与模型引用、筛选、单条勾选和批量修改本页。审核决定按运行追加保存，项目级修订用于并发控制。失败的运行也可审核，证据不足、有害内容标记或判断失败、缺少分类的条目默认取消勾选。
+阶段 4 开发完成，待用户审核。桌面工作台可按分析运行审核弹幕、查看同期字幕与模型引用、筛选、单条勾选和跨页批量勾选。每条弹幕按运行只保留一份当前人工选择，重置时恢复默认建议；同一后台只允许一个工作台窗口操作，修改审核会取消尚未提交的发送确认。失败的运行也可审核，证据不足、有害内容标记或判断失败、缺少分类的条目默认取消勾选。
 
 验证环境为 Windows、Python 3.12.13、pytest 9.0.2、Node.js 24.14.0、Vitest 4.0.18 和 Vite 6.4.1。使用合成弹幕和字幕，分析使用 Mock。
 
 |验证|结果|
 |---|---|
-|根目录运行 `.\.venv\Scripts\python.exe -m pytest backend\tests`|41 项通过，其中阶段 4 新增 3 项。遍历 10,000 条合成记录的 100 页，验证稳定排序、并列时间、跨筛选游标拒绝、跨页选择重启后保留、并发提交仅一次成功、过期修订返回 409 且无部分修改、新旧运行隔离、分类及字幕依据、CSRF 和跨项目拒绝、SQLite v3 备份及升级|
-|`frontend` 运行 `npm.cmd test`|9 项通过，包含审核筛选、当前页查询、显式 ID、期望修订和 CSRF 请求契约|
+|根目录运行 `.\.venv\Scripts\python.exe -m pytest backend\tests`|定向测试覆盖稳定排序、并列时间、筛选游标、跨页选择重启后保留、单条最新状态覆盖与重置、新旧运行隔离、窗口接手及旧请求拒绝、分类及字幕依据、CSRF 和跨项目拒绝|
+|`frontend` 运行 `npm.cmd test`|审核契约覆盖筛选、当前页查询、显式 ID、单窗口请求标识、窗口接手提示和 CSRF|
 |`frontend` 运行 `npm.cmd run build`|TypeScript 检查与 Vite 生产构建通过|
 |Chrome 157.0.8103.79 无头端到端冒烟|经 Vite 同源代理完成配对，打开 10,000 条记录的运行。DOM 每页仅渲染 50 行，展示同期字幕区域。第一页批量取消、第二页单条取消，刷新后两页选择均保留。浏览器使用临时配置，数据为合成样本|
 
@@ -91,7 +91,7 @@
 
 |验证|结果|
 |---|---|
-|根目录运行 `.\.venv\Scripts\python.exe -m pytest backend\tests`|51 项通过，其中阶段 5 新增 10 项。覆盖目标 CID、毫秒位置、字号、RGB、模式、未选零发送、效果跳过、越界和空选集拒绝、修订冲突、幂等、明确拒绝、429 冷却及重试预算、在途暂停、超时、回执提交前中断与两次重启、三种人工核对及并发冲突、SSE 回放、项目授权、CSRF 和 SQLite v4 备份升级|
+|根目录运行 `.\.venv\Scripts\python.exe -m pytest backend\tests`|定向测试覆盖目标 CID、毫秒位置、字号、RGB、模式、未选零发送、效果跳过、越界和空选集拒绝、审核修改取消发送确认、幂等、明确拒绝、429 冷却及重试预算、在途暂停、超时、回执提交前中断与重启、人工核对、SSE 回放、项目授权、CSRF 和 SQLite 升级|
 |`frontend` 运行 `npm.cmd test`|11 项通过，其中阶段 5 新增 2 项。覆盖预览、模拟任务提交、投递账本的状态及游标、带期望版本的核对，以及投递进度更新与暂停操作并发时的客户端重试|
 |`frontend` 运行 `npm.cmd run build`|TypeScript 检查和 Vite 生产构建通过|
 |Chrome 无头端到端冒烟|通过 Vite 同源代理配对。从人工审核页预览并创建模拟批次，查看限流倒计时，暂停后恢复，核对未知回执后继续投递。任务达到 2/2，刷新后可再次查看冻结目标和回执|
@@ -255,10 +255,138 @@ Windows 上使用合成数据、模拟模型与临时 SQLite。后端 `.\.venv\S
 
 后端 15 项定向测试通过，覆盖稿件和分 P、项目去重、公开时间改期、5 秒间隔和重试上限、断线期间错过计划、凭据失效、定时投递排序、插队、关闭前端后的发送，以及 SQLite v24 升级。前端 54 项定向测试和 `npm run build` 通过。无头 Chrome 使用模拟接口验证登录框先于过期确认、拒绝补发、无稿件和重复提示、已创建分 P 灰化，以及选择分 P 后打开项目工作区。真实 B 站稿件读取和投递仍待联测。
 
+<a id="platform-a"></a>
+
+## 平台升级阶段 A · 统一来源与基础导入
+
+2026-12-14，按[升级方案 A1–A5](platform-upgrade.md#stage-a)实施，用户已于 2026-12-14 通过人工验收。新增本地来源、导入预览和确认、按成员合并、审核与发送来源展示。数据库由 v37 升至 v38。保留目标 BV 和分 P 要求、视频下载入口与原有发送确认流程。
+
+### 自动验证
+
+Windows，当前工作树 Python 虚拟环境和前端依赖。使用临时 SQLite、合成弹幕、模拟模型和假发送器。后端定向测试 85 项通过，0 项失败。前端 6 个文件共 93 项通过，0 项失败。TypeScript 检查和 Vite 生产构建通过。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/check_dev_environment.py --test
+.\.venv\Scripts\python.exe -m pytest -q --tb=short backend/tests/test_imports.py backend/tests/test_inputs.py backend/tests/test_worker_lifecycle.py backend/tests/test_sending.py backend/tests/test_live_sending.py backend/tests/test_review.py backend/tests/test_publication.py backend/tests/test_scheduler.py backend/tests/test_analysis.py backend/tests/test_workbench.py -p no:cacheprovider --disable-warnings -k "test_imports or test_inputs or test_worker_lifecycle or import_and_video or local_source or skip_analysis or upgrade_preserves_run or review_offsets or advanced_danmaku or cross_snapshot or dual_live_preview or project_freezes_repost or restart_after_adapter_acceptance or preload_projects_freeze or upgrade_retires or schema_version_wal or analysis_with_one_subtitle or project_tasks_paginate_newest_first or restart_preserves_progress"
+Set-Location frontend
+npm test -- tests/workbench.test.ts tests/importPanel.test.tsx tests/projectTasks.test.ts tests/projectCardStatus.test.tsx tests/reviewDetails.test.tsx tests/sendProgress.test.tsx
+npm run build
+```
+
+- 覆盖粘贴、CSV、TSV、JSON、非法输入、并发重复提交、同文同时间保留、独立导入、重排提示、旧分析保留和删除保护。501 条在第 500 条中断，重启恢复后跨页读取全部 501 个独立标识。
+- 验证 60 秒目标的 59,999 和 60,000 毫秒边界，偏移修正后可预览。假发送器第一次收到本地弹幕，与视频合并后再次发送只收到一条转载公告。回归 BV、CID、高级弹幕、双账号、预装和未知回执。
+- 覆盖新建库、v1 等早期升级路径、v34 与 v37 模拟旧库迁移、注入升级失败和备份恢复到副本。单独检查了四种编码及 50,000 条解析，未做 50,000 条完整流程压测。
+
+### 浏览器操作与人工验收
+
+无头 Chrome 使用独立临时配置和模拟目标分 P，分别验证粘贴和 CSV 导入。预览后取消，再次预览并确认，跳过智能分析，进入审核后转到发送预览。两条均被选中，时间为 3,500 和 4,000 毫秒，缺失稳定标识为 0。CSV 的 36 号顶部粉色、18 号底部黄色属性保留。
+
+用户可按[本地样例](development.md#local-import)复核上述路径，再重复导入、选择来源合并并核对重复提示。用户已确认验收通过。未验证真实模型调用、真实平台投递或免安装版。
+
+<a id="platform-b"></a>
+
+## 平台升级阶段 B · 导出与本地处理
+
+2026-12-14，用户确认阶段 A 验收通过，批准 [B1–B4](platform-upgrade.md#stage-b)。起点为 dev 的 `d583cc6ef6c9b4e793b7581fb0be8f6c6f7030b9`。共用审核结果读取，新增四种交换文件、详细报告、来源和样式筛选、批量文字处理、重复提示与另存快照。SQLite v39 保存批量改写回执。无需新增依赖。
+
+### 自动验证
+
+Windows，当前工作树虚拟环境和前端依赖，临时数据库、合成数据与模拟服务。后端分批执行定向测试，去重后 99 项通过，以下为合并后的复现命令。前端 6 个文件 95 项通过，TypeScript 检查和 Vite 生产构建通过。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/check_dev_environment.py --test
+.\.venv\Scripts\python.exe -m pytest -q --tb=short -p no:cacheprovider --disable-warnings backend/tests/test_processing.py backend/tests/test_review.py backend/tests/test_inputs.py backend/tests/test_imports.py backend/tests/test_send_confirmation.py backend/tests/test_live_sending.py backend/tests/test_sending.py backend/tests/test_publication.py backend/tests/test_workbench.py backend/tests/test_scheduler.py::test_schema_version_wal_foreign_keys_and_busy_rollback -k "test_processing or test_review or test_inputs or test_imports or test_send_confirmation or import_and_video or local_source or advanced_danmaku or cross_snapshot or dual_live_preview or project_freezes_repost or restart_after_adapter_acceptance or preload_projects_freeze or upgrade_retires or schema_version_wal"
+Push-Location frontend
+try {
+    npm.cmd test -- tests/workbench.test.ts tests/reviewDetails.test.tsx tests/importPanel.test.tsx tests/projectTasks.test.ts tests/projectCardStatus.test.tsx tests/sendProgress.test.tsx
+    npm.cmd run build
+} finally {
+    Pop-Location
+}
+```
+
+- 覆盖 JSON 回导、表格安全处理、超长表格字段、50,000 与 50,001 条及 10 MiB 限制提示、选择与原文选项、负时间与目标末端、特殊字号、颜色和模式 7。旧审核预览失效时返回 409，导出保留发送确认和任务列表。
+- 501 条跨页批量修改注入失败后整批回滚，另存到第 500 条中断后重启恢复。连续另存两次不叠加偏移。合并、另存、再合并后仍可按最初来源筛选。模拟发送验证普通弹幕及公告的投递身份。
+- 覆盖新库、早期升级路径、v34、v37、v38、v43 升级失败与备份恢复。含旧审核历史的副本升级后只保留每条弹幕的最终选择，旧请求中的预览内容与当前结果不符时整批返回 409。
+- 无头 Chrome 在独立数据目录使用模拟目标，粘贴三条并跳过分析，找到一对重复，批量替换两条，下载 JSON 核对正文。另存后再次跳过分析，第四步预览显示相同的三条弹幕，缺失稳定标识为零。未发起真实投递。
+
+### 待人工验收
+
+按[本地步骤](development.md#local-processing)复核，尤其用表格软件打开[合成样例](samples/review-export.csv)。未验证真实模型、真实投递、免安装版或大规模全流程。阶段 A 导入格式扩展留作独立维护。B5 等脱敏样本后单独验收，尚未进入阶段 C。
+
+### 阶段 B 人工验收反馈
+
+2026-12-14，用户确认其余功能验收通过。根据界面反馈，审核页改用高级筛选、独立来源列和四个工具弹窗。导出包含范围内的转载公告。去重预览后仅取消重复项的勾选，第四步恢复弹幕发送。更新后的界面待用户复核，见[验收步骤](development.md#local-processing)。本次后端 15 项、前端 96 项定向测试与生产构建通过。无头 Chrome 在 1366×768、1536×864、1600×1000 和 1920×1080 下检查展开筛选的布局，验证筛选、去重、替换、下载、另存和发送预览。
+
+<a id="platform-c"></a>
+
+## 平台升级阶段 C · 预设管理与通用筛选
+
+2026-12-14，按[升级方案 C1–C5](platform-upgrade.md#stage-c)实施，起点为 dev 的 `2d45ca30e138d1e4dac7f1629a0d3e3a8649441d`，用户已于 2026-12-14 通过人工验收。新增预设版本化管理、永久删除、导入导出预览校验、通用 `process` 筛选协议、三类样本试运行及结果严格隔离，将全局设置中的「额外分析要求」移出设置界面（保留后端旧请求兼容）并将设置分类更名为「LLM模型配置」。内置仅保留「过滤翻译弹幕」，在主页右上角提供「LLM分析预设」入口，新建预设支持「自行编辑」引导表单与纯自然语言「LLM辅助填写」流程，通用筛选与默认翻译过滤在审核页自适应显示。SQLite v40 新增 `processing_presets` 与 `processing_preset_versions`，无新增依赖。
+
+### 自动验证
+
+Windows，当前工作树虚拟环境和前端依赖，临时数据库、合成数据与模拟模型服务。首次全套阶段 C 后端定向测试 152 项通过；后续界面与交互优化后复跑 `test_presets.py` 与 `test_analysis.py` 共 76 项通过，前端 6 个文件 84 项通过，TypeScript 检查和 Vite 生产构建通过。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/check_dev_environment.py --test
+.\.venv\Scripts\python.exe -m pytest -q --tb=short -p no:cacheprovider backend/tests/test_presets.py backend/tests/test_analysis.py
+Push-Location frontend
+try {
+    npm.cmd test -- tests/presetDialog.test.tsx tests/workbench.test.ts tests/settingsDraft.test.ts tests/googleAISettings.test.tsx tests/reviewDetails.test.tsx tests/projectCardStatus.test.tsx
+    npm.cmd run build
+} finally {
+    Pop-Location
+}
+```
+
+- 覆盖内置修改/删除保护、复制为通用预设、永久删除与跨用户 404 隔离、并发编辑乐观锁 409、导入拒绝 `api_key`/`base_url`/`tools` 及未确认令牌、无字幕/必需字幕/不使用字幕不外发、v1 暂停后更新 v2 并删除预设再重启恢复仍沿用 v1。
+- 覆盖 S2 情景用旧请求与默认内置预设重放结果一致；通用筛选跳过旧版纯标点/轨迹规则；OpenAI 兼容、ChatGPT、Google AI Studio（按 `operation` 切换 `responseJsonSchema`）和 Mock 在缺失条目、重复 ID、未知 ID、额外字段、截断、超时和凭据失效下均不写入审核且保留脱敏诊断。
+- 覆盖前 N 条、固定种子可重现随机抽样、时间范围抽样及空范围 422；试运行前后正式工作流、可审核列表、勾选与发送确认保持不变，直接审核试运行返回 409；通用筛选结果在审核列表、跨页勾选、导出与发送预览保持一致；覆盖 v34、v37、v39 升至 v40 及升级失败备份恢复。
+
+### 人工验收
+
+2026-12-14，用户确认阶段 C 人工验收通过（参照[阶段 C 本地验收步骤](development.md#local-presets)）。自动验证阶段未运行无头浏览器全流程实测，未调用真实联网模型或真实平台投递；尚未进入阶段 D，未经用户审核不推进下一阶段。
+
+<a id="platform-e"></a>
+
+## 平台升级阶段 E · Token 预检、分批分析与恢复
+
+2026-12-14，经用户批准跳过阶段 D（保留操作扩展点），按[升级方案 E1–E4](platform-upgrade.md#stage-e)实施，起点为 dev 的 `fd400fd96b35534d1be26608af248bf067351188`。新增启动前输出/上下文 Token 预检（Google `:countTokens`、ChatGPT `/responses/input_tokens` 与零依赖本地校准估算）、超限告警（推荐分批送入、取消换模型及带二次弹窗确认的红色「强制开始」）、按时间顺序与输出预算的自动分批+字幕时间窗、每批原子事务提交与断点续跑、同端点分析并发信号量（上限 2）、分析终端状态左侧实时/最终 Token 展示、`analysis.usage` SSE 事件及已完成项目终端默认折叠。SQLite v41 新增 `analysis_run_batches` 表与 `analysis_console_logs.usage` 列，无新增第三方依赖。
+
+### E1 性能与体积基线
+
+在当前 Windows 开发机 + Python 3.12.13 环境下，使用合成模型对 1,000、10,000、50,000 条弹幕测量单次准备、首屏与全量翻页读取内存及数据库增量：
+
+- **1,000 条**：输入 268.8 KiB、输出 121.0 KiB；导入与分类准备 1075.7 ms（峰值 4.9 MiB）；审核首屏 193.1 ms、全量翻页 360.2 ms（1000 条，峰值 10.0 MiB）；DB 增量 0.00 MiB（WAL 尚未 checkpoint）。
+- **10,000 条**：输入 1024.8 KiB、输出 1219.5 KiB；导入与分类准备 10184.5 ms（峰值 22.3 MiB）；审核首屏 241.9 ms、全量翻页 4769.3 ms（10000 条，峰值 10.6 MiB）；DB 增量 10.26 MiB。
+- **50,000 条**：输入 4458.7 KiB、输出 6141.5 KiB；导入与分类准备 50551.4 ms（峰值 107.5 MiB）；审核首屏 650.1 ms、全量翻页 61912.7 ms（50000 条，峰值 10.7 MiB）；DB 增量 62.37 MiB。
+
+结论：50,000 条场景峰值后端读取内存约 10.7 MiB，主要瓶颈在单次大模型请求输出窗口上限与超长请求重试成本，与阶段 E 按输出 Token 预算分批的策略一致。
+
+### 自动验证
+
+Windows，当前工作树 Python 虚拟环境与前端依赖，临时 SQLite、合成弹幕与 `httpx.MockTransport` 模拟上游响应。开发环境检查通过，后端 8 个受影响测试文件共 156 项通过（0 失败），前端全部 21 个测试文件共 178 项通过（0 失败），`tsc --noEmit` 与 `vite build` 生产构建通过。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/check_dev_environment.py --test
+.\.venv\Scripts\python.exe -m pytest -q --tb=short -p no:cacheprovider backend/tests/test_stage_e.py backend/tests/test_analysis.py backend/tests/test_google_ai.py backend/tests/test_chatgpt.py backend/tests/test_presets.py backend/tests/test_scheduler.py backend/tests/test_worker_lifecycle.py backend/tests/test_review.py
+npm.cmd --prefix frontend test
+npm.cmd --prefix frontend run build
+```
+
+- **Token 预检与计费适配（`test_stage_e.py`、`test_google_ai.py`、`test_chatgpt.py`）**：覆盖 Google `:countTokens` + 模型目录 `inputTokenLimit`/`outputTokenLimit`、ChatGPT `/responses/input_tokens`、上游限流回退本地估算、流式增量 Token 估算与 `response.completed` / `usageMetadata` / DeepSeek 精确 `input_tokens`、`output_tokens`、`reasoning_tokens`、`context_tokens` 落库及 `analysis.usage` SSE 推送。
+- **分批、恢复与向后兼容（`test_stage_e.py`、`test_analysis.py`）**：覆盖 2,000 条多批（12 批）在第 5 批超时后暂停，保留前 4 批提交进度、拒绝未完成审核（409），恢复时不再重放前 4 批并得到 2,000 条唯一结果；覆盖 `in_flight_batch` 重启恢复提示、中途停止保留已提交结果、强制单批（`batch_mode="single", force_single_batch=true`）与旧版单批超限回归测试（`test_long_video_is_submitted_whole_in_one_call`、`test_context_limit_does_not_split_retry_or_save_partial_results`）、同端点分析信号量并发上限 2，以及 SQLite v40（含历史 `analysis_batches` 记录）备份迁移至 v41。
+- **前端交互与终端（`analysisStageE.test.tsx` 等 21 个测试文件）**：覆盖超限弹窗推荐分批、红色「强制开始」与二次警告确认弹窗、终端状态左侧 Token 显示与已完成项目默认折叠展开、试运行及排队批次展示。
+
+### 人工验收
+
+2026-12-14，用户确认阶段 E 人工验收通过（含分析超限弹窗、红色「强制开始」二次确认、分析终端状态左侧 Token 用量显示与已完成项目默认折叠交互）。自动验证阶段未运行无头浏览器全流程实测，未经用户审核不推进下一阶段。
+
 ## 本次审核的设计选择
 
 1. **视频时间轴**。建议首版只支持同剪辑且分 P 明确的迁移。若重制常增删片段，应先设计分段时间映射，再确定发送数据结构。
-2. **勾选策略**。确定为其他的弹幕默认勾选。翻译、证据不足和未获分类结果的条目默认不勾选。跳过智能分析时，所有条目默认勾选。分类可回看，投递会冻结审核版本。
+2. **勾选策略**。确定为其他的弹幕默认勾选。翻译、证据不足和未获分类结果的条目默认不勾选。跳过智能分析时，所有条目默认勾选。分类可回看，投递会冻结实际内容；审核修改取消尚未提交的发送确认。
 3. **接入风险**。指定的 bilibili-api-python 上游已停止维护。阶段 2 先确认真实下载的可用条件，阶段 6 独立确认真实发送；任何替代数据源或发送方式均另行评审。[上游仓库](https://github.com/Nemo2011/bilibili-api)
 4. **部署顺序**。工作台使用单机、单进程 worker 和一个全局投递队列。双账号优先处理队首，空闲账号可按等级分担同一项目的待投递条目，或提前处理下一批已分配给自己的条目。每次空闲都可以再次分担，每个账号依序发送。事务与投递明细用于恢复。
 

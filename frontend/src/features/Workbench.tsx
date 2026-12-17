@@ -2,19 +2,19 @@ import { Tooltip } from "../components/Tooltip";
 import { Pagination } from "./Pagination";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ApiError, createPreloadProject, createProject, deleteProject, getPendingSendDecision, getProject,
-  listPreloadParts, listProjects, PreloadPart, Project, ProjectInput, publicationLabels,
-  renameProject, SendRate, SendReconfirmation, Session, setProjectCompletion, Task, VideoPart,
+  ApiError, deleteProject, getPendingSendDecision, getProject,
+  listProjects, Project, publicationLabels, renameProject, SendRate, SendReconfirmation, Session,
+  setProjectCompletion, Task,
 } from "../api/workbench";
 import { useQuestion } from "../components/QuestionDialog";
+import { NewProjectDialog } from "./NewProjectDialog";
 import { ProjectName } from "./ProjectName";
-import { PreloadPicker } from "./PreloadPicker";
 import { ProjectWorkflow } from "./ProjectWorkflow";
 import { useRowsPerPage } from "./useRowsPerPage";
-import { VideoPartPicker } from "./VideoPartPicker";
 import { poll } from "../poll";
 
 const activityLabels: Record<Project["activity"]["stage"], { running: string; waiting: string }> = {
+  import: { running: "弹幕导入中", waiting: "弹幕待导入" },
   download: { running: "弹幕下载中", waiting: "弹幕待下载" },
   classify: { running: "弹幕分析中", waiting: "弹幕待分析" },
   review: { running: "弹幕待审核", waiting: "弹幕待审核" },
@@ -53,41 +53,14 @@ function readSelectedProject() {
   }
 }
 
-function ProjectForm({ onSubmit, pending, onUnauthorized }: {
-  onSubmit: (project: ProjectInput) => Promise<void>;
-  pending: boolean;
-  onUnauthorized: () => void;
-}) {
-  const [part, setPart] = useState<VideoPart>();
-  const [error, setError] = useState("");
-
-  function report(error: unknown) {
-    if (error instanceof ApiError && error.status === 401) onUnauthorized();
-    else setError(error instanceof Error ? error.message : "请求失败");
-  }
-
-  return <>
-    {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-    <form onSubmit={(event) => {
-      event.preventDefault();
-      if (!part) return;
-      setError("");
-      void onSubmit({ target_bvid: part.bvid, target_page: part.page }).catch(report);
-    }} className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2">
-      <VideoPartPicker label="目标视频" part={part} disabled={pending} onPart={setPart} onError={report} />
-      <button className="primary" disabled={pending || !part}>创建项目</button>
-    </form>
-  </>;
-}
-
 export function Workbench({
-  session, onUnauthorized, modelSettingsRevision, reviewRefresh, bilibiliVersion, sendRate, onSendControl,
+  session, onUnauthorized, modelSettingsRevision, presetsRevision = 0, bilibiliVersion, sendRate, onSendControl,
   openReconfirmation, onReconfirmationOpened,
 }: {
   session: Session;
   onUnauthorized: () => void;
   modelSettingsRevision: number;
-  reviewRefresh: number;
+  presetsRevision?: number;
   bilibiliVersion: number;
   sendRate: SendRate | null;
   onSendControl: () => void;
@@ -104,9 +77,7 @@ export function Workbench({
   const [projectIndex, setProjectIndex] = useState(0);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(false);
-  const [preloadLoading, setPreloadLoading] = useState(false);
-  const [showForm, setShowForm] = useState(false);
-  const [preloadParts, setPreloadParts] = useState<PreloadPart[]>();
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [error, setError] = useState("");
   const [menu, setMenu] = useState<string>();
   const [menuAbove, setMenuAbove] = useState(false);
@@ -296,59 +267,7 @@ export function Workbench({
     setSelected(project.id);
     setProjectIndex(0);
     setMenu(undefined);
-    setShowForm(false);
-    setPreloadParts(undefined);
-  }
-
-  async function submit(input: ProjectInput) {
-    setPending(true);
-    setError("");
-    try {
-      openCreatedProject(await createProject(input, session.csrf_token, "bilibili"));
-    } finally {
-      setPending(false);
-    }
-  }
-
-  async function preloadNotice(title: string) {
-    await confirm({ title, confirmLabel: "确定", cancelLabel: null });
-  }
-
-  async function startPreload() {
-    setPending(true);
-    setPreloadLoading(true);
-    setError("");
-    try {
-      const parts = await listPreloadParts();
-      if (!parts.length || parts.length > 1 || parts[0].already_created) setPreloadLoading(false);
-      if (!parts.length) await preloadNotice("未找到已过审但尚未公开的视频");
-      else if (parts.length > 1) setPreloadParts(parts);
-      else if (parts[0].already_created) await preloadNotice("项目已创建");
-      else openCreatedProject(await createPreloadProject(parts[0].part, session.csrf_token));
-    } catch (error) {
-      setPreloadLoading(false);
-      if (error instanceof ApiError && error.code === "preload_project_exists") await preloadNotice("项目已创建");
-      else report(error);
-    } finally {
-      setPreloadLoading(false);
-      setPending(false);
-    }
-  }
-
-  async function selectPreloadPart(part: VideoPart) {
-    setPending(true);
-    try {
-      openCreatedProject(await createPreloadProject(part, session.csrf_token));
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onUnauthorized();
-      else if (error instanceof ApiError && error.code === "preload_project_exists") {
-        setPreloadParts((parts) => parts?.map((entry) => entry.part.bvid === part.bvid && entry.part.page === part.page
-          ? { ...entry, already_created: true } : entry));
-        throw error;
-      } else throw error;
-    } finally {
-      setPending(false);
-    }
+    setNewProjectOpen(false);
   }
 
   async function openSendDecision(task: Task) {
@@ -437,24 +356,23 @@ export function Workbench({
   }
 
   return (
-    <div className="grid min-h-0 flex-1 grid-rows-[clamp(11rem,27dvh,15rem)_minmax(0,1fr)] gap-4 md:grid-cols-[19rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]">
+    <div className="grid min-h-0 flex-1 overflow-hidden grid-rows-[15rem_minmax(0,1fr)] gap-4 md:grid-cols-[19rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]">
       <aside ref={sidebar} className="flex min-h-0 min-w-0 flex-col gap-3 overflow-y-auto rounded-xl border border-line bg-panel p-3 sm:p-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="font-semibold">项目</h2>
-          <div className="flex flex-wrap justify-end gap-2">
-            <Tooltip text={showForm ? "取消新建项目" : "新建一个弹幕迁移项目"}><button className="secondary whitespace-nowrap py-1.5" disabled={loading || pending}
-              onClick={() => setShowForm(!showForm)}>{showForm ? "取消" : "新建项目"}</button></Tooltip>
-            <Tooltip text="视频已过审？提前准备好，在视频公开时自动开始迁移"><button className="secondary whitespace-nowrap py-1.5" disabled={loading || pending}
-              onClick={() => void startPreload()}>{preloadLoading ? "正在读取" : "预装弹幕"}</button></Tooltip>
-          </div>
+          <Tooltip text="新建一个弹幕迁移项目"><button type="button" aria-haspopup="dialog"
+            className="secondary inline-flex items-center gap-1.5 whitespace-nowrap py-1.5" disabled={loading || pending}
+            onClick={() => setNewProjectOpen(true)}>
+            <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+              <path d="M8 3v10M3 8h10" />
+            </svg>
+            新建项目
+          </button></Tooltip>
         </div>
-        {preloadParts && <PreloadPicker entries={preloadParts} pending={pending}
-          onSelect={selectPreloadPart} onClose={() => setPreloadParts(undefined)} />}
         {error && <div data-backend-notice className="space-y-2">
           <p role="alert" className="text-sm text-danger">{error}</p>
           {projects.length === 0 && <button className="secondary" onClick={() => load()}>重新读取</button>}
         </div>}
-        {showForm && <ProjectForm onSubmit={submit} pending={pending} onUnauthorized={onUnauthorized} />}
         {projects.length === 0 && <p data-backend-notice className="text-sm text-ink-muted">
           {loading ? "正在读取项目…" : "暂无项目"}
         </p>}
@@ -503,7 +421,7 @@ export function Workbench({
         {totalPages > 0 && <Pagination label="项目分页" page={projectPage} totalPages={totalPages}
           disabled={loading || pending} onPageChange={changeProjectPage} />}
       </aside>
-      <div className="flex min-h-0 min-w-0 flex-col gap-3">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden">
         {sendDecision && <div className="flex shrink-0 flex-wrap items-center gap-2 rounded border border-warning-line bg-warning-tint px-3 py-1.5 text-sm">
           <p role="status">队首投递有 {sendDecision.progress.failed} 条失败弹幕，后续批次正在等待。</p>
           <button className="secondary" disabled={pending || loading} onClick={() => openSendDecision(sendDecision)}>
@@ -511,12 +429,14 @@ export function Workbench({
           </button>
         </div>}
         {project && <ProjectWorkflow key={project.id} project={project} csrf={session.csrf_token}
-          modelSettingsRevision={modelSettingsRevision} reviewRefresh={reviewRefresh} bilibiliVersion={bilibiliVersion} onUnauthorized={onUnauthorized}
+          modelSettingsRevision={modelSettingsRevision} presetsRevision={presetsRevision} bilibiliVersion={bilibiliVersion} onUnauthorized={onUnauthorized}
           onActivity={updateActivity} sendRate={sendRate} onSendControl={onSendControl} onPublicationChange={updatePublication}
           openDelivery={openDelivery?.project_id === project.id ? openDelivery : undefined}
           openReconfirmation={openReconfirmation?.project_id === project.id ? openReconfirmation : undefined}
           onReconfirmationOpened={onReconfirmationOpened} />}
       </div>
+      {newProjectOpen && <NewProjectDialog csrf={session.csrf_token} onClose={() => setNewProjectOpen(false)}
+        onCreated={openCreatedProject} onUnauthorized={onUnauthorized} />}
     </div>
   );
 }

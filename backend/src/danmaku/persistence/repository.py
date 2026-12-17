@@ -108,8 +108,8 @@ class TaskRow(Base):
             idempotency_key=self.idempotency_key,
             inputs=inputs,
             secondary_confirmation_explicit=explicit_secondary,
-            source_bvid=self.source_bvid,
-            source_page=self.source_page,
+            source_bvid=self.source_bvid or None,
+            source_page=self.source_page or None,
             attempts=self.attempts,
             terminal_batch_error=self.terminal_batch_error,
         )
@@ -270,6 +270,7 @@ class SqliteRepository:
 
     def project_task_states(self, project_ids: list[str]) -> dict[str, set[ProjectTaskState]]:
         is_send = TaskRow.kind == "send"
+        analysis_trial = (TaskRow.kind == "classify") & TaskRow.checkpoint["trial"].as_boolean().is_(True)
         send_started = (
             is_send & TaskRow.checkpoint["started"].as_boolean().is_(True)
             & TaskRow.checkpoint["waiting_after_priority"].as_boolean().is_not(True)
@@ -289,14 +290,15 @@ class SqliteRepository:
             func.coalesce(progress["failed"].as_integer(), 0) > 0
         ) & (progress["done"].as_integer() + unknown == progress["total"].as_integer())
         state_columns = (TaskRow.project_id, TaskRow.kind, TaskRow.state, send_started,
-                         send_complete, send_needs_review, send_partial_failure)
+                         send_complete, send_needs_review, send_partial_failure, analysis_trial)
         rows = self.session.execute(select(*state_columns, func.max(TaskRow.order)).where(
             TaskRow.project_id.in_(project_ids),
         ).group_by(*state_columns))
         states: dict[str, set[ProjectTaskState]] = {}
-        for project_id, kind, state, started, complete, needs_review, partial_failure, order in rows:
+        for project_id, kind, state, started, complete, needs_review, partial_failure, trial, order in rows:
             states.setdefault(project_id, set()).add(
-                ProjectTaskState(kind, state, bool(started), bool(complete), bool(needs_review), bool(partial_failure), order)
+                ProjectTaskState(kind, state, bool(started), bool(complete), bool(needs_review),
+                                 bool(partial_failure), order, bool(trial))
             )
         return states
 
@@ -366,6 +368,9 @@ class SqliteRepository:
                 data["inputs"]["secondary_confirmation_explicit"] = record.inputs.confirmation.explicit_secondary
                 if "primary_level" not in record.inputs.confirmation.model_fields_set:
                     data["inputs"]["confirmation"].pop("primary_level")
+            # Match the existing project encoding for absent video fields in NOT NULL columns.
+            data["source_bvid"] = record.source_bvid or ""
+            data["source_page"] = record.source_page or 0
             row = TaskRow(**data, **values)
             self.session.add(row)
             self.session.flush()

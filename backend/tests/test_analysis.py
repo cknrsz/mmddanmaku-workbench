@@ -19,6 +19,7 @@ from danmaku.application.tasks import service as task_service
 from danmaku.application.tasks.service import BatchError
 from danmaku.domain.analysis import AnalysisOutput, ModelConfig, PROMPT_VERSION
 from danmaku.domain.inputs import SourceBatch, SourceItem, VideoPart
+from danmaku.domain.presets import BUILTIN_TRANSLATION_PRESET_ID
 from danmaku.domain.workbench import Principal
 from danmaku.persistence.database import SCHEMA_VERSION
 from test_workbench import API, ORIGIN, create_project, download, event_frames, open_client, connect_session, wait_task
@@ -78,10 +79,10 @@ def prepare(client, headers, cues=None):
     if cues is None:
         cues = [(0, 3, "你已经知道了？"), (3, 5, "また後でね。")]
     chinese = upload_subtitle(client, project, headers, cues, "chinese.srt")
-    japanese = upload_subtitle(client, project, headers,
-                               [(0, 3, "もう知っていたの？"), (3, 5, "また後でね。")], "japanese.srt")
+    foreign = upload_subtitle(client, project, headers,
+                               [(0, 3, "もう知っていたの？"), (3, 5, "また後でね。")], "foreign.srt")
     return project, {"kind": "classify", "snapshot_id": snapshot, "subtitle_version_id": chinese,
-                     "japanese_subtitle_version_id": japanese, "llm_config_version": 0}
+                     "foreign_subtitle_version_id": foreign, "llm_config_version": 0}
 
 
 def test_downloads_and_analyses_overlap_across_projects(tmp_path):
@@ -205,7 +206,7 @@ class SemanticFixture(RecordingModel):
 
 @pytest.mark.parametrize(("field", "language", "prefix", "dialogue"), [
     ("subtitle_version_id", "chinese", "zh", "你已经知道了？"),
-    ("japanese_subtitle_version_id", "japanese", "ja", "もう知っていたの？"),
+    ("foreign_subtitle_version_id", "foreign", "ja", "もう知っていたの？"),
 ])
 def test_analysis_with_one_subtitle(tmp_path, field, language, prefix, dialogue):
     class SingleLanguageModel(RecordingModel):
@@ -231,18 +232,19 @@ def test_analysis_with_one_subtitle(tmp_path, field, language, prefix, dialogue)
         response = classify(client, project, {**body, field: version}, headers)
         assert response.status_code == 202
         run_id = response.json()["id"]
-        unused_field = "japanese_subtitle_version_id" if language == "chinese" else "subtitle_version_id"
+        unused_field = "foreign_subtitle_version_id" if language == "chinese" else "subtitle_version_id"
         repeated = classify(client, project, {**body, field: version, unused_field: None}, headers)
         assert repeated.status_code == 202 and repeated.json()["id"] == run_id
         wait_task(client, run_id, "succeeded")
 
         assert len(model.calls) == 1
         _, _, data = model.calls[0]
-        assert data[f"{language}_subtitles"] == [
+        payload_key = "japanese_subtitles" if language == "foreign" else "chinese_subtitles"
+        unused_payload_key = "chinese_subtitles" if language == "foreign" else "japanese_subtitles"
+        assert data[payload_key] == [
             {"id": f"{prefix}:c1", "start_ms": 0, "end_ms": 3000, "text": dialogue},
         ]
-        unused_language = "japanese" if language == "chinese" else "chinese"
-        assert data[f"{unused_language}_subtitles"] == []
+        assert data[unused_payload_key] == []
         endpoint = f"{API}/projects/{project}"
         run = client.get(f"{endpoint}/runs/{run_id}").json()
         assert run[field] == version and run[unused_field] is None
@@ -268,7 +270,7 @@ def test_bilingual_classification_semantics_and_model_version(tmp_path):
         assert response.headers["Location"] == f"{API}/tasks/{first}"
         assert classify(client, project, body, headers).json()["id"] == first
         assert classify(client, project, {**body, "analyze_harm": True}, headers).status_code == 422
-        changed = {**body, "japanese_subtitle_version_id": body["subtitle_version_id"]}
+        changed = {**body, "foreign_subtitle_version_id": body["subtitle_version_id"]}
         assert classify(client, project, changed, headers).status_code == 409
         assert classify(client, project, changed, headers, key="same-subtitle").status_code == 422
         final = wait_task(client, first, "succeeded")
@@ -303,7 +305,7 @@ def test_bilingual_classification_semantics_and_model_version(tmp_path):
         runs = {run["id"]: run for run in client.get(f"{API}/projects/{project}/runs").json()["items"]}
         assert runs[first]["config"]["version"] == 0 and runs[first]["strategy"] == "bilingual"
         assert runs[second]["config"]["model"] == "synthetic-alternate"
-        assert runs[second]["japanese_subtitle_version_id"] == body["japanese_subtitle_version_id"]
+        assert runs[second]["foreign_subtitle_version_id"] == body["foreign_subtitle_version_id"]
         assert [operation for _, operation, _ in fixture.calls] == ["classify", "classify"]
 
         assert results(client, project, first) == original
@@ -398,7 +400,7 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Main,,0,0,0,,合成台词
             assert response.status_code == 201 and response.json()["cue_count"] == 5
             return response.json()["subtitle_version_id"]
 
-        japanese = upload_ass(ass.replace("合成台词", "架空の台詞"), "ass", "japanese.ass")
+        foreign = upload_ass(ass.replace("合成台词", "架空の台詞"), "ass", "foreign.ass")
         if srt_content:
             chinese = upload_subtitle(client, project, headers, [
                 (1, 3, "合成台词"), (1, 3, "合成台词"), (1, 3, "另一行台词"),
@@ -407,7 +409,7 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Main,,0,0,0,,合成台词
         else:
             chinese = upload_ass(ass, format, f"chinese.{format}")
         body = {"kind": "classify", "snapshot_id": snapshot, "subtitle_version_id": chinese,
-                "japanese_subtitle_version_id": japanese, "llm_config_version": 0}
+                "foreign_subtitle_version_id": foreign, "llm_config_version": 0}
         task = classify(client, project, body, headers).json()["id"]
         wait_task(client, task, "succeeded")
         [(_, _, data)] = model.calls
@@ -699,14 +701,14 @@ def test_credential_binding_and_pause_then_resume_after_rotation(tmp_path):
         assert rejected["error"]["code"] == "llm_credential_rejected"
 
         endpoint = f"{API}/projects/{project}"
-        clear = client.delete(f"{endpoint}/workflow/subtitles/japanese", headers=headers)
+        clear = client.delete(f"{endpoint}/workflow/subtitles/foreign", headers=headers)
         assert clear.json()["analysis_id"] is None
         attention = client.get(f"{endpoint}/tasks", params={"kind": "classify", "view": "attention"}).json()
         assert attention["items"] == [rejected]
         original = client.get(f"{endpoint}/runs/{task}").json()
         assert original["snapshot_id"] == body["snapshot_id"]
         assert original["subtitle_version_id"] == body["subtitle_version_id"]
-        assert original["japanese_subtitle_version_id"] == body["japanese_subtitle_version_id"]
+        assert original["foreign_subtitle_version_id"] == body["foreign_subtitle_version_id"]
         assert original["config"]["version"] == blank["version"]
 
         valid = save_settings(client, headers, api_key=SYNTHETIC_KEY)
@@ -718,7 +720,7 @@ def test_credential_binding_and_pause_then_resume_after_rotation(tmp_path):
         run = client.get(f"{API}/projects/{project}/runs/{task}").json()
         assert run == {**original, "state": "succeeded"}
         workflow = client.get(f"{endpoint}/inputs").json()["workflow"]
-        assert workflow["japanese_subtitle_id"] is None and workflow["analysis_id"] is None
+        assert workflow["foreign_subtitle_id"] is None and workflow["analysis_id"] is None
         for file in Path(tmp_path).glob("workbench.sqlite3*"):
             if file.name.endswith("-shm"):
                 continue
@@ -821,8 +823,8 @@ def test_analysis_inputs_and_access_are_project_scoped(tmp_path):
         invalid = save_settings(client, headers, base_url="http://outside.example.invalid", api_key=SYNTHETIC_KEY)
         assert invalid.status_code == 422 and SYNTHETIC_KEY not in invalid.text
         assert save_settings(client, {"Origin": ORIGIN}, api_key=SYNTHETIC_KEY).status_code == 403
-        assert classify(client, project, {**body, "japanese_subtitle_version_id":
-                        foreign_input["japanese_subtitle_version_id"]}, headers).status_code == 404
+        assert classify(client, project, {**body, "foreign_subtitle_version_id":
+                        foreign_input["foreign_subtitle_version_id"]}, headers).status_code == 404
         task = classify(client, project, body, headers).json()["id"]
         assert wait_task(client, task, "succeeded")["progress"]["done"] == 0
         assert client.get(f"{API}/projects/{different}/runs/{task}").status_code == 404
@@ -871,20 +873,20 @@ def test_reuse_analysis_across_projects_remaps_items_and_keeps_independent_subti
         original_route, target_route = f"{API}/projects/{original}", f"{API}/projects/{target}"
         candidate_route = f"{target_route}/snapshots/{target_snapshot}/reusable-analysis"
         chinese = upload_subtitle(client, original, headers, [(0, 3, "原中文字幕")], "original-zh.srt")
-        japanese = upload_subtitle(client, original, headers, [(0, 3, "元字幕")], "original-ja.srt")
+        foreign = upload_subtitle(client, original, headers, [(0, 3, "元字幕")], "original-ja.srt")
         assert client.get(candidate_route).json() is None
         base = {"kind": "classify", "snapshot_id": original_snapshot}
         skipped = classify(client, original, {**base, "skip_analysis": True}, headers, key="skip")
         assert skipped.json()["state"] == "succeeded"
         assert client.get(candidate_route).json() is None
         response = classify(client, original, {**base, "subtitle_version_id": chinese,
-                            "japanese_subtitle_version_id": japanese, "llm_config_version": 0}, headers)
+                            "foreign_subtitle_version_id": foreign, "llm_config_version": 0}, headers)
         assert response.status_code == 202
         source_run = response.json()["id"]
         wait_task(client, source_run, "succeeded")
         candidate = client.get(candidate_route).json()
         assert candidate["run_id"] == source_run and candidate["project_name"] == "合成来源"
-        assert (candidate["chinese_subtitle"], candidate["japanese_subtitle"]) == ("original-zh.srt", "original-ja.srt")
+        assert (candidate["chinese_subtitle"], candidate["foreign_subtitle"]) == ("original-zh.srt", "original-ja.srt")
 
         target_chinese = upload_subtitle(client, target, headers, [(0, 3, "当前不同字幕")], "current.srt")
         target_base = {"kind": "classify", "snapshot_id": target_snapshot}
@@ -912,7 +914,7 @@ def test_reuse_analysis_across_projects_remaps_items_and_keeps_independent_subti
         workflow = client.get(f"{target_route}/inputs").json()["workflow"]
         assert workflow["analysis_id"] == new_run and workflow["review"] is None
         assert workflow["chinese_subtitle_id"] not in {chinese, target_chinese}
-        assert workflow["japanese_subtitle_id"] != japanese
+        assert workflow["foreign_subtitle_id"] != foreign
         copied = results(client, target, new_run)
         assert len(copied) == 4 and {tuple(row["cue_ids"]) for row in copied} == {("zh:c1",)}
         assert {row["id"] for row in copied}.isdisjoint(row["id"] for row in results(client, original, source_run))
@@ -956,6 +958,56 @@ def test_sqlite_v2_upgrade_preserves_old_tasks_and_creates_backup(tmp_path):
         wait_task(app, task, "succeeded")
     with sqlite3.connect(tmp_path / "workbench.sqlite3.v2.bak") as backup:
         assert backup.execute("SELECT version FROM schema_version").fetchone() == (2,)
+
+
+def test_v41_upgrade_migrates_subtitle_field_names(tmp_path):
+    items = [source("合成弹幕", 1000, 0)]
+    with app_with_inputs(tmp_path, items) as client:
+        headers = connect_session(client)
+        project, body = prepare(client, headers)
+        run = classify(client, project, body, headers).json()["id"]
+        wait_task(client, run, "succeeded")
+
+    path = tmp_path / "workbench.sqlite3"
+    with sqlite3.connect(path) as db:
+        for table, column, new_key, old_key in (
+            ("tasks", "inputs", "foreign_subtitle_version_id", "japanese_subtitle_version_id"),
+            ("analysis_runs", "inputs", "foreign_subtitle_version_id", "japanese_subtitle_version_id"),
+            ("project_workflows", "data", "foreign_subtitle_id", "japanese_subtitle_id"),
+        ):
+            db.execute(
+                f"UPDATE {table} SET {column} = json_set(json_remove({column}, '$.{new_key}'), "
+                f"'$.{old_key}', json_extract({column}, '$.{new_key}'))"
+            )
+        db.execute("UPDATE schema_version SET version = 41")
+
+    with app_with_inputs(tmp_path, items) as client:
+        headers = connect_session(client)
+        workflow = client.get(f"{API}/projects/{project}/inputs").json()["workflow"]
+        assert workflow["foreign_subtitle_id"] == body["foreign_subtitle_version_id"]
+        assert "japanese_subtitle_id" not in workflow
+        saved = client.get(f"{API}/projects/{project}/runs/{run}").json()
+        assert saved["foreign_subtitle_version_id"] == body["foreign_subtitle_version_id"]
+        assert "japanese_subtitle_version_id" not in saved
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT version FROM schema_version").fetchone() == (SCHEMA_VERSION,)
+        for table, column, key_column, key_value, new_key, old_key in (
+            ("tasks", "inputs", "id", run, "foreign_subtitle_version_id", "japanese_subtitle_version_id"),
+            ("analysis_runs", "inputs", "id", run, "foreign_subtitle_version_id", "japanese_subtitle_version_id"),
+            ("project_workflows", "data", "project_id", project, "foreign_subtitle_id", "japanese_subtitle_id"),
+        ):
+            value = json.loads(db.execute(
+                f"SELECT {column} FROM {table} WHERE {key_column} = ?", (key_value,),
+            ).fetchone()[0])
+            assert value[new_key] == body["foreign_subtitle_version_id"]
+            assert old_key not in value
+    with sqlite3.connect(tmp_path / "workbench.sqlite3.v41.bak") as backup:
+        assert backup.execute("SELECT version FROM schema_version").fetchone() == (41,)
+        legacy = json.loads(backup.execute(
+            "SELECT data FROM project_workflows WHERE project_id = ?", (project,),
+        ).fetchone()[0])
+        assert legacy["japanese_subtitle_id"] == body["foreign_subtitle_version_id"]
 
 
 @pytest.mark.parametrize("endpoint, model, thinking, effort, expected", [
@@ -1360,7 +1412,7 @@ def test_resume_legacy_analysis_uses_migration_diagnostic(tmp_path, monkeypatch)
         wait_task(client, run, "succeeded")
 
     legacy = {**body, "analyze_harm": True}
-    del legacy["japanese_subtitle_version_id"]
+    del legacy["foreign_subtitle_version_id"]
     with sqlite3.connect(tmp_path / "workbench.sqlite3") as db:
         db.execute("UPDATE tasks SET state = 'paused', inputs = ?, "
                    "checkpoint = json_set(checkpoint, '$.completed_batches', 0) WHERE id = ?",
@@ -1558,3 +1610,100 @@ def test_v30_row_creation_times_on_new_and_upgraded_database(tmp_path):
     with sqlite3.connect(tmp_path / "workbench.sqlite3.v29.bak") as backup:
         assert backup.execute("SELECT version FROM schema_version").fetchone() == (29,)
         assert "row_created_at" not in {column[1] for column in backup.execute("PRAGMA table_info(projects)")}
+
+
+def test_builtin_default_preset_matches_legacy_classify_on_s2_scenarios(tmp_path):
+    items = [
+        source("你已经知道了？", 1000, 1, mode=5),
+        source("「你已经知道了？」配音真好", 1500, 2),
+        source("？？？", 2000, 3),
+        source("野生字幕菌辛苦了", 2500, 4),
+        source("到底是什么意思呢", 3000, 5),
+        source("早就知道了啊", 3500, 6),
+    ]
+
+    class ScriptedLegacyModel:
+        async def generate(self, config, secret, operation, instructions, data):
+            assert operation == "classify"
+            return {"items": [
+                {"id": "d1", "category": "translation", "cue_ids": ["zh:c1"], "evidence": "sufficient"},
+                {"id": "d2", "category": "other", "evidence": "sufficient"},
+                {"id": "d3", "category": "translation", "cue_ids": ["zh:c1"], "evidence": "sufficient"},
+                {"id": "d4", "category": "other", "evidence": "sufficient", "subtitle_or_translation_topic": True},
+                {"id": "d5", "category": "other", "evidence": "insufficient"},
+                {"id": "d6", "category": "other", "evidence": "sufficient"},
+            ]}
+
+    with app_with_inputs(tmp_path, items, model=ScriptedLegacyModel()) as client:
+        headers = connect_session(client)
+        project, base = prepare(client, headers)
+        legacy_run = classify(client, project, base, headers, key="legacy").json()["id"]
+        wait_task(client, legacy_run, "succeeded")
+        preset_run = classify(
+            client, project, {**base, "preset_id": BUILTIN_TRANSLATION_PRESET_ID, "preset_version": 1},
+            headers, key="builtin",
+        ).json()["id"]
+        wait_task(client, preset_run, "succeeded")
+
+        assert results(client, project, legacy_run) == results(client, project, preset_run)
+        rev_legacy = client.get(f"{API}/projects/{project}/review", params={"run_id": legacy_run}).json()["items"]
+        rev_preset = client.get(f"{API}/projects/{project}/review", params={"run_id": preset_run}).json()["items"]
+        assert [(r["selected"], r["classification"]) for r in rev_legacy] == [
+            (r["selected"], r["classification"]) for r in rev_preset
+        ]
+        # Pure punctuation is coerced to other and selected; topic & insufficient evidence are unchecked.
+        assert [r["selected"] for r in rev_preset] == [False, True, True, False, False, True]
+
+
+def test_generic_filter_skips_legacy_punctuation_and_rejects_bad_process_responses(tmp_path):
+    items = [source("？？？", 1000, 1), source("普通弹幕", 2000, 2)]
+    responses = [
+        # Missing item d2
+        {"items": [{"id": "d1", "decision": "exclude"}]},
+        # Duplicate ID
+        {"items": [{"id": "d1", "decision": "keep"}, {"id": "d1", "decision": "keep"}]},
+        # Unknown ID
+        {"items": [{"id": "d1", "decision": "keep"}, {"id": "d99", "decision": "keep"}]},
+        # Disallowed extra field (e.g. suggested_text)
+        {"items": [{"id": "d1", "decision": "keep", "suggested_text": "改写"}, {"id": "d2", "decision": "keep"}]},
+        # Disallowed cue_ids when no subtitles were provided
+        {"items": [{"id": "d1", "decision": "keep", "cue_ids": ["zh:c1"]}, {"id": "d2", "decision": "keep"}]},
+        # Valid response: punctuation can be excluded because legacy punctuation rule is NOT applied!
+        {"items": [
+            {"id": "d1", "decision": "exclude", "reason": "纯标点测试排除"},
+            {"id": "d2", "decision": "keep"},
+        ]},
+    ]
+
+    class SequenceModel:
+        async def generate(self, config, secret, operation, instructions, data):
+            assert operation == "process"
+            return responses.pop(0)
+
+    with app_with_inputs(tmp_path, items, model=SequenceModel()) as client:
+        headers = connect_session(client)
+        project, base = prepare(client, headers)
+        preset = client.post(f"{API}/presets", headers=headers, json={
+            "format_version": 1, "name": "通用筛选", "operations": ["filter"],
+            "subtitle_policy": "none", "instructions": "按规则筛选",
+        }).json()
+
+        for idx in range(5):
+            bad_id = classify(client, project, {
+                "kind": "classify", "snapshot_id": base["snapshot_id"], "llm_config_version": 0,
+                "preset_id": preset["id"],
+            }, headers, key=f"bad-{idx}").json()["id"]
+            failed = wait_task(client, bad_id, "failed")
+            assert failed["error"]["code"] == "llm_invalid_response"
+            assert results(client, project, bad_id) == []
+            assert client.get(f"{API}/projects/{project}/review", params={"run_id": bad_id}).status_code == 409
+
+        good_id = classify(client, project, {
+            "kind": "classify", "snapshot_id": base["snapshot_id"], "llm_config_version": 0,
+            "preset_id": preset["id"],
+        }, headers, key="good").json()["id"]
+        wait_task(client, good_id, "succeeded")
+        rows = results(client, project, good_id)
+        assert [(row["decision"], row["result_kind"]) for row in rows] == [
+            ("exclude", "generic_filter"), ("keep", "generic_filter"),
+        ]

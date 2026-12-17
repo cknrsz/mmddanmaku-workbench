@@ -3,14 +3,27 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import random
 from random import uniform
+import secrets
 from typing import Literal
 from uuid import UUID, uuid4
 
+from danmaku.application.classification.presets import resolve_preset_snapshot
+from danmaku.application.classification.prompts import (
+    build_classify_instructions, build_generic_filter_instructions, subtitle_data,
+)
 from danmaku.application.classification.reuse import find_reusable_analysis
 from danmaku.application.classification.settings import require_config
+from danmaku.application.classification.subtitle_track import subtitle_track_hints
+from danmaku.application.classification.token_budget import (
+    estimate_output_local, plan_analysis_batches, resolve_model_limits, select_trial_items,
+)
+from danmaku.application.imports import save_import_chunk
 from danmaku.application.download.normalize import normalize
-from danmaku.domain.analysis import ANALYSIS_STOPPED, PROMPT_VERSION, AnalysisInput, AnalysisOutput
+from danmaku.domain.analysis import (
+    ANALYSIS_STOPPED, PROCESS_PROTOCOL_VERSION, PROMPT_VERSION, AnalysisInput, AnalysisOutput, Operation,
+)
 from danmaku.domain.inputs import SEGMENT_MS, Snapshot, SourceBatch, VideoPart, Workflow
 from danmaku.application.pagination import decode_cursor, encode_cursor, valid_creation_cursor
 from danmaku.application.ports import Repository, UnitOfWork
@@ -22,10 +35,9 @@ from danmaku.application.sending.service import FAILED_REVIEW, UNKNOWN, Sending,
 from danmaku.application.tasks.state import advance, require_task
 from danmaku.domain.sending import BilibiliAccount, BilibiliAccountRole, SendResult, SendWork
 from danmaku.domain.workbench import (
-    AnalysisCheckpoint, ClassifyCreate, DownloadCheckpoint, DownloadSource, ErrorInfo, Page, Principal, SendAccountProgress,
-    SendCheckpoint, SendCreate,
-    Task, TaskCommand, TaskProgress,
-    TaskCreate, TaskKind, TaskRecord, TaskState, TaskView, TERMINAL_STATES, WorkbenchError,
+    AnalysisCheckpoint, ClassifyCreate, DownloadCheckpoint, DownloadSource, ErrorInfo, FirstSample, Page, Principal,
+    SampleRecord, SendAccountProgress, SendCheckpoint, SendCreate, Task, TaskCommand, TaskProgress, TaskCreate,
+    TaskKind, TaskRecord, TaskState, TaskView, TERMINAL_STATES, TokenUsage, WorkbenchError,
 )
 
 MOCK_BATCHES = 10
@@ -74,6 +86,8 @@ class Tasks:
         with self.database(write=True) as repository:
             project = require_project(repository, actor, project_id)
             existing = repository.by_key(actor.id, project_id, key)
+            if not existing and (repository.import_request(project_id, key) or repository.bulk_receipt(project_id, key)):
+                raise WorkbenchError(409, "idempotency_conflict", "幂等键已用于其他请求")
             if existing:
                 if existing.inputs != command or (
                     isinstance(command, SendCreate) and not self._same_send_confirmation(repository, existing, command)
@@ -100,9 +114,9 @@ class Tasks:
                     )
                 checkpoint = AnalysisCheckpoint(
                     run_id=task_id, analysis_skipped=command.skip_analysis, analysis_reused=reused_results is not None,
-                    completed_batches=int(reused_results is not None),
+                    completed_batches=int(reused_results is not None), trial=run.trial,
                 )
-                total = snapshot.item_count
+                total = run.sample.sampled_count if run.trial and run.sample is not None else snapshot.item_count
             elif isinstance(command, SendCreate):
                 if command.replaces is not None:
                     prior = require_send_reconfirmation(repository, actor, command.replaces)
@@ -124,8 +138,8 @@ class Tasks:
                     raise WorkbenchError(422, "source_required", "请输入源视频 CID，或选择 BV 号和分 P")
                 checkpoint = DownloadCheckpoint()
                 total = MOCK_BATCHES * ITEMS_PER_BATCH if command.mode == "mock" else None
-            source_bvid = project.source_bvid or project.target_bvid
-            source_page = project.source_page or project.target_page
+            source_bvid = project.source_bvid if isinstance(command, TaskCreate) else None
+            source_page = project.source_page if isinstance(command, TaskCreate) else None
             if isinstance(command, TaskCreate) and command.source_bvid is not None and command.source_page is not None:
                 source_bvid, source_page = command.source_bvid, command.source_page
             if isinstance(command, TaskCreate) and command.mode == "bilibili":
@@ -186,8 +200,8 @@ class Tasks:
             "subtitle_version_id": repository.copy_subtitle(
                 source.project_id, project_id, source.subtitle_version_id,
             ),
-            "japanese_subtitle_version_id": repository.copy_subtitle(
-                source.project_id, project_id, source.japanese_subtitle_version_id,
+            "foreign_subtitle_version_id": repository.copy_subtitle(
+                source.project_id, project_id, source.foreign_subtitle_version_id,
             ),
             "reused_from_run_id": source.id,
         })
@@ -201,10 +215,12 @@ class Tasks:
         repository.add_run(run)
         if reused_results is not None:
             repository.copy_classifications(run, reused_results)
+        if run.trial:
+            return
         workflow = repository.workflow(project_id) or Workflow()
         repository.save_workflow(project_id, Workflow(
             snapshot_id=run.snapshot_id, chinese_subtitle_id=run.subtitle_version_id,
-            japanese_subtitle_id=run.japanese_subtitle_version_id, analysis_id=run.id,
+            foreign_subtitle_id=run.foreign_subtitle_version_id, analysis_id=run.id,
             # Compatibility for clients that still use the deprecated project override.
             reasoning_effort=(command.reasoning_effort if reused_results is None and run.config
                               and run.config.supports_reasoning_effort else workflow.reasoning_effort),
@@ -220,13 +236,22 @@ class Tasks:
         repository: Repository, actor: Principal, project_id: str, task_id: str, snapshot: Snapshot,
         command: ClassifyCreate,
     ) -> AnalysisInput:
+        preset = (
+            resolve_preset_snapshot(repository, actor.id, command.preset_id, command.preset_version)
+            if command.preset_id is not None else None
+        )
         chinese = command.subtitle_version_id
-        japanese = command.japanese_subtitle_version_id
-        if not command.skip_analysis and chinese is None and japanese is None:
-            raise WorkbenchError(422, "subtitle_required", "请至少选择一份中文或日语字幕")
-        if chinese is not None and chinese == japanese:
-            raise WorkbenchError(422, "subtitle_versions_match", "请选择不同的日语原文和中文字幕")
-        for version_id in (chinese, japanese):
+        foreign = command.foreign_subtitle_version_id
+        if not command.skip_analysis:
+            policy = preset.subtitle_policy if preset is not None else "required"
+            if policy == "none":
+                chinese = None
+                foreign = None
+            elif policy == "required" and chinese is None and foreign is None:
+                raise WorkbenchError(422, "subtitle_required", "请至少选择一份中文或外语字幕")
+        if chinese is not None and chinese == foreign:
+            raise WorkbenchError(422, "subtitle_versions_match", "请选择不同的外语原文和中文字幕")
+        for version_id in (chinese, foreign):
             if version_id is None:
                 continue
             subtitle = repository.subtitle(project_id, version_id)
@@ -236,6 +261,7 @@ class Tasks:
                 raise WorkbenchError(422, "subtitle_empty", "所选字幕需要包含对白")
         Tasks._require_analysis_slot(repository, project_id)
         config, prompt_version, strategy = None, None, "skipped"
+        output_protocol_version = None
         if not command.skip_analysis:
             assert command.llm_config_version is not None
             config = require_config(repository, actor.id, command.llm_config_version)
@@ -244,12 +270,27 @@ class Tasks:
                 if not config.supports_reasoning_effort:
                     raise WorkbenchError(422, "reasoning_effort_unsupported", "当前模型配置无法设置思考强度")
                 config = config.model_copy(update={"reasoning_effort": command.reasoning_effort})
-            prompt_version = PROMPT_VERSION
-            strategy = "bilingual" if chinese and japanese else "single_subtitle"
+            if preset is not None and preset.engine == "generic":
+                strategy = "generic_filter"
+                output_protocol_version = PROCESS_PROTOCOL_VERSION
+            else:
+                prompt_version = PROMPT_VERSION
+                strategy = "bilingual" if chinese and foreign else "single_subtitle"
+        sample_record = None
+        if command.trial:
+            items = repository.analysis_source_items(snapshot.id)
+            chosen, sample_record = select_trial_items(items, command.sample)
+            if not chosen:
+                raise WorkbenchError(422, "sample_empty", "当前抽样范围内没有可试运行的弹幕")
         return AnalysisInput(
             id=task_id, project_id=project_id, snapshot_id=snapshot.id,
-            subtitle_version_id=chinese, japanese_subtitle_version_id=japanese,
+            subtitle_version_id=chinese, foreign_subtitle_version_id=foreign,
             config=config, prompt_version=prompt_version, strategy=strategy,
+            preset=preset, run_requirements=command.run_requirements or "",
+            output_protocol_version=output_protocol_version,
+            trial=command.trial, sample=sample_record,
+            batch_mode="single" if command.skip_analysis else command.batch_mode,
+            force_single_batch=False if command.skip_analysis else command.force_single_batch,
         )
 
     def get(self, actor: Principal, task_id: str) -> Task:
@@ -262,7 +303,7 @@ class Tasks:
             task = record.task
             if not isinstance(task.checkpoint, AnalysisCheckpoint):
                 raise WorkbenchError(404, "analysis_not_found", "找不到分析任务")
-            if task.state in TERMINAL_STATES or task.checkpoint.completed_batches:
+            if task.state in TERMINAL_STATES or task.checkpoint.completed_batches >= task.checkpoint.total_batches:
                 return task
             return advance(repository, record, state="failed", error=ANALYSIS_STOPPED, next_attempt_at=None)
 
@@ -272,7 +313,7 @@ class Tasks:
             if task.state in {"running", "pausing", "cancelling"}:
                 raise WorkbenchError(409, "task_active", "请先暂停任务，或等待任务结束后再删除")
             if repository.task_in_use(task):
-                message = ("请先删除引用此快照的拉取记录或分析任务" if task.kind == "download"
+                message = ("请先删除引用此快照的拉取记录或分析任务" if task.kind in {"download", "import"}
                            else "请先删除引用此分析结果的投递任务")
                 raise WorkbenchError(409, "task_in_use", message)
             repository.delete_task(task)
@@ -419,7 +460,20 @@ class Tasks:
                     continue
                 error = INTERRUPTED
                 if record.task.kind == "classify":
-                    error = error.model_copy(update={"message": "服务中断，恢复后会重新请求完整分析"})
+                    checkpoint = record.task.checkpoint
+                    assert isinstance(checkpoint, AnalysisCheckpoint)
+                    if checkpoint.total_batches > 1:
+                        batch_num = checkpoint.completed_batches + 1
+                        if checkpoint.in_flight_batch is not None:
+                            message = (
+                                f"服务中断，第 {batch_num}/{checkpoint.total_batches} 批请求已发出但结果未保存，"
+                                "恢复后将重新请求该批并可能产生额外用量"
+                            )
+                        else:
+                            message = f"服务中断，恢复后将从第 {batch_num}/{checkpoint.total_batches} 批继续分析"
+                        error = error.model_copy(update={"message": message})
+                    else:
+                        error = error.model_copy(update={"message": "服务中断，恢复后会重新请求完整分析"})
                 advance(repository, record, state="paused", error=record.task.error if record.terminal_batch_error else error)
             for previous, delivery_id, was_pausing in legacy_receipts:
                 if delivery_id is None:
@@ -580,9 +634,46 @@ class Tasks:
             if isinstance(record.task.checkpoint, AnalysisCheckpoint):
                 checkpoint = record.task.checkpoint
                 run = repository.analysis_input(checkpoint.run_id)
-                if run.strategy in {"bilingual", "single_subtitle"} and checkpoint.completed_batches:
+                if run.batch_mode == "auto":
+                    batches = repository.analysis_batches(run.id)
+                    if not batches:
+                        planned = self._plan_run_batches(repository, run)
+                        if not planned:
+                            advance(repository, record, state="succeeded", error=None)
+                            return None
+                        repository.save_analysis_batches(run.id, planned)
+                        batches = repository.analysis_batches(run.id)
+                        checkpoint = checkpoint.model_copy(update={"total_batches": len(batches)})
+                    if checkpoint.completed_batches >= checkpoint.total_batches:
+                        advance(repository, record, state="succeeded", error=None)
+                        return None
+                    current = batches[checkpoint.completed_batches]
+                    repository.mark_analysis_batch_in_flight(run.id, checkpoint.completed_batches)
+                    prior_usage = checkpoint.token_usage
+                    current_usage = current.get("usage")
+                    batch_usage = TokenUsage(
+                        input_tokens=current_usage.input_tokens if current_usage else None,
+                        input_source=current_usage.input_source if current_usage else "local_estimate",
+                        batch_index=checkpoint.completed_batches + 1,
+                        batch_count=checkpoint.total_batches,
+                        cumulative_input_tokens=(
+                            prior_usage.cumulative_input_tokens if prior_usage else 0
+                        ),
+                        cumulative_output_tokens=(
+                            prior_usage.cumulative_output_tokens if prior_usage else 0
+                        ),
+                    )
+                    checkpoint = checkpoint.model_copy(update={
+                        "in_flight_batch": checkpoint.completed_batches,
+                        "token_usage": batch_usage,
+                    })
+                    advance(repository, record, checkpoint=checkpoint)
+                    return record
+                if run.strategy in {"bilingual", "single_subtitle", "generic_filter"} and checkpoint.completed_batches >= checkpoint.total_batches:
                     advance(repository, record, state="succeeded", error=None)
                     return None
+                return record
+            if record.task.kind == "import":
                 return record
             snapshot = repository.snapshot(record.task.project_id, task_id)
             if (snapshot is not None and snapshot.state == "complete") or (
@@ -613,6 +704,8 @@ class Tasks:
             assert record.task.checkpoint == claimed.task.checkpoint
             if failure is not None:
                 return self._settle_failure(repository, record, failure)
+            if record.task.kind == "import":
+                return save_import_chunk(repository, record)
             if isinstance(result, AnalysisOutput):
                 return self._save_analysis(repository, record, result)
             if isinstance(result, SourceBatch):
@@ -705,6 +798,65 @@ class Tasks:
         )
         return updated
 
+    @staticmethod
+    def _plan_run_batches(repository: Repository, run: AnalysisInput) -> list[dict]:
+        assert run.config is not None
+        items = repository.analysis_source_items(run.snapshot_id)
+        if run.trial and run.sample is not None:
+            allowed = set(run.sample.item_ids)
+            items = [item for item in items if item.source_key in allowed]
+        if not items:
+            return []
+        generic_filter = run.strategy == "generic_filter"
+        allow_subtitles = not generic_filter or (run.preset is not None and run.preset.subtitle_policy != "none")
+        foreign = (
+            subtitle_data(repository.cues(run.foreign_subtitle_version_id), "ja")
+            if allow_subtitles and run.foreign_subtitle_version_id else []
+        )
+        chinese = []
+        if allow_subtitles and run.subtitle_version_id:
+            chinese_version = repository.subtitle(run.project_id, run.subtitle_version_id)
+            assert chinese_version is not None
+            chinese = subtitle_data(
+                repository.cues(run.subtitle_version_id), "zh", deduplicate=chinese_version.format in ("ass", "txt"),
+            )
+        has_subtitles = bool(foreign or chinese)
+        if generic_filter:
+            assert run.preset is not None
+            operation: Operation = "process"
+            instructions = build_generic_filter_instructions(run.preset, run.run_requirements, has_subtitles)
+            extra_len = len(run.preset.instructions) + len(run.run_requirements)
+            track_hints: dict[str, str] = {}
+        else:
+            operation = "classify"
+            assert run.prompt_version is not None
+            instructions = build_classify_instructions(run.prompt_version, run.config, run.run_requirements)
+            extra_len = len(run.config.extra_requirements) + len(run.run_requirements)
+            track_hints = subtitle_track_hints(chinese, items) if run.prompt_version == "6" else {}
+
+        limits = resolve_model_limits(run.config)
+        output_est = estimate_output_local(
+            run.config, operation, len(items), has_subtitles=has_subtitles, extra_requirements_len=extra_len,
+        )
+        planned = plan_analysis_batches(
+            items, foreign, chinese, track_hints, instructions, limits, output_est, generic_filter=generic_filter,
+        )
+        return [
+            {
+                "batch_index": batch.batch_index,
+                "status": "pending",
+                "item_keys": batch.item_keys,
+                "subtitle_start_ms": batch.subtitle_start_ms,
+                "subtitle_end_ms": batch.subtitle_end_ms,
+                "track_hints": batch.track_hints,
+                "usage": {
+                    "input_tokens": batch.estimated_input_tokens,
+                    "input_source": "local_estimate",
+                },
+            }
+            for batch in planned
+        ]
+
     def _save_analysis(
         self, repository: Repository, record: TaskRecord, result: AnalysisOutput,
     ) -> Task:
@@ -713,11 +865,34 @@ class Tasks:
         assert isinstance(checkpoint, AnalysisCheckpoint)
         run = repository.analysis_input(checkpoint.run_id)
         record.attempts = 0
-        state: TaskState = "paused" if task.state == "pausing" else "succeeded"
         repository.save_classifications(run, result.classifications)
+        if run.batch_mode == "auto":
+            batch_index = result.batch_index if result.batch_index is not None else checkpoint.completed_batches
+            repository.complete_analysis_batch(run.id, batch_index, result.usage)
+            completed = batch_index + 1
+            done = task.progress.done + len(result.classifications)
+            if completed >= checkpoint.total_batches:
+                state: TaskState = "succeeded"
+            elif task.state == "pausing":
+                state = "paused"
+            else:
+                state = "running"
+            return advance(
+                repository, record, state=state, error=None,
+                checkpoint=checkpoint.model_copy(update={
+                    "completed_batches": completed,
+                    "in_flight_batch": None,
+                    "token_usage": result.usage or checkpoint.token_usage,
+                }),
+                progress=task.progress.model_copy(update={"done": done}),
+            )
+        state = "paused" if task.state == "pausing" else "succeeded"
         return advance(
             repository, record, state=state, error=None,
-            checkpoint=AnalysisCheckpoint(run_id=run.id, completed_batches=1),
+            checkpoint=AnalysisCheckpoint(
+                run_id=run.id, completed_batches=1, trial=run.trial,
+                token_usage=result.usage,
+            ),
             progress=task.progress.model_copy(update={"done": len(result.classifications)}),
         )
 
@@ -725,6 +900,11 @@ class Tasks:
         if failure.info.code in CREDENTIAL_BLOCKS:
             return advance(repository, record, state="paused", error=failure.info)
         if record.task.kind == "classify":
+            checkpoint = record.task.checkpoint
+            assert isinstance(checkpoint, AnalysisCheckpoint)
+            if checkpoint.total_batches > 1:
+                error = failure.info.model_copy(update={"retryable": True})
+                return advance(repository, record, state="paused", error=error, next_attempt_at=None)
             error = failure.info.model_copy(update={"retryable": False})
             return advance(repository, record, state="failed", error=error, next_attempt_at=None)
         record.attempts += 1

@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -17,13 +17,8 @@ export function recordToolFailure(stage) {
   const options = { windowsHide: true, stdio: ["ignore", "ignore", "inherit"] };
   const unavailable = () => console.error("Danmaku diagnostics unavailable. Check the development environment.");
   try {
-    if (stage === "vite_configuration" || stage === "vite_build") {
-      const result = spawnSync(interpreter, [script, stage], { ...options, timeout: 3000 });
-      if (result.error || result.status !== 0) unavailable();
-    } else {
-      const recorder = spawn(interpreter, [script, stage], options);
-      recorder.on("error", unavailable);
-    }
+    const result = spawnSync(interpreter, [script, stage], { ...options, timeout: 3000 });
+    if (result.error || result.status !== 0) unavailable();
   } catch {
     unavailable();
   }

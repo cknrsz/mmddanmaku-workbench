@@ -1,4 +1,4 @@
-import { ApiError, getTask, Task, terminal } from "./workbench";
+import { ApiError, getTask, Task, terminal, TokenUsage } from "./workbench";
 import { report } from "./diagnostics";
 
 export type Connection = "connecting" | "live" | "polling" | "finished";
@@ -23,6 +23,7 @@ export type AnalysisConsoleUpdate = {
 
 type WatchOptions = {
   onConsole?: (update: AnalysisConsoleUpdate) => void;
+  onUsage?: (usage: TokenUsage) => void;
   onMissing?: (taskId: string) => void;
 };
 
@@ -31,7 +32,7 @@ export function watchTask(
   onTask: (task: Task, reset?: true) => void,
   onConnection: (connection: Connection) => void,
   onUnauthorized: () => void,
-  { onConsole, onMissing }: WatchOptions = {},
+  { onConsole, onUsage, onMissing }: WatchOptions = {},
 ): () => void {
   let ended = terminal(initial);
   if (ended && !onConsole) {
@@ -137,6 +138,17 @@ export function watchTask(
         startPolling();
       }
     });
+    if (onUsage) {
+      source.addEventListener("analysis.usage", (event) => {
+        if (abort.signal.aborted) return;
+        try {
+          onUsage(JSON.parse((event as MessageEvent<string>).data));
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          report("decode", "task_events", error);
+        }
+      });
+    }
     source.addEventListener("analysis.console.end", () => {
       if (!abort.signal.aborted) finish();
     });

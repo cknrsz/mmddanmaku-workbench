@@ -22,7 +22,7 @@ echo Installing application dependencies from PyPI...
 ".venv\Scripts\python.exe" -m pip install --index-url https://pypi.org/simple "./backend[bilibili]"
 if errorlevel 1 goto mirror
 :installed
-echo Installation complete. Run launch-windows.cmd to start.
+echo Installation complete. Run launch-windows.exe to start.
 pause
 exit /b 0
 :mirror

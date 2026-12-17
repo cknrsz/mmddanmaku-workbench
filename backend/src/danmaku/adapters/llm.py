@@ -7,9 +7,12 @@ from collections.abc import AsyncIterator
 import httpx
 from pydantic import SecretStr
 
-from danmaku.application.classification.model import ModelFailure, PublishText
+from danmaku.application.classification.model import (
+    ModelFailure, PublishSummary, PublishText, PublishUsage, TokenCountResult, estimate_tokens_local,
+)
 from danmaku.diagnostics import protect, redact, upstream
 from danmaku.domain.analysis import ANALYSIS_TIMEOUT_SECONDS, ModelConfig, Operation
+from danmaku.domain.workbench import TokenUsage
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_ERROR_BYTES = 32 * 1024
@@ -93,7 +96,34 @@ def _response_json(body: bytes) -> object:
         raise ModelFailure("llm_invalid_response") from None
 
 
-def _decode(status: int, body: bytes, sensitive: set[str], publish: PublishText | None) -> object:
+def _extract_chat_usage(envelope: object) -> TokenUsage | None:
+    if not isinstance(envelope, dict):
+        return None
+    usage = envelope.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    total = usage.get("total_tokens")
+    details = usage.get("completion_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if not any(type(value) is int for value in (prompt, completion, total)):
+        return None
+    return TokenUsage(
+        input_tokens=prompt if type(prompt) is int else None,
+        output_tokens=completion if type(completion) is int else None,
+        reasoning_tokens=reasoning if type(reasoning) is int else None,
+        context_tokens=total if type(total) is int else (
+            (prompt + completion) if type(prompt) is int and type(completion) is int else None
+        ),
+        estimated=False,
+    )
+
+
+def _decode(
+    status: int, body: bytes, sensitive: set[str], publish: PublishText | None,
+    publish_usage: PublishUsage | None = None,
+) -> object:
     successful = 200 <= status < 300
     if successful:
         envelope = _response_json(body)
@@ -122,6 +152,8 @@ def _decode(status: int, body: bytes, sensitive: set[str], publish: PublishText 
             detail = _provider_error_detail(error, sensitive)
         raise ModelFailure(code, http_status=status, detail=detail)
     try:
+        if publish_usage is not None and (usage := _extract_chat_usage(envelope)) is not None:
+            publish_usage(usage)
         choice = envelope["choices"][0]
         message = choice.get("message")
         if publish is not None and isinstance(message, dict):
@@ -172,10 +204,17 @@ async def _stream_events(response: httpx.Response) -> AsyncIterator[bytes]:
             raise ModelFailure("llm_context_limit")
 
 
-async def _decode_stream(response: httpx.Response, publish: PublishText, sensitive: set[str]) -> object:
+async def _decode_stream(
+    response: httpx.Response, publish: PublishText, sensitive: set[str],
+    publish_usage: PublishUsage | None = None,
+) -> object:
     output: list[str] = []
     size = 0
     finished = False
+    est_output = 0
+    est_reasoning = 0
+    last_emitted_est = 0
+    saw_exact_usage = False
     try:
         async for event in _stream_events(response):
             if event == b"[DONE]":
@@ -187,6 +226,9 @@ async def _decode_stream(response: httpx.Response, publish: PublishText, sensiti
             if isinstance(error, dict):
                 detail = _provider_error_detail(error, sensitive) if len(event) <= MAX_ERROR_BYTES else None
                 raise ModelFailure("llm_invalid_response", detail=detail)
+            if publish_usage is not None and (usage := _extract_chat_usage(frame)) is not None:
+                saw_exact_usage = True
+                publish_usage(usage)
             choices = frame["choices"]
             if choices == []:
                 continue
@@ -206,6 +248,18 @@ async def _decode_stream(response: httpx.Response, publish: PublishText, sensiti
                 publish(section, text)
                 if section == "output":
                     output.append(text)
+                    est_output += estimate_tokens_local(text)
+                else:
+                    est_reasoning += estimate_tokens_local(text)
+                if publish_usage is not None and not saw_exact_usage:
+                    total_est = est_output + est_reasoning
+                    if total_est - last_emitted_est >= 8:
+                        last_emitted_est = total_est
+                        publish_usage(TokenUsage(
+                            output_tokens=total_est,
+                            reasoning_tokens=est_reasoning or None,
+                            estimated=True,
+                        ))
             if any(delta.get(field) for field in ("tool_calls", "function_call", "refusal")):
                 break
             reason = choice.get("finish_reason")
@@ -227,16 +281,24 @@ class ChatCompletions:
         self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
         instructions: str, data: dict,
     ) -> object:
-        return await self._generate(config, secret, instructions, data, None)
+        return await self._generate(config, secret, instructions, data, None, None)
 
     async def generate_stream(
         self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
         instructions: str, data: dict, publish: PublishText,
     ) -> object:
-        return await self._generate(config, secret, instructions, data, publish)
+        return await self._generate(config, secret, instructions, data, publish, None)
+
+    async def generate_tracked(
+        self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
+        instructions: str, data: dict, publish: PublishText, publish_summary: PublishSummary,
+        publish_usage: PublishUsage,
+    ) -> object:
+        return await self._generate(config, secret, instructions, data, publish, publish_usage)
 
     async def _generate(
-        self, config: ModelConfig, secret: SecretStr | None, instructions: str, data: dict, publish: PublishText | None,
+        self, config: ModelConfig, secret: SecretStr | None, instructions: str, data: dict,
+        publish: PublishText | None, publish_usage: PublishUsage | None,
     ) -> object:
         assert config.base_url is not None and secret is not None
         api_key = secret.get_secret_value()
@@ -256,6 +318,7 @@ class ChatCompletions:
                 body["reasoning_effort"] = config.reasoning_effort
             if publish is not None:
                 body["stream"] = True
+                body["stream_options"] = {"include_usage": True}
         status = None
         try:
             async with self.client.stream(
@@ -270,7 +333,7 @@ class ChatCompletions:
                 if (successful and publish is not None and
                         response.headers.get("content-type", "").split(";", 1)[0].strip() == "text/event-stream"):
                     try:
-                        return await _decode_stream(response, publish, sensitive)
+                        return await _decode_stream(response, publish, sensitive, publish_usage)
                     except ModelFailure as exc:
                         exc.http_status = status
                         exc.detail = f"SSE 流内错误\n{exc.detail}" if exc.detail else "SSE 流内错误"
@@ -291,7 +354,7 @@ class ChatCompletions:
                         raise
                     upstream("openai_compatible", "chat_body_read", response, error=exc, secrets=sensitive)
                 try:
-                    return _decode(status, bytes(response_body), sensitive, publish)
+                    return _decode(status, bytes(response_body), sensitive, publish, publish_usage)
                 except ModelFailure as exc:
                     exc.http_status = status
                     upstream("openai_compatible", "chat_completions", response, error=exc,
@@ -328,8 +391,20 @@ class SyntheticModel:
         self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
         instructions: str, data: dict,
     ) -> object:
-        cues = data["chinese_subtitles"] or data["japanese_subtitles"]
+        cues = data.get("chinese_subtitles") or data.get("japanese_subtitles") or []
+        if operation == "process":
+            return {"items": [self._process(item, cues) for item in data["items"]]}
         return {"items": [self._classify(item, cues) for item in data["items"]]}
+
+    async def count_input_tokens(
+        self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
+        instructions: str, data: dict,
+    ) -> TokenCountResult | None:
+        serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        return TokenCountResult(
+            tokens=estimate_tokens_local(instructions) + estimate_tokens_local(serialized),
+            source="local_estimate",
+        )
 
     async def generate_stream(
         self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
@@ -338,6 +413,37 @@ class SyntheticModel:
         result = await self.generate(config, secret, operation, instructions, data)
         publish("output", json.dumps(result, ensure_ascii=False, indent=2))
         return result
+
+    async def generate_tracked(
+        self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
+        instructions: str, data: dict, publish: PublishText, publish_summary: PublishSummary,
+        publish_usage: PublishUsage,
+    ) -> object:
+        result = await self.generate_stream(config, secret, operation, instructions, data, publish)
+        serialized_in = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        serialized_out = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        inp = estimate_tokens_local(instructions) + estimate_tokens_local(serialized_in)
+        out = estimate_tokens_local(serialized_out)
+        publish_usage(TokenUsage(
+            input_tokens=inp, output_tokens=out, reasoning_tokens=0, context_tokens=inp + out,
+            estimated=False, input_source="local_estimate",
+        ))
+        return result
+
+    @staticmethod
+    def _process(item: dict, cues: list[dict]) -> dict:
+        text = item["text"]
+        if any(keyword in text for keyword in ("广告", "加群", "代充", "引流", "扫码")):
+            return {"id": item["id"], "decision": "exclude", "reason": "合成规则识别为广告或引流"}
+        if any(keyword in text for keyword in ("不确定", "疑似")):
+            nearby = [cue for cue in cues if cue["start_ms"] - 3000 <= item["time_ms"] <= cue["end_ms"] + 3000]
+            result: dict = {
+                "id": item["id"], "decision": "review", "reason": "合成规则无法确定，建议人工核对",
+            }
+            if nearby:
+                result["cue_ids"] = [nearby[0]["id"]]
+            return result
+        return {"id": item["id"], "decision": "keep"}
 
     @staticmethod
     def _classify(item: dict, cues: list[dict]) -> dict:

@@ -1,7 +1,10 @@
 from fastapi import APIRouter, Request, Response
 
 from danmaku.api.workbench import Cursor, Limit, ReadSession, WriteSession
-from danmaku.domain.analysis import AnalysisRun, Classification, ModelConfigInput, ModelKeyInput, ModelSettings, ReusableAnalysis
+from danmaku.domain.analysis import (
+    AnalysisPreflightRequest, AnalysisPreflightResponse, AnalysisRun, Classification, ModelConfigInput, ModelKeyInput,
+    ModelSettings, ReusableAnalysis, TrialRunResult,
+)
 from danmaku.domain.google_ai import GoogleCatalog
 from danmaku.domain.workbench import ErrorResponse, Page, ResourceId, Task
 
@@ -35,6 +38,13 @@ async def google_models(
     return await request.app.state.llm_settings.google_catalog(session.principal.id, command.api_key)
 
 
+@router.post("/projects/{project_id}/analysis/preflight")
+async def preflight_analysis(
+    request: Request, session: WriteSession, project_id: ResourceId, command: AnalysisPreflightRequest,
+) -> AnalysisPreflightResponse:
+    return await request.app.state.analysis.preflight(session.principal, project_id, command)
+
+
 @router.get("/projects/{project_id}/runs")
 def list_runs(
     request: Request, session: ReadSession, project_id: ResourceId, cursor: Cursor = None, limit: Limit = 100,
@@ -57,6 +67,13 @@ def classifications(
     cursor: Cursor = None, limit: Limit = 100,
 ) -> Page[Classification]:
     return request.app.state.analysis.results(session.principal, project_id, run_id, cursor, limit)
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/trial-items")
+def trial_items(
+    request: Request, session: ReadSession, project_id: ResourceId, run_id: ResourceId,
+) -> TrialRunResult:
+    return request.app.state.analysis.trial_items(session.principal, project_id, run_id)
 
 
 @router.get("/projects/{project_id}/runs/{run_id}")

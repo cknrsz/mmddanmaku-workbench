@@ -19,6 +19,24 @@ class WorkflowRow(Base):
     data: Mapped[dict] = mapped_column(JSON)
 
 
+class ImportRequestRow(Base):
+    __tablename__ = "import_requests"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    key: Mapped[str] = mapped_column(primary_key=True)
+    digest: Mapped[str]
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    reused: Mapped[bool]
+
+
+class ImportChunkRow(Base):
+    __tablename__ = "import_chunks"
+
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), primary_key=True)
+    start: Mapped[int] = mapped_column(primary_key=True)
+    items: Mapped[list] = mapped_column(JSON)
+
+
 class SnapshotRow(Base):
     __tablename__ = "source_snapshots"
 

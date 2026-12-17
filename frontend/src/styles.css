@@ -7,6 +7,12 @@
 }
 
 :root {
+  /*
+   * Keep text readable on 1080p while still allowing larger type on wider
+   * displays. The base and bounds follow the browser's font preference, and
+   * the moderate viewport term keeps browser zoom effective.
+   */
+  font-size: clamp(1em, calc(10px + 0.3125vw), 1.25em);
   --night-canvas: #101826;
   transition: --night-mode 320ms ease-in-out;
 }
@@ -211,7 +217,7 @@
   z-index: -1;
   border-radius: inherit;
   background-image: url("./assets/delivery-dizzy-pattern.png");
-  background-size: 232px 110px;
+  background-size: 14.5rem 6.875rem;
   filter: brightness(calc(100% + var(--night-mode) * 0.8));
   opacity: var(--delivery-dizzy-opacity);
   pointer-events: none;
@@ -261,8 +267,8 @@
 
 @keyframes delivery-dizzy-enter {
   0%, 22% { opacity: var(--delivery-dizzy-start-opacity, 0); }
-  38% { opacity: var(--delivery-dizzy-opacity); background-position: -4px 2px; }
-  62% { background-position: 2px -1px; }
+  38% { opacity: var(--delivery-dizzy-opacity); background-position: -0.25rem 0.125rem; }
+  62% { background-position: 0.125rem -0.0625rem; }
   100% { opacity: var(--delivery-dizzy-opacity); background-position: 0 0; }
 }
 
@@ -302,11 +308,14 @@
   .field input:not([type="file"]), .field select, .field textarea {
     @apply w-full rounded-md border border-line-strong px-2.5 py-2;
   }
-  .primary, .secondary {
+  .primary, .secondary, .danger {
     @apply rounded-md px-3 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50;
   }
   .primary {
     @apply bg-action text-white hover:bg-action-hover;
+  }
+  .danger {
+    @apply bg-red-600 text-white hover:bg-red-700;
   }
   .secondary {
     @apply border border-line-strong bg-panel hover:bg-panel-muted;
@@ -344,13 +353,13 @@
     @apply border-line bg-panel text-ink-body;
   }
   .analysis-terminal {
-    @apply min-w-0 overflow-hidden rounded-lg border border-line bg-panel;
+    @apply flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-canvas;
   }
   .analysis-terminal-bar {
-    @apply flex items-center justify-between gap-3 border-b border-line bg-canvas px-4 py-2.5;
+    @apply flex min-h-9 shrink-0 items-center justify-end gap-3 border-b border-line bg-panel-muted px-4 py-1.5;
   }
   .analysis-terminal-content {
-    @apply h-[clamp(15rem,42vh,27rem)] space-y-5 overflow-auto overscroll-contain p-4
+    @apply h-full min-h-0 space-y-5 overflow-y-auto overscroll-contain p-4
       focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-accent-focus;
   }
   .analysis-terminal-label {
@@ -393,3 +402,39 @@
 .input-type-options > span, .input-type-options button { display: block; width: 100%; }
 .input-type-options button { padding: 0.4rem 0.75rem; text-align: left; }
 .input-type-options button:hover, .input-type-options button:focus-visible { background: var(--color-accent-tint); }
+
+@layer components {
+  .review-search {
+    @apply flex min-w-0 items-center rounded-md border border-line-strong bg-panel
+      focus-within:border-accent-focus focus-within:outline-1 focus-within:outline-accent-focus;
+  }
+  .review-search input {
+    @apply min-w-0 flex-1 border-0 bg-transparent px-2.5 py-2 text-sm text-ink outline-none disabled:cursor-not-allowed;
+  }
+  .review-search button {
+    @apply shrink-0 rounded px-2.5 py-2 text-sm font-medium text-ink-muted hover:bg-panel-muted hover:text-ink
+      focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent-focus
+      disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .review-filter-popover {
+    width: min(32rem, calc(100vw - 1rem));
+  }
+  .review-details-pane {
+    width: clamp(15rem, 18vw, 17.5rem);
+  }
+}
+@media (max-width: 1023px) {
+  .review-details-pane { width: clamp(10rem, 38%, 15rem); }
+}
+
+/* Narrow or very short windows: keep the snapshot table usable and let the workspace scroll. */
+@media (max-width: 767px), (max-height: 740px) {
+  .snapshot-layout-panel {
+    height: auto;
+    min-height: 100%;
+  }
+  .snapshot-table-area {
+    flex: 1 0 clamp(10rem, 20dvh, 24rem);
+    min-height: clamp(10rem, 20dvh, 24rem);
+  }
+}

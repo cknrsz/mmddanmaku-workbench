@@ -89,10 +89,10 @@ def make_run(client, headers, *, project=None, suffix="first"):
                              headers=headers | {"Idempotency-Key": f"download-{suffix}"})
     snapshot = wait_task(client, downloaded.json()["id"], "succeeded")
     chinese = upload_subtitle(client, project, headers, [(0, 3, "合成对白")], "chinese.srt")
-    japanese = upload_subtitle(client, project, headers, [(0, 3, "テスト用の台詞")], "japanese.srt")
+    foreign = upload_subtitle(client, project, headers, [(0, 3, "テスト用の台詞")], "foreign.srt")
     run = classify(client, project, {
         "kind": "classify", "snapshot_id": snapshot["id"], "llm_config_version": 0,
-        "subtitle_version_id": chinese, "japanese_subtitle_version_id": japanese,
+        "subtitle_version_id": chinese, "foreign_subtitle_version_id": foreign,
     }, headers, key=f"analysis-{suffix}")
     assert run.status_code == 202
     return project, wait_task(client, run.json()["id"], "succeeded")["id"]
@@ -118,16 +118,14 @@ def enable_dual(client, headers):
 def choose(client, headers, project, run, choices):
     endpoint = f"{API}/projects/{project}/review"
     review = get_review(client, endpoint, run)
-    revision = review["revision"]
     ordinary = [item for item in review["items"] if item["checkbox_type"] == 0]
     updates = [(ordinary[index]["item_id"], selected) for index, selected in choices]
     updates.extend((item["item_id"], False) for item in review["items"]
                    if item["checkbox_type"] == 4 and item["selected"])
     for item_id, selected in updates:
-        response = patch_review(client, endpoint, run, revision, [item_id], selected, headers)
+        response = patch_review(client, endpoint, run, 0, [item_id], selected, headers)
         assert response.status_code == 200, response.text
-        revision = response.json()["revision"]
-    return revision
+    return 0
 
 
 @pytest.fixture
@@ -232,6 +230,45 @@ def test_offline_send_head_waits_for_reconnection(tmp_path, transport, monkeypat
         assert post_count == 3 and len(calls) == 3 - int(request_started)
 
 
+def test_import_and_video_merge_keep_delivery_identity(tmp_path, transport):
+    from test_imports import material
+    from test_inputs import skipped_run
+
+    gateway, calls = transport
+    with open_client(tmp_path, live_source=FakeSource([]), bilibili_transport=gateway,
+                     credential_store=MemoryCredentialStore()) as client:
+        headers = connect_session(client)
+        no_send_delay(client, headers)
+        project = client.post(API + "/projects?source=bilibili", json=PROJECT, headers=headers).json()["id"]
+        path = f"{API}/projects/{project}"
+        sid = material(client, path, headers, b"00:02 local", key="import")["task"]["id"]
+        wait_task(client, sid, "succeeded")
+        run = skipped_run(client, path, headers, sid, "local")
+        assert account_settings(client, headers).status_code == 200
+        first = client.get(path + "/send-preview", params={"run_id": run}).json()
+        assert first["selected_count"] == 1 and not first["has_notice"] and not first["unstable_count"]
+        batch = submit(client, headers, project, run, 0, **CONFIRM)
+        wait_task(client, batch.json()["id"], "succeeded")
+        download = client.post(path + "/tasks", headers=headers | {"Idempotency-Key": "video"},
+                               json={"kind": "download", "mode": "bilibili"}).json()["id"]
+        wait_task(client, download, "succeeded")
+        merged = client.post(path + "/snapshots/merge", headers=headers,
+                             json={"selection": "selected", "snapshot_ids": [sid, download]}).json()
+        run = skipped_run(client, path, headers, merged["id"], "mixed")
+        preview = client.get(path + "/send-preview", params={"run_id": run}).json()
+        assert preview["duplicate_count"] == 1 and preview["has_notice"] and preview["selected_count"] == 2
+        batch = submit(client, headers, project, run, 0, key="second", **CONFIRM)
+        wait_task(client, batch.json()["id"], "succeeded")
+        assert [c["msg"] for c in calls] == [["local"], [NOTICE]]
+        copied = client.post(path + "/snapshots/from-review", headers=headers | {"Idempotency-Key": "derived"},
+                             json={"run_id": run}).json()["id"]
+        wait_task(client, copied, "succeeded")
+        derived = skipped_run(client, path, headers, copied, "derived-run")
+        again = client.get(path + "/send-preview", params={"run_id": derived}).json()
+        assert again["duplicate_count"] == again["selected_count"] == 2 and again["has_notice"]
+        assert len(calls) == 2
+
+
 def test_repost_notice_review_and_live_delivery(tmp_path, transport):
     gateway, calls = transport
     client = open_client(tmp_path, live_source=FakeSource([]), bilibili_transport=gateway,
@@ -248,12 +285,12 @@ def test_repost_notice_review_and_live_delivery(tmp_path, transport):
         assert (notice["text"], notice["time_ms"], notice["mode"], notice["checkbox_type"]) == (NOTICE, 500, 5, 4)
         assert notice["selected"] and notice["classification"] is None
 
-        deselected = patch_review(client, review, run, page["revision"], [notice["item_id"]], False, headers)
+        deselected = patch_review(client, review, run, 0, [notice["item_id"]], False, headers)
         assert deselected.status_code == 200 and deselected.json()["selected_count"] == 0
         page = get_review(client, review, run, selected=False)
         assert page["items"][0]["selection_source"] == "manual"
-        selected = patch_review(client, review, run, page["revision"], [notice["item_id"]], True, headers)
-        revision = selected.json()["revision"]
+        selected = patch_review(client, review, run, 0, [notice["item_id"]], True, headers)
+        revision = 0
         preview = client.get(f"{path}/send-preview", params={"run_id": run, "mode": "live"}).json()
         assert preview["selected_count"] == 1 and preview["unstable_count"] == 0
         assert preview["items"][0]["checkbox_type"] == 4
@@ -332,7 +369,7 @@ def test_project_freezes_repost_notice_for_download_merge_and_delivery(tmp_path,
         assert [item["text"] for item in preview.json()["items"] if item["checkbox_type"] == 4] == (
             [custom] if enabled else []
         )
-        batch = submit(client, headers, project, merged_run, page["revision"], **CONFIRM)
+        batch = submit(client, headers, project, merged_run, 0, **CONFIRM)
         assert batch.status_code == 202, batch.text
         wait_task(client, batch.json()["id"], "succeeded")
         calls = transport[1]
@@ -522,6 +559,17 @@ def test_live_advanced_danmaku_preserves_payload_and_confirms_receipt(tmp_path, 
         preview = client.get(f"{API}/projects/{project}/send-preview", params={"run_id": run}).json()
         assert preview["unsupported_count"] == 0
         assert preview["items"][0]["text"] == payload
+        path = f"{API}/projects/{project}"
+        command = dict(run_id=run)
+        output = client.post(path + "/exports/preview", headers=headers, json=command).json()
+        assert "模式 7" in output["issues"][0]["reason"]
+        data = client.post(path + "/exports", headers=headers | {"Preview-Token": output["token"]}, json=command).json()
+        assert len(data["items"]) == 1 and data["items"][0]["mode"] == 7 and data["items"][0]["text"] == payload
+        compatible = client.post(path + "/exports/preview", headers=headers, json=command | dict(compatible_only=True)).json()
+        assert compatible["excluded"] == 1 and compatible["blocked"]
+        edit = client.post(path + "/review/bulk-text/preview", headers=headers,
+                           json=command | dict(filters={}, action="replace", find="合成")).json()
+        assert edit["changed"] == 0
 
         response = submit(client, headers, project, run, revision, **CONFIRM)
         assert response.status_code == 202
@@ -548,7 +596,7 @@ def test_explicit_live_confirmation_effects_and_cross_snapshot_deduplication(tmp
         capabilities = client.get(f"{API}/send-capabilities").json()
         assert set(capabilities) == {"live"}
         assert capabilities["live"]["modes"] == [1, 4, 5, 7]
-        assert capabilities["live"]["font_sizes"] == [18, 25, 36] and not capabilities["live"]["platform_verified"]
+        assert capabilities["live"]["font_sizes"] == [18, 25] and not capabilities["live"]["platform_verified"]
         preview = client.get(f"{API}/projects/{project}/send-preview", params={"run_id": run, "mode": "live"}).json()
         assert preview["live_target"] and preview["unsupported_count"] == preview["unstable_count"] == 1
         assert preview["items"][0]["font_size"] == 25 and not preview["items"][0]["effect_differences"]
@@ -652,8 +700,8 @@ def test_level_preview_confirmation_and_skipped_ledger(tmp_path, transport, prim
         review = f"{API}/projects/{project}/review"
         page = get_review(client, review, run)
         ordinary = next(item for item in page["items"] if item["checkbox_type"] == 0)
-        selected = patch_review(client, review, run, page["revision"], [ordinary["item_id"]], True, headers)
-        revision = selected.json()["revision"]
+        selected = patch_review(client, review, run, 0, [ordinary["item_id"]], True, headers)
+        revision = 0
         params = {"run_id": run, "limit": 1}
         url = f"{API}/projects/{project}/send-preview"
         preview = client.get(url, params=params).json()
@@ -1452,9 +1500,9 @@ def test_mock_snapshot_can_test_a_resolved_bilibili_target(tmp_path, transport):
         wait_task(client, task["id"], "succeeded")
         # The completed synthetic snapshot supplies the sample, while the target stays the resolved Bilibili part.
         chinese = upload_subtitle(client, project, headers, [(0, 3, "合成对白")], "chinese.srt")
-        japanese = upload_subtitle(client, project, headers, [(0, 3, "テスト用の台詞")], "japanese.srt")
+        foreign = upload_subtitle(client, project, headers, [(0, 3, "テスト用の台詞")], "foreign.srt")
         run = classify(client, project, {"kind": "classify", "snapshot_id": task["id"],
-                                        "subtitle_version_id": chinese, "japanese_subtitle_version_id": japanese,
+                                        "subtitle_version_id": chinese, "foreign_subtitle_version_id": foreign,
                                         "llm_config_version": 0}, headers).json()
         wait_task(client, run["id"], "succeeded")
         revision = choose(client, headers, project, run["id"], [(0, True)])

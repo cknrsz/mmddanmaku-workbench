@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#3730A3" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg-grad)" />
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1.5" />
+          <!-- 上行半透明弹幕条 -->
+          <rect x="12" y="15" width="23" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.55" />
+          <!-- 右上角 AI 四角星 -->
+          <path d="M48 10.5 C48.4 14.3 50.2 16.1 54 16.5 C50.2 16.9 48.4 18.7 48 22.5 C47.6 18.7 45.8 16.9 42 16.5 C45.8 16.1 47.6 14.3 48 10.5 Z" fill="#FFFFFF" />
+          <!-- 中行纯白主弹幕 + 迁移箭头 -->
+          <path d="M12 32 H48.5" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" />
+          <path d="M42.5 24.5 L50.5 32 L42.5 39.5" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" />
+          <!-- 下行半透明弹幕条 -->
+          <rect x="19" y="43" width="25" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.55" />
+        
+</svg>

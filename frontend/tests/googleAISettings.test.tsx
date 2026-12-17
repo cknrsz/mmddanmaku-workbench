@@ -28,7 +28,6 @@ const saved: SettingsView = {
     configured: true, google_key_configured: true, can_set_reasoning_effort: false,
     model: gemma.id, google_thinking: "default", thinking_enabled: true, reasoning_effort: "high", extra_requirements: "",
   },
-  review: { uncheck_small_by_default: true },
   sending: {
     item_min_seconds: 5, item_max_seconds: 7, rate_limit_seconds: 180, dual_account_enabled: false,
     repost_notice_enabled: false, repost_notice_text: "合成声明",
@@ -42,19 +41,22 @@ function render(model: GoogleModel, effort = model.default_effort) {
     edit={() => undefined} onUnauthorized={() => undefined} keyFields={null} />);
 }
 
-it("displays only the model's available thinking choices", () => {
+it("displays only the model's available thinking choices and explains required thinking", () => {
   const gemmaMarkup = render(gemma);
   expect(gemmaMarkup).toMatch(/默认.*关闭.*开启/);
   expect(gemmaMarkup).not.toContain('type="checkbox"');
+  expect(gemmaMarkup).not.toContain("此模型要求思考");
 
   const neonMarkup = render(neon);
   expect(neonMarkup).toMatch(/<input type="checkbox" disabled="" checked=""/);
   expect(neonMarkup).toContain('value="xhigh">最高');
   expect(neonMarkup).not.toContain('value="minimal"');
+  expect(neonMarkup).toContain('<span class="text-warning">此模型要求思考</span>');
 
   const liteMarkup = render(lite);
   expect(liteMarkup).toContain('<input type="checkbox"/>');
   expect(liteMarkup).toContain('思考强度<select disabled="">');
+  expect(liteMarkup).not.toContain("此模型要求思考");
   expect(render(lite, "auto")).toContain('value="auto" selected="">自动');
   expect(render(alias)).toContain("使用 Google 默认设置");
   expect(render(alias)).not.toContain('type="checkbox"');
@@ -74,6 +76,6 @@ it("keeps valid choices on refresh and requires a newly available selection befo
   draft.llm.google = { model: gemma.id, effort: "off", models: [gemma] };
   expect(reviewSettingsDraft(saved, draft).update.llm).toEqual({
     provider: "google_ai_studio", base_url: null, model: gemma.id, google_thinking: "off",
-    extra_requirements: "", api_key: "replacement-key",
+    api_key: "replacement-key",
   });
 });

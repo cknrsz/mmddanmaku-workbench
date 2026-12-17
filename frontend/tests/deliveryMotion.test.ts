@@ -1,6 +1,9 @@
 import { expect, it } from "vitest";
 import type { Delivery, DeliveryAttempt, DeliveryPage, Task } from "../src/api/workbench";
-import { deliveryAccountRole, deliveryAttemptRole, deliveryResendConfirmation, updateDeliveryView } from "../src/features/DeliveryPanel";
+import {
+  deliveryAccountRole, deliveryAttemptRole, deliveryCompletionSettled, deliveryResendConfirmation,
+  initialDeliveryFilter, updateDeliveryView,
+} from "../src/features/DeliveryPanel";
 
 const withdrawn: Delivery = {
   id: "000000000001",
@@ -52,11 +55,29 @@ function page(items: Delivery[], tracked_items: Delivery[] = []): DeliveryPage {
   return {
     items, tracked_items, next_cursor: null, task_version: 1, total_count: items.length,
     batch: {
-      id: "synthetic-task", run_id: "synthetic-run", review_revision: 1, mode: "live", account_id: "17001",
+      id: "synthetic-task", run_id: "synthetic-run", mode: "live", account_id: "17001",
       target: { bvid: "BV0000000001", cid: "73", page: 1, duration_ms: 2000, title: "合成分 P" },
     },
   };
 }
+
+it("defaults completed projects to all deliveries while preserving an explicit saved filter", () => {
+  expect(initialDeliveryFilter(true, false)).toBe("");
+  expect(initialDeliveryFilter(false, true)).toBe("unknown");
+  expect(initialDeliveryFilter(false, false)).toBe("active");
+  expect(initialDeliveryFilter(true, false, "failed")).toBe("failed");
+  expect(initialDeliveryFilter(true, false, "")).toBe("");
+});
+
+it("waits for the current delivery page and its exit animations before settling completion", () => {
+  const current = { ...page([]), task_version: 7 };
+  expect(deliveryCompletionSettled(7, undefined, 0, false)).toBe(false);
+  expect(deliveryCompletionSettled(7, { ...current, task_version: 6 }, 0, false)).toBe(false);
+  expect(deliveryCompletionSettled(7, current, 1, false)).toBe(false);
+  expect(deliveryCompletionSettled(7, current, 0, false)).toBe(true);
+  expect(deliveryCompletionSettled(7, undefined, 1, true)).toBe(false);
+  expect(deliveryCompletionSettled(7, undefined, 0, true)).toBe(true);
+});
 
 it.each([
   ["confirmed", "confirmed", "sent"],

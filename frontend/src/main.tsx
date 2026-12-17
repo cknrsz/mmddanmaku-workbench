@@ -4,7 +4,6 @@ import { QuestionProvider, useQuestion } from "./components/QuestionDialog";
 import { readHealth } from "./api/health";
 import { flushDiagnostics, installBrowserDiagnostics, setDiagnosticSession } from "./api/diagnostics";
 import { setCsrfSession } from "./api/localCsrf";
-import { watchPortablePage } from "./api/portablePage";
 import { DiagnosticBoundary } from "./components/DiagnosticBoundary";
 import {
   ApiError, BilibiliAccountRole, BilibiliLoginStatus, cancelSendTask, decideOverduePublication, getBilibiliLogin,
@@ -12,12 +11,17 @@ import {
   getDualUpgradeCount, getSendConnection, getSendRate, getSettings, openLocalSession,
   OverduePublicationDetails, reconfirmSend, resumeInterruptedSends, SendRate, SendReconfirmation, Session, upgradeSendQueue,
 } from "./api/workbench";
-import { loadYukkuriAssets, PullCord as YukkuriCord, type YukkuriAssets } from "./components/galactrex/pull-cord-yukkuri";
-import { PullCord as OldCord } from "./components/galactrex/pull-cord-old";
-import { BilibiliAccountMenu, BilibiliLoginDialog } from "./features/BilibiliLogin";
+import { loadYukkuriAssets, type YukkuriAssets } from "./components/galactrex/pull-cord-yukkuri";
+import {
+  beginDesktopWindowDrag, closeDesktopWindow, getDesktopWindowState, minimizeDesktopWindow,
+  onDesktopBridgeReady, onDesktopWindowStateChange, setDesktopWindowTheme, toggleDesktopMaximize,
+} from "./desktopWindow";
+import { BilibiliLoginDialog } from "./features/BilibiliLogin";
 import { confirmBilibiliLogout } from "./features/bilibiliLogout";
+import { PresetDialog } from "./features/PresetDialog";
 import { Workbench } from "./features/Workbench";
 import { SettingsDialog } from "./features/SettingsDialog";
+import { WorkbenchTopBar } from "./features/WorkbenchTopBar";
 import { poll } from "./poll";
 import "./styles.css";
 
@@ -47,7 +51,8 @@ function Startup() {
     return () => yukkuriRequest.current?.abort();
   }, [changeYukkuri]);
   const [darkTheme, setDarkTheme] = useState(() => document.documentElement.dataset.theme === "dark");
-  const portable = import.meta.env.VITE_DANMAKU_PORTABLE === "1";
+  const [windowMaximized, setWindowMaximized] = useState(false);
+  const windowStateRevision = useRef(0);
   const [backend, setBackend] = useState<"connecting" | "connected" | "disconnected">("connecting");
   const [session, setSession] = useState<Session>();
   const [connection, setConnection] = useState(0);
@@ -69,12 +74,13 @@ function Startup() {
   const [dualAccountDraft, setDualAccountDraft] = useState<boolean>();
   const secondaryChecked = useRef(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showPresets, setShowPresets] = useState(false);
+  const [presetsRevision, setPresetsRevision] = useState(0);
   const [interruptedSends, setInterruptedSends] = useState(0);
   const [resumingSends, setResumingSends] = useState(false);
   const [resumeError, setResumeError] = useState("");
   const [modelSettingsRevision, setModelSettingsRevision] = useState(0);
   const modelSettingsChanged = useCallback(() => setModelSettingsRevision((value) => value + 1), []);
-  const [reviewRefresh, setReviewRefresh] = useState(0);
   const [bilibiliVersion, setBilibiliVersion] = useState(0);
   const [sendRate, setSendRate] = useState<SendRate | null>(null);
   const [sendConnected, setSendConnected] = useState<boolean | null>(null);
@@ -84,27 +90,55 @@ function Startup() {
   const secondaryProfile = (dualAccountDraft ?? dualAccountEnabled) ? logins.secondary?.profile : undefined;
   const checkSecondary = dualAccountEnabled === true || dualAccountDraft === true;
 
-  useEffect(() => {
-    if (portable && session) return watchPortablePage();
-  }, [portable, session]);
-
   useLayoutEffect(() => {
     const theme = darkTheme ? "dark" : "light";
     const { dataset } = document.documentElement;
-    if (dataset.theme === theme) return;
-    dataset.theme = theme;
-    try {
-      localStorage.setItem("danmaku-workbench-theme", theme);
-    } catch {
-      // The theme still applies when browser storage is unavailable.
+    if (dataset.theme !== theme) {
+      dataset.theme = theme;
+      try {
+        localStorage.setItem("danmaku-workbench-theme", theme);
+      } catch {
+        // The theme still applies when browser storage is unavailable.
+      }
     }
+    return onDesktopBridgeReady(() => { void setDesktopWindowTheme(darkTheme); });
   }, [darkTheme]);
+
+  useEffect(() => {
+    let active = true;
+    async function syncWindowState() {
+      const revision = ++windowStateRevision.current;
+      const state = await getDesktopWindowState();
+      if (active && state && revision === windowStateRevision.current) {
+        setWindowMaximized(state.maximized);
+      }
+    }
+    const stopState = onDesktopWindowStateChange((state) => {
+      windowStateRevision.current += 1;
+      setWindowMaximized(state.maximized);
+    });
+    const stopBridge = onDesktopBridgeReady(() => { void syncWindowState(); });
+    return () => {
+      active = false;
+      stopState();
+      stopBridge();
+    };
+  }, []);
+
+  const toggleWindowMaximize = useCallback(async () => {
+    const revision = ++windowStateRevision.current;
+    const maximized = await toggleDesktopMaximize();
+    if (maximized !== undefined && revision === windowStateRevision.current) {
+      setWindowMaximized(maximized);
+    }
+  }, []);
 
   const reconnect = useCallback(() => {
     setCsrfSession();
     setDiagnosticSession();
     setSession(undefined);
     setShowSettings(false);
+    setShowPresets(false);
     setLoginRole(undefined);
     setLogins({});
     setBilibiliErrors({});
@@ -123,6 +157,15 @@ function Startup() {
     setConnection((value) => value + 1);
   }, []);
 
+  const applySession = useCallback((current: Session) => {
+    setSession(current);
+    setDiagnosticSession(current.csrf_token);
+    setCsrfSession(current.csrf_token, (token) => {
+      setDiagnosticSession(token);
+      setSession({ csrf_token: token });
+    });
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
     let timer: number | undefined;
@@ -136,12 +179,7 @@ function Startup() {
           const current = await openLocalSession(signal);
           if (controller.signal.aborted) return;
           sessionOpened = true;
-          setSession(current);
-          setDiagnosticSession(current.csrf_token);
-          setCsrfSession(current.csrf_token, (token) => {
-            setDiagnosticSession(token);
-            setSession({ csrf_token: token });
-          });
+          applySession(current);
         }
         if (!controller.signal.aborted) {
           consecutiveFailures = 0;
@@ -153,7 +191,7 @@ function Startup() {
       } catch {
         if (!controller.signal.aborted) {
           consecutiveFailures += 1;
-          if (!portable || consecutiveFailures >= 3) setBackend("disconnected");
+          if (consecutiveFailures >= 3) setBackend("disconnected");
         }
       } finally {
         if (!controller.signal.aborted) timer = window.setTimeout(checkBackend, 1000);
@@ -164,7 +202,7 @@ function Startup() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [connection, portable, reconnect]);
+  }, [applySession, connection, reconnect]);
 
   useEffect(() => {
     if (!session) return;
@@ -396,104 +434,86 @@ function Startup() {
   const cordTheme = darkTheme ? "dark" : "light";
   const yukkuriEnabled = yukkuri !== null && yukkuri !== "checking";
   const activeYukkuri = yukkuriEnabled ? yukkuri[cordTheme] : null;
-  const cordHandleWidth = activeYukkuri ? yukkuriAvatarWidth : 20;
-  // The handle is centered in the 48px cord slot. Leave 8px beside its left edge.
-  const sendStatusInset = 24 + cordHandleWidth / 2 + 8;
-  const backendLabels = portable
-    ? { connecting: "正在启动工作台…", connected: "", disconnected: "暂时无法连接本地后台，正在重试" }
-    : { connecting: "正在连接后端…", connected: "后端已连接", disconnected: "后端未连接" };
-  const backendLabel = backendLabels[backend];
+  const sendSpeedText = visibleSendRate
+    ? `发送速度 ${visibleSendRate.items_per_hour.toLocaleString("zh-CN", {
+      minimumFractionDigits: 1, maximumFractionDigits: visibleSendRate.items_per_hour < 0.1 ? 2 : 1,
+    })} 条/小时`
+    : undefined;
+  const sendStatus = backend === "connected" && (offline || sendSpeedText)
+    ? {
+      network: offline ? "网络未连接" : undefined,
+      speed: sendSpeedText,
+    }
+    : undefined;
+  const mainClass = `workbench flex h-dvh min-h-0 flex-col overflow-hidden bg-canvas ${windowMaximized ? "border-0" : "border border-line/60"}`;
 
   return (
-    <main data-backend={backend} className="workbench flex h-dvh flex-col gap-4 overflow-x-clip bg-canvas px-3 py-3 sm:px-6 sm:py-4">
-      <header className="relative flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-lg bg-canvas">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
-          <h1 className="text-lg font-semibold tracking-tight sm:text-2xl">弹幕迁移工作台</h1>
-          {backendLabel && <p role="status" className="inline-flex items-center gap-1.5 text-xs text-ink-muted">
-            <span aria-hidden="true" className={`size-2 rounded-full ${backend === "connected" ? "bg-success-dot" : backend === "disconnected" ? "bg-danger-dot" : "bg-idle"}`} />
-            {backendLabel}
-          </p>}
-        </div>
-        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1 sm:gap-2">
-          {session && <>
-            {interruptedSends > 1 && <button type="button"
-              className="secondary whitespace-nowrap border-success-line bg-success-tint px-2 py-1.5 text-success sm:px-2.5"
-              title="恢复因后台中断而暂停的弹幕发送任务" disabled={resumingSends} onClick={() => void resumeSends()}>
-              {resumingSends ? "正在恢复…" : "恢复所有任务"}
-            </button>}
-            <button type="button" className="secondary inline-flex items-center gap-1.5 px-2.5 py-1.5"
-              aria-haspopup="dialog" onClick={() => setShowSettings(true)}>
-              <span aria-hidden="true" className="text-lg leading-none">⚙</span>
-              设置
-            </button>
-            {!bilibiliLogin?.profile && <button type="button" className="secondary px-2.5 py-1.5"
-              aria-haspopup="dialog" onClick={() => setLoginRole("primary")}>登录</button>}
-            {(bilibiliLogin?.profile || secondaryProfile) && <BilibiliAccountMenu
-              primary={bilibiliLogin?.profile} secondary={secondaryProfile} busy={loggingOut}
-              onLogout={(role) => void logout(role)} />}
-          </>}
-          <div className="relative z-10 h-9 w-12 overflow-visible">
-            {activeYukkuri ? <YukkuriCord className="pointer-events-none -top-3 sm:-top-4" length={81} threshold={50} avatarWidth={yukkuriAvatarWidth}
-              label={darkTheme ? "开灯，切换到日间模式" : "关灯，切换到夜间模式"}
-              theme={cordTheme} assets={activeYukkuri} onPull={() => setDarkTheme((dark) => !dark)} /> : <OldCord className="pointer-events-none -top-3 sm:-top-4" length={81} threshold={50} label={darkTheme ? "开灯，切换到日间模式" : "关灯，切换到夜间模式"} onPull={() => setDarkTheme((dark) => !dark)} />}
-          </div>
-        </div>
-        {backend === "connected" && (offline || visibleSendRate) && (
-          <p role="status" style={{ right: sendStatusInset }} className={`pointer-events-none absolute top-full mt-2 whitespace-nowrap text-right font-mono text-xs leading-3 font-semibold tabular-nums ${offline ? "text-danger" : "text-success"}`}>
-            {offline ? "网络未连接" : visibleSendRate &&
-              `发送速度 ${visibleSendRate.items_per_hour.toLocaleString("zh-CN", {
-                minimumFractionDigits: 1, maximumFractionDigits: visibleSendRate.items_per_hour < 0.1 ? 2 : 1,
-              })} 条/小时`}
-          </p>
-        )}
-      </header>
-      {session && resumeError && <p role="alert" className="shrink-0 text-sm text-danger">{resumeError}</p>}
-      {session && overdueError && <p role="alert" className="shrink-0 text-sm text-danger">{overdueError}</p>}
-      {session && overduePublication && <div className="flex shrink-0 flex-wrap items-center gap-2 rounded border border-warning-line bg-warning-tint px-3 py-1.5 text-sm">
-        <p role="status">{canContinueOverdue ? "预装弹幕任务已到期。" : "预装弹幕任务已到期，原发送账号当前不可用。"}</p>
-        {canContinueOverdue && <button className="primary" disabled={overduePending}
-          onClick={() => void actOnOverdue("send")}>继续发送</button>}
-        <button className="secondary" disabled={overduePending}
-          onClick={() => void actOnOverdue("reconfirm")}>重新确认投递</button>
-        <button className="secondary text-danger" disabled={overduePending}
-          onClick={() => void actOnOverdue("cancel")}>取消投递</button>
-      </div>}
-      {session && bilibiliErrors.primary && <p role="alert" className="shrink-0 text-sm text-danger">{bilibiliErrors.primary}</p>}
-      {session && waitingToLogout && <p role="status" className="shrink-0 text-sm text-ink-secondary">
-        正在暂停投递，等待已发出的弹幕回执后将自动退出主账号。
-      </p>}
-      {session && !showSettings && bilibiliErrors.secondary && <p role="alert" className="shrink-0 text-sm text-danger">
-        {bilibiliErrors.secondary}
-      </p>}
-      {session && bilibiliLogin?.status === "renewal_required" && <p role="status" className="shrink-0 text-sm text-warning">
-        B 站登录已失效，请重新扫码。
-      </p>}
-      {session && dualAccountEnabled && logins.secondary?.status === "renewal_required" &&
-        <div className="flex shrink-0 items-center gap-2 text-sm text-warning">
-          <p role="status">次账号登录已失效，请重新扫码。</p>
-          <button type="button" className="underline" aria-haspopup="dialog"
-            disabled={!!loggingOut} onClick={() => setLoginRole("secondary")}>登录次账号</button>
+    <main data-backend={backend} data-desktop-window="true"
+      data-window-maximized={String(windowMaximized)} className={mainClass}>
+      <WorkbenchTopBar
+        session={!!session} interruptedSends={interruptedSends} resumingSends={resumingSends}
+        onResumeSends={() => void resumeSends()} onOpenPresets={() => setShowPresets(true)}
+        onOpenSettings={() => setShowSettings(true)} onLogin={() => setLoginRole("primary")}
+        bilibiliLogin={bilibiliLogin} secondaryProfile={secondaryProfile} loggingOut={loggingOut}
+        onLogout={(role) => void logout(role)} darkTheme={darkTheme} activeYukkuri={activeYukkuri}
+        yukkuriAvatarWidth={yukkuriAvatarWidth} onToggleTheme={() => setDarkTheme((dark) => !dark)}
+        windowMaximized={windowMaximized} onMinimize={() => { void minimizeDesktopWindow(); }}
+        onToggleMaximize={() => { void toggleWindowMaximize(); }}
+        onBeginDrag={() => { void beginDesktopWindowDrag(); }}
+        onClose={() => { void closeDesktopWindow(); }} sendStatus={sendStatus} />
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden px-3 pb-3 pt-3 sm:px-6 sm:pb-4 sm:pt-4">
+        {session && resumeError && <p role="alert" className="shrink-0 text-sm text-danger">{resumeError}</p>}
+        {session && overdueError && <p role="alert" className="shrink-0 text-sm text-danger">{overdueError}</p>}
+        {session && overduePublication && <div className="flex shrink-0 flex-wrap items-center gap-2 rounded border border-warning-line bg-warning-tint px-3 py-1.5 text-sm">
+          <p role="status">{canContinueOverdue ? "预装弹幕任务已到期。" : "预装弹幕任务已到期，原发送账号当前不可用。"}</p>
+          {canContinueOverdue && <button className="primary" disabled={overduePending}
+            onClick={() => void actOnOverdue("send")}>继续发送</button>}
+          <button className="secondary" disabled={overduePending}
+            onClick={() => void actOnOverdue("reconfirm")}>重新确认投递</button>
+          <button className="secondary text-danger" disabled={overduePending}
+            onClick={() => void actOnOverdue("cancel")}>取消投递</button>
         </div>}
-      {session && bilibiliLogin?.status === "unavailable" && <p role="status" className="shrink-0 text-sm text-warning">
-        暂时无法验证 B 站登录，稍后会自动重试。
-      </p>}
-      {session && bilibiliLogin?.status === "valid" && !bilibiliLogin.auto_refresh && <p className="shrink-0 text-sm text-ink-muted">
-        当前 B 站登录无法自动续期。<button type="button" className="ml-2 underline" aria-haspopup="dialog"
-          disabled={!!loggingOut} onClick={() => setLoginRole("primary")}>扫码启用自动续期</button>
-      </p>}
-      {dualUpgradeError && <p role="alert" className="text-sm text-danger">{dualUpgradeError}</p>}
-      {session && <Workbench session={session} onUnauthorized={reconnect} modelSettingsRevision={modelSettingsRevision} reviewRefresh={reviewRefresh}
-        bilibiliVersion={bilibiliVersion} sendRate={offline ? null : visibleSendRate} onSendControl={refreshSendRate}
-        openReconfirmation={openReconfirmation} onReconfirmationOpened={consumeReconfirmation} />}
-      {session && showSettings && <SettingsDialog yukkuri={yukkuriEnabled} yukkuriChecking={yukkuri === "checking"} onYukkuriChange={changeYukkuri} csrf={session.csrf_token} onUnauthorized={reconnect}
-        onClose={() => { setShowSettings(false); setDualAccountDraft(undefined); }}
-        onReviewSaved={() => setReviewRefresh((value) => value + 1)}
-        onModelChanged={modelSettingsChanged}
-        onDualAccountSaved={setDualAccountEnabled} onDualAccountDraftChange={setDualAccountDraft}
-        secondaryLogin={logins.secondary} secondaryBusy={loggingOut === "secondary"}
-        secondaryError={bilibiliErrors.secondary ?? ""} onSecondaryAction={secondaryAction} />}
-      {session && loginRole && <BilibiliLoginDialog csrf={session.csrf_token} role={loginRole} onUnauthorized={reconnect}
-        onClose={() => setLoginRole(undefined)} onLogin={finishLogin} />}
+        {session && bilibiliErrors.primary && <p role="alert" className="shrink-0 text-sm text-danger">{bilibiliErrors.primary}</p>}
+        {session && waitingToLogout && <p role="status" className="shrink-0 text-sm text-ink-secondary">
+          正在暂停投递，等待已发出的弹幕回执后将自动退出主账号。
+        </p>}
+        {session && !showSettings && bilibiliErrors.secondary && <p role="alert" className="shrink-0 text-sm text-danger">
+          {bilibiliErrors.secondary}
+        </p>}
+        {session && bilibiliLogin?.status === "renewal_required" && <p role="status" className="shrink-0 text-sm text-warning">
+          B 站登录已失效，请重新扫码。
+        </p>}
+        {session && dualAccountEnabled && logins.secondary?.status === "renewal_required" &&
+          <div className="flex shrink-0 items-center gap-2 text-sm text-warning">
+            <p role="status">次账号登录已失效，请重新扫码。</p>
+            <button type="button" className="underline" aria-haspopup="dialog"
+              disabled={!!loggingOut} onClick={() => setLoginRole("secondary")}>登录次账号</button>
+          </div>}
+        {session && bilibiliLogin?.status === "unavailable" && <p role="status" className="shrink-0 text-sm text-warning">
+          暂时无法验证 B 站登录，稍后会自动重试。
+        </p>}
+        {session && bilibiliLogin?.status === "valid" && !bilibiliLogin.auto_refresh && <p className="shrink-0 text-sm text-ink-muted">
+          当前 B 站登录无法自动续期。<button type="button" className="ml-2 underline" aria-haspopup="dialog"
+            disabled={!!loggingOut} onClick={() => setLoginRole("primary")}>扫码启用自动续期</button>
+        </p>}
+        {dualUpgradeError && <p role="alert" className="text-sm text-danger">{dualUpgradeError}</p>}
+        {session && <Workbench session={session} onUnauthorized={reconnect} modelSettingsRevision={modelSettingsRevision}
+          presetsRevision={presetsRevision}
+          bilibiliVersion={bilibiliVersion} sendRate={offline ? null : visibleSendRate} onSendControl={refreshSendRate}
+          openReconfirmation={openReconfirmation} onReconfirmationOpened={consumeReconfirmation} />}
+        {session && showPresets && <PresetDialog csrf={session.csrf_token}
+          onClose={() => setShowPresets(false)}
+          onChanged={() => setPresetsRevision((value) => value + 1)}
+          onUnauthorized={reconnect} />}
+        {session && showSettings && <SettingsDialog yukkuri={yukkuriEnabled} yukkuriChecking={yukkuri === "checking"} onYukkuriChange={changeYukkuri} csrf={session.csrf_token} onUnauthorized={reconnect}
+          onClose={() => { setShowSettings(false); setDualAccountDraft(undefined); }}
+          onModelChanged={modelSettingsChanged}
+          onDualAccountSaved={setDualAccountEnabled} onDualAccountDraftChange={setDualAccountDraft}
+          secondaryLogin={logins.secondary} secondaryBusy={loggingOut === "secondary"}
+          secondaryError={bilibiliErrors.secondary ?? ""} onSecondaryAction={secondaryAction} />}
+        {session && loginRole && <BilibiliLoginDialog csrf={session.csrf_token} role={loginRole} onUnauthorized={reconnect}
+          onClose={() => setLoginRole(undefined)} onLogin={finishLogin} />}
+      </div>
     </main>
   );
 }

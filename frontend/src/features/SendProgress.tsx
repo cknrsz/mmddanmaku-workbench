@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError, awaitingSendDecision, cancelSendTask, controlTask, decidePublicationRefresh, getActiveSendTaskId,
   getTask, prioritizeSendTask, Project, publicationLabels, refreshPublication, SendAccountProgress, SendRate,
@@ -89,8 +89,13 @@ function AccountStatus({ label, status, paused }: { label: string; status: SendA
 
 export function SendProgress({
   task, csrf, sendRate, publicationStatus, publishAt, resetRevision, onProgress, onTask, onTaskMissing, onControl, onUnauthorized, onReconfirm,
-  onPublicationChange,
+  onPublicationChange, recordSelector, projectCompleted, completionSettling, completionJustSettled, onCompletionSettled,
 }: {
+  recordSelector?: ReactNode;
+  projectCompleted?: boolean;
+  completionSettling?: boolean;
+  completionJustSettled?: boolean;
+  onCompletionSettled?: (taskId: string) => void;
   sendRate?: SendRate | null;
   task: Task; csrf: string; onTask: (task: Task) => boolean; onControl: () => void; onUnauthorized: () => void;
   onProgress: (task: Task, reset?: true) => void;
@@ -263,11 +268,29 @@ export function SendProgress({
     }
   }
 
+  const controls = canCancel && <div className="flex flex-wrap items-center justify-end gap-2 xl:flex-nowrap">
+    {canRefreshPublication && <button className="secondary py-1.5" disabled={pending}
+      onClick={() => void refreshExpectedPublication()}>
+      {awaitingPublicationDecision ? "确认装填弹幕" : "刷新预计公开时间"}
+    </button>}
+    {canUsePrimary && <button className="secondary py-1.5" disabled={pending}
+      onClick={() => void control("primary-only")}>改为主账号发送</button>}
+    {canUseDual && <button className="secondary py-1.5" disabled={pending}
+      onClick={() => void control("dual")}>改为双账号发送</button>}
+    {needsReconfirmation && onReconfirm && <button className="primary py-1.5" disabled={pending}
+      onClick={() => onReconfirm(task)}>重新确认投递</button>}
+    <button className="secondary py-1.5 text-danger" disabled={pending} onClick={() => void control("cancel")}>取消该投递</button>
+    {inQueue && activeSendId && activeSendId !== task.id &&
+      <button className="secondary py-1.5" disabled={pending} onClick={() => void control("prioritize")}>插队发送</button>}
+    {action && <button className="secondary py-1.5" disabled={pending}
+      onClick={() => void control(action)}>{action === "pause" ? "暂停" : "恢复"}</button>}
+  </div>;
+
   return <section aria-label="发送进度" className="flex min-h-0 flex-1 flex-col gap-3 overflow-x-clip rounded-xl border border-line bg-panel p-3 sm:p-4">
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+    <div className="flex shrink-0 flex-wrap items-start justify-between gap-2 xl:flex-nowrap">
       <div className={accountStatus
-        ? "flex min-w-0 items-center gap-3 overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none]"
-        : "flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1"}>
+        ? "flex min-w-0 items-center gap-3 overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none] lg:min-w-[16rem] lg:flex-1 xl:min-w-0"
+        : "flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 lg:min-w-[16rem] lg:flex-1 xl:min-w-0"}>
         <h3 className="font-semibold">{publicationDue ? "等待计划投递" : state}</h3>
         {publicationWaiting && !publicationDue && <PublicationCountdown publishAt={publishAt} now={now} />}
         {accountStatus ? <div className="flex flex-col">
@@ -280,22 +303,9 @@ export function SendProgress({
         {task.error && <p className="min-w-0 break-words text-sm text-warning">{task.error.message}</p>}
         {error && <p role="alert" className="min-w-0 break-words text-sm text-danger">{error}</p>}
       </div>
-      {canCancel && <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-        {canRefreshPublication && <button className="secondary py-1.5" disabled={pending}
-          onClick={() => void refreshExpectedPublication()}>
-          {awaitingPublicationDecision ? "确认装填弹幕" : "刷新预计公开时间"}
-        </button>}
-        {canUsePrimary && <button className="secondary py-1.5" disabled={pending}
-          onClick={() => void control("primary-only")}>改为主账号发送</button>}
-        {canUseDual && <button className="secondary py-1.5" disabled={pending}
-          onClick={() => void control("dual")}>改为双账号发送</button>}
-        {needsReconfirmation && onReconfirm && <button className="primary py-1.5" disabled={pending}
-          onClick={() => onReconfirm(task)}>重新确认投递</button>}
-        <button className="secondary py-1.5 text-danger" disabled={pending} onClick={() => void control("cancel")}>取消该投递</button>
-        {inQueue && activeSendId && activeSendId !== task.id &&
-          <button className="secondary py-1.5" disabled={pending} onClick={() => void control("prioritize")}>插队发送</button>}
-        {action && <button className="secondary py-1.5" disabled={pending}
-          onClick={() => void control(action)}>{action === "pause" ? "暂停" : "恢复"}</button>}
+      {(controls || recordSelector) && <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 xl:flex-nowrap">
+        {controls}
+        {recordSelector && <div className="min-w-0 max-w-full shrink-0">{recordSelector}</div>}
       </div>}
     </div>
     <progress aria-label="发送进度" value={task.progress.done}
@@ -312,6 +322,8 @@ export function SendProgress({
       </span>}
     </p>
     <DeliveryPanel key={resetRevision} dual={dual} task={task} csrf={csrf} onTask={onTask} onTaskMissing={removeMissingDetails}
-      onRetry={(next) => { if (onTask(next)) setInitial(next); }} onUnauthorized={onUnauthorized} />
+      onRetry={(next) => { if (onTask(next)) setInitial(next); }} onUnauthorized={onUnauthorized}
+      projectCompleted={projectCompleted} completionSettling={completionSettling} completionJustSettled={completionJustSettled}
+      onCompletionSettled={() => onCompletionSettled?.(task.id)} />
   </section>;
 }

@@ -88,9 +88,9 @@ def select_uploader_comment(client, headers, project, run):
     endpoint = f"{API}/projects/{project}/review"
     review = get_review(client, endpoint, run)
     notice = next(row for row in review["items"] if row["checkbox_type"] == 4)
-    response = patch_review(client, endpoint, run, review["revision"], [notice["item_id"]], True, headers)
+    response = patch_review(client, endpoint, run, 0, [notice["item_id"]], True, headers)
     assert response.is_success, response.text
-    return response.json()["revision"]
+    return 0
 
 
 def test_primary_logout_confirmation_is_atomic_and_restage_uses_frozen_time(setup):
@@ -173,7 +173,7 @@ def test_overdue_wrong_uid_preserves_old_plan_until_reconfirmed_submission(setup
                            "send-reconfirmation")
         assert response.status_code == 200, response.text
         review = response.json()["workflow"]["review"]
-        assert review["run_id"] == run and review["revision"] == revision
+        assert review["run_id"] == run
         assert not sender.calls
         confirmation = confirmation | {"account_id": OTHER_ACCOUNT}
         kwargs = {"review_confirmation": review["token"], "replaces": replacement}

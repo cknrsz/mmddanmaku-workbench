@@ -33,7 +33,8 @@ REQUIRED = {
     "LICENSE", "scripts/package_windows_portable.py", "scripts/portable_smoke.py", "scripts/release_source.py",
     "scripts/portable/README.md", "scripts/portable/app.lock", "scripts/portable/converter.lock",
     "scripts/portable/freeze.lock", "backend/src/danmaku/portable_launcher.py",
-    "backend/src/danmaku/portable_converter.py", "frontend/index.html", "frontend/package.json",
+    "backend/src/danmaku/portable_converter.py", "backend/src/danmaku/desktop_window.py",
+    "backend/src/danmaku/assets/workbench.ico", "frontend/index.html", "frontend/package.json",
     "frontend/package-lock.json", PSD_SETUP,
 }
 SOURCE_PATHS = ("LICENSE", "backend/src/danmaku", "frontend", "scripts/package_windows_portable.py",
@@ -135,6 +136,31 @@ def freeze(python: Path, staging: Path, workspace: Path, name: str, entry: str, 
     return result
 
 
+def verify_webview_bundle(bundle: Path) -> None:
+    """Fail the build when pywebview or its WebView2 interop files were dropped."""
+
+    internal = bundle / "_internal"
+    files = [path.relative_to(bundle).as_posix().casefold()
+             for path in internal.rglob("*") if path.is_file()]
+
+    def present(suffix: str) -> bool:
+        expected = suffix.casefold().lstrip("/")
+        return any(path == expected or path.endswith("/" + expected) for path in files)
+
+    required = {
+        "WebView2Loader.dll": "WebView2Loader.dll",
+        "Microsoft.Web.WebView2.Core.dll": "Microsoft.Web.WebView2.Core.dll",
+        "Microsoft.Web.WebView2.WinForms.dll": "Microsoft.Web.WebView2.WinForms.dll",
+        "Python.Runtime.dll": "Python.Runtime.dll",
+        "ClrLoader.dll": "ClrLoader.dll",
+        "webview/js/api.js": "/webview/js/api.js",
+        "danmaku/assets/workbench.ico": "/danmaku/assets/workbench.ico",
+    }
+    missing = [label for label, suffix in required.items() if not present(suffix)]
+    if missing:
+        raise ValueError("Frozen desktop window dependency missing: " + ", ".join(missing))
+
+
 def copy_python_licenses(python: Path, target: Path) -> None:
     collect = """
 from importlib.metadata import distributions
@@ -157,6 +183,13 @@ for distribution in distributions():
 """
     subprocess.run([python, "-I", "-c", collect, target], check=True)
     shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", target / "Python-LICENSE.txt")
+
+
+def verify_workbench_licenses(target: Path) -> None:
+    missing = [package for package in ("pywebview", "pythonnet", "clr_loader", "bottle")
+               if not (target / package).is_dir() or not any((target / package).iterdir())]
+    if missing:
+        raise ValueError("Frozen desktop window licenses missing: " + ", ".join(missing))
 
 
 def build_ui(frontend: Path, notices: Path) -> None:
@@ -201,16 +234,27 @@ def build_zip(root: Path, version: str, commit: str, wheels: list[Path], sdk_sou
         bundle = freeze(
             main_python, staging, work, WORKBENCH, "portable_launcher.py", "--windowed",
             "--add-data", f"{staging / 'frontend/dist'}:frontend/dist",
+            "--add-data", f"{staging / 'backend/src/danmaku/assets/workbench.ico'}:danmaku/assets",
             "--collect-data", "bilibili_api", "--collect-data", "certifi", "--collect-data", "tzdata",
+            "--collect-all", "webview", "--collect-all", "pythonnet", "--collect-all", "clr_loader",
             "--hidden-import", "bilibili_api.clients.HTTPXClient",
+            "--hidden-import", "webview.platforms.winforms",
+            "--hidden-import", "webview.platforms.edgechromium",
+            "--hidden-import", "clr", "--hidden-import", "pythonnet",
             "--collect-submodules", "uvicorn",
+            "--icon", str(staging / "backend/src/danmaku/assets/workbench.ico"),
+            "--exclude-module", "PyQt5", "--exclude-module", "PyQt6",
+            "--exclude-module", "PySide2", "--exclude-module", "PySide6",
+            "--exclude-module", "cefpython3",
         )
+        verify_webview_bundle(bundle)
         converter = freeze(converter_python, staging, work, CONVERTER, "portable_converter.py",
                            "--collect-data", "psd_tools")
         target = bundle / "tools/yukkuri"
         target.parent.mkdir()
         converter.rename(target)
         copy_python_licenses(main_python, notices / "Workbench")
+        verify_workbench_licenses(notices / "Workbench")
         copy_python_licenses(converter_python, notices / "Converter")
         notices.rename(bundle / "licenses")
         shutil.copyfile(staging / "LICENSE", bundle / "LICENSE")
@@ -220,6 +264,7 @@ def build_zip(root: Path, version: str, commit: str, wheels: list[Path], sdk_sou
         (bundle / "build-info.json").write_text(json.dumps({
             "version": version, "release_commit": commit, "source_commit": development, "python": platform.python_version(),
             "pyinstaller": pyinstaller_version, "node": NODE, "architecture": "windows-x64",
+            "desktop_window": "pywebview-edgechromium",
         }, indent=2) + "\n", encoding="utf-8")
 
         payload = sorted(file.relative_to(bundle).as_posix() for file in bundle.rglob("*") if file.is_file())

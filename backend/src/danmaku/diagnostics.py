@@ -41,6 +41,7 @@ _CONTEXT_KEYS = frozenset({
     "type", "field", "missing_cue_count",
     "tls_client", "target_host", "trust_source", "proxy_mode", "proxy_transport",
     "verify_code", "verify_reason", "issuer", "not_before", "not_after",
+    "reason", "timeout", "renderer",
 })
 _sink = ContextVar("diagnostics_sink", default=None)
 _context = ContextVar("diagnostics_context", default={})
@@ -420,6 +421,22 @@ class UvicornLog(logging.Handler):
             self.sink.warn_unavailable()
 
 
+class PyWebViewLog(logging.Handler):
+    def __init__(self, sink):
+        super().__init__(level=logging.WARNING)
+        self.sink = sink
+
+    def emit(self, record):
+        try:
+            error = record.exc_info[1] if record.exc_info else None
+            event(
+                "desktop", "pywebview", record.levelno, sink=self.sink, error=error,
+                message=redact(record.getMessage().strip()),
+            )
+        except Exception:
+            self.sink.warn_unavailable()
+
+
 @contextmanager
 def uvicorn_logging(sink):
     logger = logging.getLogger("uvicorn")
@@ -439,4 +456,24 @@ def uvicorn_logging(sink):
             item.handlers = handlers
             item.propagate = propagate
             item.setLevel(level)
+        handler.close()
+
+
+@contextmanager
+def pywebview_logging(sink):
+    logger = logging.getLogger("pywebview")
+    previous_handlers = logger.handlers[:]
+    previous_propagate = logger.propagate
+    previous_level = logger.level
+    handler = PyWebViewLog(sink)
+    logger.handlers = [*previous_handlers, handler]
+    logger.propagate = False
+    if logger.level == logging.NOTSET or logger.level > logging.WARNING:
+        logger.setLevel(logging.WARNING)
+    try:
+        yield
+    finally:
+        logger.handlers = previous_handlers
+        logger.propagate = previous_propagate
+        logger.setLevel(previous_level)
         handler.close()

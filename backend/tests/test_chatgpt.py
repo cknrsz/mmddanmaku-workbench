@@ -703,3 +703,49 @@ def test_rejects_terminal_errors_and_truncated_responses(events, code):
             assert "synthetic-secret" not in error.value.detail
 
     asyncio.run(run())
+
+
+def test_chatgpt_process_operation_validates_and_rejects_bad_results(tmp_path, official):
+    mode = "good"
+
+    async def respond(request):
+        if request.url.path != "/v1/responses":
+            return await official.handle(request)
+        if mode == "bad":
+            text = json.dumps({"items": [{"id": "d1", "decision": "keep", "labels": ["x"]}]})
+        elif mode == "truncated":
+            return httpx.Response(200, text=sse(
+                {"type": "response.output_text.delta", "delta": '{"items":[]'},
+                {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}},
+            ))
+        else:
+            text = json.dumps({"items": [{"id": "d1", "decision": "review", "reason": "疑似广告"}]})
+        return httpx.Response(200, text=sse(
+            {"type": "response.output_text.delta", "delta": text},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        ))
+
+    with app_with_inputs(tmp_path, [source("推广弹幕", 1000, 0)],
+                         chatgpt_transport=httpx.MockTransport(respond)) as client:
+        headers = connect_session(client)
+        project, body = configure_analysis(client, headers)
+        preset = client.post(f"{API}/presets", headers=headers, json={
+            "format_version": 1, "name": "ChatGPT 筛选", "operations": ["filter"],
+            "subtitle_policy": "none", "instructions": "筛选推广",
+        }).json()
+        cmd = {
+            "kind": "classify", "snapshot_id": body["snapshot_id"],
+            "llm_config_version": body["llm_config_version"], "preset_id": preset["id"],
+        }
+
+        good = classify(client, project, cmd, headers, key="cgpt-good").json()["id"]
+        wait_task(client, good, "succeeded")
+        row = client.get(f"{API}/projects/{project}/runs/{good}/classifications").json()["items"][0]
+        assert row["decision"] == "review" and row["diagnostic"] == "needs_review"
+
+        for bad_mode, expected_code in [("bad", "llm_invalid_response"), ("truncated", "llm_context_limit")]:
+            mode = bad_mode
+            bad = classify(client, project, cmd, headers, key=f"cgpt-{bad_mode}").json()["id"]
+            failed = wait_task(client, bad, "failed")
+            assert failed["error"]["code"] == expected_code
+            assert client.get(f"{API}/projects/{project}/runs/{bad}/classifications").json()["items"] == []

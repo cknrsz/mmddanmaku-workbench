@@ -11,6 +11,8 @@ class ChatGPTModel(BaseModel):
     display_name: str
     efforts: tuple[ChatGPTEffort, ...] = ()
     default_effort: ChatGPTEffort | None = None
+    context_length: int | None = None
+    max_output_tokens: int | None = None
 
 
 class ChatGPTAccount(BaseModel):
@@ -72,7 +74,12 @@ def model_catalog(items: list[dict]) -> list[ChatGPTModel]:
             raise ValueError("invalid model catalog")
         if slug not in seen:
             efforts, default = _REASONING.get(slug, ((), None))
-            models.append(ChatGPTModel(slug=slug, display_name=name, efforts=efforts, default_effort=default))
+            context_length = item.get("context_length") if type(item.get("context_length")) is int and item["context_length"] > 0 else None
+            max_output = item.get("max_output_tokens") if type(item.get("max_output_tokens")) is int and item["max_output_tokens"] > 0 else None
+            models.append(ChatGPTModel(
+                slug=slug, display_name=name, efforts=efforts, default_effort=default,
+                context_length=context_length, max_output_tokens=max_output,
+            ))
             seen.add(slug)
     return sorted(models, key=_generation, reverse=True)
 

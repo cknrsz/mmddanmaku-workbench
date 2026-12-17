@@ -47,17 +47,15 @@ def make_run(client, headers):
 def choose(client, headers, project, run, choices):
     endpoint = f"{API}/projects/{project}/review"
     review = get_review(client, endpoint, run)
-    revision = review["revision"]
     for index, selected in choices:
-        response = patch_review(client, endpoint, run, revision, [review["items"][index]["item_id"]], selected, headers)
+        response = patch_review(client, endpoint, run, 0, [review["items"][index]["item_id"]], selected, headers)
         assert response.status_code == 200, response.text
-        revision = response.json()["revision"]
-    return revision
+    return 0
 
 
 def confirm_review(client, headers, project, run, revision):
     result = client.put(f"{API}/projects/{project}/workflow/review", headers=headers,
-                        json={"run_id": run, "revision": revision})
+                        json={"run_id": run})
     return result.json()["review"]["token"] if result.status_code == 200 else None
 
 
@@ -68,10 +66,10 @@ def submit(client, headers, project, run, revision, key="send", **fields):
         if inputs.is_success:
             review = (inputs.json()["workflow"] or {}).get("review") or {}
             fields["review_confirmation"] = (review.get("token")
-                if (review.get("run_id"), review.get("revision")) == (run, revision) and review.get("token")
+                if review.get("run_id") == run and review.get("token")
                 else confirm_review(client, headers, project, run, revision))
     return client.post(f"{path}/tasks", headers={**headers, "Idempotency-Key": key}, json={
-        "kind": "send", "run_id": run, "expected_review_revision": revision, **fields,
+        "kind": "send", "run_id": run, **fields,
     })
 
 
@@ -230,7 +228,7 @@ def seed_send(client, project, run, revision, *, task_id="synthetic-batch", stat
                     checkpoint=SendCheckpoint(batch_id=task_id))
         details = repository.project("local-owner", project)
         target = synthetic_part(details.target_bvid, details.target_page).model_copy(update={"cid": TARGET})
-        command = SendCreate(kind="send", run_id=run, expected_review_revision=revision,
+        command = SendCreate(kind="send", run_id=run,
                              confirmation=SendConfirmation(account_id=ACCOUNT, target_cid=TARGET))
         repository.save_task(TaskRecord(
             task=task, inputs=command, created_by="local-owner", idempotency_key=task_id,
@@ -239,7 +237,7 @@ def seed_send(client, project, run, revision, *, task_id="synthetic-batch", stat
         item = SendItem(item_id=f"synthetic-item:{task_id}", delivery_key=stable_key, text="合成条目",
                         time_ms=2000, color_rgb=0xFFFFFF, font_size=25, mode=1)
         delivery = Delivery(id="000000000001", item=item, status=status, receipt=receipt)
-        batch = SendBatch(id=task_id, run_id=run, review_revision=revision, target=target, account_id=ACCOUNT)
+        batch = SendBatch(id=task_id, run_id=run, target=target, account_id=ACCOUNT)
         repository.add_send_batch(batch, [delivery])
         if receipt or resolution or status == "unknown":
             now = datetime(2026, 1, 1, tzinfo=UTC)
@@ -790,7 +788,8 @@ def test_freezes_review_and_preserves_display_attributes(tmp_path):
         assert preview["outside_count"] == 0 and preview["selected_count"] == 3 and preview["unsupported_count"] == 1
         assert preview["cues"][0]["plaintext"] == "你已经知道了？"
         assert preview["items"][0]["time_ms"] == 1137
-        assert submit(client, headers, project, run, revision - 1, **CONFIRM).json()["error"]["code"] == "revision_conflict"
+        assert submit(client, headers, project, run, revision, review_confirmation="stale", **CONFIRM
+                      ).json()["error"]["code"] == "review_confirmation_changed"
         assert submit(client, headers, project, run, revision, mode="live").status_code == 422
         other_project = create_project(client, headers, name="另一合成项目")
         assert submit(client, headers, other_project, run, revision, **CONFIRM).status_code == 404
@@ -840,10 +839,10 @@ def test_freezes_review_and_preserves_display_attributes(tmp_path):
         assert finished["progress"] == {"done": 3, "total": 3, "failed": 2, "skipped": 0, "unknown": 0, "withdrawn": 0}
         assert [work.target_cid for work in sender.calls] == ["73", "73", "73"]
         assert [(work.item.text, work.item.time_ms, work.item.color_rgb, work.item.font_size, work.item.mode)
-                for work in sender.calls] == [("第一条合成弹幕", 1137, 0x1A2B3C, 18, 5), ("明确拒绝", 1200, 0, 36, 4),
-                                          ("明确拒绝", 1200, 0, 36, 4)]
+                for work in sender.calls] == [("第一条合成弹幕", 1137, 0x1A2B3C, 18, 5), ("明确拒绝", 1200, 0, 25, 4),
+                                          ("明确拒绝", 1200, 0, 25, 4)]
         ledger = deliveries(client, task_id)
-        assert ledger["batch"]["review_revision"] == revision and ledger["batch"]["mode"] == "live"
+        assert ledger["batch"]["mode"] == "live" and "review_revision" not in ledger["batch"]
         confirmed, unsupported, rejected = ledger["items"]
         assert confirmed["receipt"].startswith("bilibili:") and confirmed["delivered_at"]
         assert confirmed["attempts"][0]["receipt"] == confirmed["receipt"]
@@ -1412,7 +1411,39 @@ def test_v4_upgrade_preserves_review_and_creates_live_ledger(tmp_path):
         wait_task(client, created.json()["id"], "succeeded")
     with sqlite3.connect(path.with_name(path.name + ".v4.bak")) as backup:
         assert backup.execute("SELECT version FROM schema_version").fetchone() == (4,)
-        assert backup.execute("SELECT count(*) FROM review_decisions").fetchone() == (1,)
+        assert backup.execute("SELECT count(*) FROM review_selections").fetchone() == (1,)
+
+
+def test_local_source_checks_target_after_offset(tmp_path):
+    from test_imports import material
+    from test_inputs import skipped_run
+    from test_live_sending import FakeSource
+    from test_workbench import PROJECT
+
+    class MinuteSource(FakeSource):
+        async def parts(self, bvid):
+            return [p.model_copy(update={"duration_ms": 60_000}) for p in await super().parts(bvid)]
+
+    with open_client(tmp_path, live_source=MinuteSource([])) as client:
+        headers = connect_session(client)
+        project = client.post(API + "/projects?source=bilibili", json=PROJECT, headers=headers).json()["id"]
+        path = f"{API}/projects/{project}"
+        raw = b"00:59.999 ok\n01:00 end"
+        assert material(client, path, headers, raw)["outside_count"] == 1
+        sid = material(client, path, headers, raw, key="minute")["task"]["id"]
+        wait_task(client, sid, "succeeded")
+        run = skipped_run(client, path, headers, sid, "skip")
+        preview = client.get(path + "/send-preview", params={"run_id": run}).json()
+        assert preview["outside_count"] == 1 and preview["items"][0]["time_ms"] == 60_000
+        output = client.post(path + "/exports/preview", headers=headers,
+                             json=dict(run_id=run)).json()
+        assert not output["blocked"] and [row["time_ms"] for row in output["issues"]] == [60_000]
+        offset = client.patch(path + "/review/offset", headers=headers, json={
+            "run_id": run, "item_id": preview["items"][0]["item_id"],
+            "offset_ms": -1, "apply_to_following": False,
+        })
+        assert offset.status_code == 200
+        assert client.get(path + "/send-preview", params={"run_id": run}).json()["outside_count"] == 0
 
 
 def test_review_offsets_persist_and_control_delivery_time(tmp_path):
@@ -1426,27 +1457,27 @@ def test_review_offsets_persist_and_control_delivery_time(tmp_path):
         revision = choose(client, headers, project, run, [(0, True), (1, True), (2, True)])
         rows = get_review(client, endpoint, run, q="合成弹幕1")["items"]
         assert len(rows) == 1 and rows[0]["offset_ms"] == 0
-        command = {"run_id": run, "expected_revision": revision, "item_id": rows[0]["item_id"],
+        command = {"run_id": run, "item_id": rows[0]["item_id"],
                    "offset_ms": -2100, "apply_to_following": True}
         invalid = client.patch(f"{endpoint}/offset", headers=headers, json={**command, "offset_ms": 1.5})
         assert invalid.status_code == 422
         applied = client.patch(f"{endpoint}/offset", headers=headers, json=command)
-        assert applied.json() == {"revision": revision + 1, "changed_count": 2, "selected_count": 3}
-        assert client.patch(f"{endpoint}/offset", headers=headers, json=command).status_code == 409
+        assert applied.json() == {"changed_count": 2, "selected_count": 3}
+        assert client.patch(f"{endpoint}/offset", headers=headers, json=command).json()["changed_count"] == 0
         preview = client.get(f"{path}/send-preview", params={"run_id": run}).json()
         assert preview["outside_count"] == 2
         assert [item["time_ms"] for item in preview["items"]] == [-100, -100]
         blocked = submit(client, headers, project, run, revision + 1, key="outside", **CONFIRM)
         assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "outside_video"
 
-        command.update(expected_revision=revision + 1, offset_ms=-1500)
+        command.update(offset_ms=-1500)
         applied = client.patch(f"{endpoint}/offset", headers=headers, json=command)
         assert applied.json()["changed_count"] == 2
-        command.update(expected_revision=revision + 2, offset_ms=125, apply_to_following=False)
+        command.update(offset_ms=125, apply_to_following=False)
         applied = client.patch(f"{endpoint}/offset", headers=headers, json=command)
         assert applied.json()["changed_count"] == 1
         assert client.patch(f"{endpoint}/offset", headers=headers, json={
-            **command, "expected_revision": revision + 3,
+            **command,
         }).json()["changed_count"] == 0
 
     with live_client(tmp_path, items, live_sender=sender) as client:

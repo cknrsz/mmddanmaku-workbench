@@ -20,6 +20,11 @@ def test_new_analysis_and_explicit_reconfirmation_expire_old_preview(tmp_path):
         revision = choose(client, headers, project, run, [(0, True)])
         old = confirm_review(client, headers, project, run, revision)
         preview_url = f"{API}/projects/{project}/send-preview"
+        url = f"{API}/projects/{project}/exports"
+        body = dict(run_id=run)
+        token = client.post(url + "/preview", headers=headers, json=body).json()["token"]
+        assert client.post(url, headers=headers | {"Preview-Token": token}, json=body).is_success
+        assert not sender.calls
         assert client.get(preview_url, params={"run_id": run}).json()["review_confirmation"] == old
 
         with client.app.state.tasks.database() as repository:

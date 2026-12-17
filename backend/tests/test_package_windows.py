@@ -9,6 +9,7 @@ from zipfile import ZipFile
 import pytest
 
 from scripts import package_windows_portable as packaging
+from scripts import portable_smoke
 from scripts.release_source import git as run_git
 
 
@@ -96,6 +97,66 @@ def test_sdk_archive_must_match_lock_and_hash(release, tmp_path, monkeypatch):
         packaging.bundle_sdk_source(notices, source, lock)
 
 
+def test_portable_lock_pins_desktop_window_runtime():
+    lock = (Path(__file__).resolve().parents[2] / "scripts/portable/app.lock").read_text(encoding="utf-8")
+    for requirement in (
+        "pywebview==6.2.1", "pythonnet==3.2.1", "clr_loader==0.3.1",
+        "bottle==0.13.5", "proxy_tools==0.1.0",
+    ):
+        line = next(line for line in lock.splitlines() if line.startswith(requirement + " "))
+        assert "--hash=sha256:" in line and len(line.rsplit(":", 1)[1]) == 64
+
+
+def test_smoke_health_check_requires_the_per_run_window_token(monkeypatch):
+    calls = []
+    monkeypatch.setattr(portable_smoke, "request_status", lambda *args, **kwargs: 403)
+
+    def fetch(port, route, headers=None):
+        calls.append((port, route, headers))
+        return b'{"status":"ok","api_version":"v1"}'
+
+    monkeypatch.setattr(portable_smoke, "fetch", fetch)
+    cookie = {"Cookie": "danmaku_window=" + "ab" * 32}
+    assert portable_smoke.guarded_health(8123, cookie)
+    assert calls == [(8123, "/api/v1/health", cookie)]
+
+    monkeypatch.setattr(portable_smoke, "request_status", lambda *args, **kwargs: 200)
+    assert not portable_smoke.guarded_health(8123, cookie)
+
+
+def test_frozen_bundle_requires_pywebview_and_webview2_components(tmp_path):
+    bundle = tmp_path / "bundle"
+    internal = bundle / "_internal"
+    for relative in (
+        "webview/lib/runtimes/win-x64/native/WebView2Loader.dll",
+        "webview/lib/Microsoft.Web.WebView2.Core.dll",
+        "webview/lib/Microsoft.Web.WebView2.WinForms.dll",
+        "pythonnet/runtime/Python.Runtime.dll",
+        "clr_loader/ffi/dlls/amd64/ClrLoader.dll",
+        "webview/js/api.js",
+        "danmaku/assets/workbench.ico",
+    ):
+        target = internal / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"synthetic")
+    packaging.verify_webview_bundle(bundle)
+    (internal / "pythonnet/runtime/Python.Runtime.dll").unlink()
+    with pytest.raises(ValueError, match="Python.Runtime.dll"):
+        packaging.verify_webview_bundle(bundle)
+
+
+def test_desktop_window_dependency_licenses_are_collected(tmp_path):
+    notices = tmp_path / "notices"
+    for package in ("pywebview", "pythonnet", "clr_loader", "bottle"):
+        target = notices / package
+        target.mkdir(parents=True)
+        (target / "LICENSE").write_text("synthetic license", encoding="utf-8")
+    packaging.verify_workbench_licenses(notices)
+    (notices / "pythonnet/LICENSE").unlink()
+    with pytest.raises(ValueError, match="pythonnet"):
+        packaging.verify_workbench_licenses(notices)
+
+
 @pytest.mark.skipif(
     os.name != "nt" or platform.machine() != "AMD64" or sys.version_info[:3] != packaging.PYTHON,
     reason="portable build orchestration requires the pinned Windows toolchain",
@@ -108,8 +169,23 @@ def test_portable_output_is_replaced_only_after_extracted_smoke(release, monkeyp
 
     def freeze(_python, _stage, work, name, _entry, *_options):
         frozen = work / name
-        frozen.mkdir()
+        internal = frozen / "_internal"
+        internal.mkdir(parents=True)
         (frozen / f"{name}.exe").write_bytes(b"synthetic exe")
+        (internal / "python312.dll").write_bytes(b"synthetic dll")
+        (internal / "vcruntime140.dll").write_bytes(b"synthetic dll")
+        for relative in (
+            "webview/lib/runtimes/win-x64/native/WebView2Loader.dll",
+            "webview/lib/Microsoft.Web.WebView2.Core.dll",
+            "webview/lib/Microsoft.Web.WebView2.WinForms.dll",
+            "pythonnet/runtime/Python.Runtime.dll",
+            "clr_loader/ffi/dlls/amd64/ClrLoader.dll",
+            "webview/js/api.js",
+            "danmaku/assets/workbench.ico",
+        ):
+            target = internal / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"synthetic")
         return frozen
 
     def fail(_root, _cwd):
@@ -118,7 +194,13 @@ def test_portable_output_is_replaced_only_after_extracted_smoke(release, monkeyp
     monkeypatch.setattr(packaging, "build_ui", lambda *_args: None)
     monkeypatch.setattr(packaging, "build_environment", lambda *_args: Path("python.exe"))
     monkeypatch.setattr(packaging, "freeze", freeze)
-    monkeypatch.setattr(packaging, "copy_python_licenses", lambda _python, path: path.mkdir(parents=True, exist_ok=True))
+    def fake_licenses(_python, path):
+        for package in ("pywebview", "pythonnet", "clr_loader", "bottle"):
+            target = path / package
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "LICENSE").write_text("synthetic license", encoding="utf-8")
+
+    monkeypatch.setattr(packaging, "copy_python_licenses", fake_licenses)
     monkeypatch.setattr(packaging.subprocess, "check_output", lambda *_args, **_kwargs: "6.0")
     monkeypatch.setattr(packaging, "smoke_start", fail)
     monkeypatch.setattr(packaging, "smoke_converter", lambda *_args: None)

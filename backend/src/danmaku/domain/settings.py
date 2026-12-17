@@ -36,19 +36,13 @@ class SendingSettingsUpdate(SendTimingFields):
     repost_notice_text: Annotated[RepostNoticeText, Field(max_length=REPOST_NOTICE_MAX_LENGTH)] | None = None
 
 
-class ReviewSettings(Command):
-    uncheck_small_by_default: StrictBool = True
-
-
 class SettingsUpdate(Command):
     bilibili: BilibiliCredential | None = None
     llm: ModelConfigInput | None = None
-    review: ReviewSettings | None = None
     sending: SendingSettingsUpdate | None = None
 
 
 class SettingsView(BaseModel):
     bilibili: BilibiliSettingsView
     llm: ModelSettings
-    review: ReviewSettings
     sending: SendingSettings

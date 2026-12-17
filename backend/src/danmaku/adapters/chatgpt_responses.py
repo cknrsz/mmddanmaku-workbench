@@ -11,10 +11,11 @@ from danmaku.adapters.llm import (
     _transport_failure,
 )
 from danmaku.application.classification.model import (
-    ModelFailure, PublishSummary, PublishText, ReasoningItemEnded, SummaryKey, SummaryParameterRejected,
-    SummaryTextEvent,
+    ModelFailure, PublishSummary, PublishText, PublishUsage, ReasoningItemEnded, SummaryKey, SummaryParameterRejected,
+    SummaryTextEvent, TokenCountResult, estimate_tokens_local,
 )
 from danmaku.domain.analysis import ANALYSIS_TIMEOUT_SECONDS, ModelConfig, Operation
+from danmaku.domain.workbench import TokenUsage
 from danmaku.diagnostics import protect, redact, upstream as log_upstream
 
 
@@ -86,9 +87,71 @@ async def _error_body(response: httpx.Response) -> dict:
     return payload["error"] if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
 
 
+def _extract_responses_usage(obj: object) -> TokenUsage | None:
+    if not isinstance(obj, dict):
+        return None
+    usage = obj.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    inp = usage.get("input_tokens")
+    out = usage.get("output_tokens")
+    total = usage.get("total_tokens")
+    details = usage.get("output_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if not any(type(value) is int for value in (inp, out, total)):
+        return None
+    return TokenUsage(
+        input_tokens=inp if type(inp) is int else None,
+        output_tokens=out if type(out) is int else None,
+        reasoning_tokens=reasoning if type(reasoning) is int else None,
+        context_tokens=total if type(total) is int else (
+            (inp + out) if type(inp) is int and type(out) is int else None
+        ),
+        estimated=False,
+    )
+
+
 class ChatGPTResponses:
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
+
+    async def count_input_tokens(
+        self, config: ModelConfig, secret: SecretStr | None, operation: Operation, instructions: str, data: dict,
+    ) -> TokenCountResult | None:
+        if secret is None:
+            return None
+        access_token = secret.get_secret_value()
+        serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        body = {
+            "model": config.model,
+            "instructions": instructions,
+            "input": [{"role": "user", "content": serialized}],
+        }
+        try:
+            async with self.client.stream(
+                "POST", RESOURCE + "/responses/input_tokens", json=body,
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=httpx.Timeout(10, connect=5),
+            ) as response:
+                if response.status_code == 401:
+                    raise ModelFailure("chatgpt_token_rejected", http_status=401)
+                if not response.is_success:
+                    return None
+                raw = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=8192):
+                    raw.extend(chunk)
+                    if len(raw) > MAX_ERROR_BYTES:
+                        return None
+                payload = _response_json(bytes(raw))
+                if isinstance(payload, dict) and type(payload.get("input_tokens")) is int:
+                    return TokenCountResult(tokens=payload["input_tokens"], source="provider_api")
+        except (httpx.RequestError, TimeoutError):
+            return None
+        except ModelFailure as exc:
+            if exc.code == "chatgpt_token_rejected":
+                raise
+            return None
+        return None
 
     async def generate(
         self, config: ModelConfig, secret: SecretStr | None, operation: Operation, instructions: str, data: dict,
@@ -99,17 +162,23 @@ class ChatGPTResponses:
         self, config: ModelConfig, secret: SecretStr | None, operation: Operation, instructions: str, data: dict,
         publish: PublishText,
     ) -> object:
-        return await self._generate(config, secret, instructions, data, publish, None)
+        return await self._generate(config, secret, instructions, data, publish, None, None)
 
     async def generate_summary_stream(
         self, config: ModelConfig, secret: SecretStr | None, operation: Operation, instructions: str, data: dict,
         publish: PublishText, publish_summary: PublishSummary,
     ) -> object:
-        return await self._generate(config, secret, instructions, data, publish, publish_summary)
+        return await self._generate(config, secret, instructions, data, publish, publish_summary, None)
+
+    async def generate_tracked(
+        self, config: ModelConfig, secret: SecretStr | None, operation: Operation, instructions: str, data: dict,
+        publish: PublishText, publish_summary: PublishSummary, publish_usage: PublishUsage,
+    ) -> object:
+        return await self._generate(config, secret, instructions, data, publish, publish_summary, publish_usage)
 
     async def _generate(
         self, config: ModelConfig, secret: SecretStr | None, instructions: str, data: dict,
-        publish: PublishText, publish_summary: PublishSummary | None,
+        publish: PublishText, publish_summary: PublishSummary | None, publish_usage: PublishUsage | None,
     ) -> object:
         if secret is None:
             raise ModelFailure("chatgpt_reconnect")
@@ -142,7 +211,7 @@ class ChatGPTResponses:
                         error = {}
                     raise _failure(response, error, sensitive, requested_summary="summary" in reasoning)
                 try:
-                    return await self._consume(response, publish, publish_summary, sensitive)
+                    return await self._consume(response, publish, publish_summary, publish_usage, sensitive)
                 except ModelFailure as exc:
                     exc.http_status = status
                     exc.detail = f"SSE 流内错误\n{exc.detail}" if exc.detail else "SSE 流内错误"
@@ -161,11 +230,15 @@ class ChatGPTResponses:
 
     @staticmethod
     async def _consume(
-        response: httpx.Response, publish: PublishText, publish_summary: PublishSummary | None, sensitive: set[str],
+        response: httpx.Response, publish: PublishText, publish_summary: PublishSummary | None,
+        publish_usage: PublishUsage | None, sensitive: set[str],
     ) -> object:
         size = 0
         chunks: list[str] = []
         summary_sizes: dict[SummaryKey, int] = {}
+        est_output_tokens = 0
+        est_reasoning_tokens = 0
+        last_emitted_est = 0
         async for payload in _stream_events(response):
             event = _response_json(payload)
             if not isinstance(event, dict):
@@ -184,6 +257,15 @@ class ChatGPTResponses:
                 delta = encoded.decode()
                 chunks.append(delta)
                 publish("output", delta)
+                if publish_usage is not None:
+                    est_output_tokens += estimate_tokens_local(delta)
+                    if est_output_tokens + est_reasoning_tokens - last_emitted_est >= 8:
+                        last_emitted_est = est_output_tokens + est_reasoning_tokens
+                        publish_usage(TokenUsage(
+                            output_tokens=last_emitted_est,
+                            reasoning_tokens=est_reasoning_tokens or None,
+                            estimated=True,
+                        ))
             elif isinstance(kind, str) and kind in _SUMMARY_EVENTS:
                 summary_kind = _SUMMARY_EVENTS[kind]
                 part = event.get("part")
@@ -207,11 +289,29 @@ class ChatGPTResponses:
                         key, summary_kind, encoded.decode() if encoded is not None else None,
                         sequence if type(sequence) is int else None,
                     ))
+                    if publish_usage is not None and summary_kind == "delta" and encoded:
+                        est_reasoning_tokens += estimate_tokens_local(encoded.decode())
+                        if est_output_tokens + est_reasoning_tokens - last_emitted_est >= 8:
+                            last_emitted_est = est_output_tokens + est_reasoning_tokens
+                            publish_usage(TokenUsage(
+                                output_tokens=last_emitted_est,
+                                reasoning_tokens=est_reasoning_tokens,
+                                estimated=True,
+                            ))
                 elif summary_kind == "delta" and encoded:
                     size += len(encoded)
                     if size > MAX_RESPONSE_BYTES:
                         raise ModelFailure("llm_context_limit")
                     publish("reasoning", encoded.decode())
+                    if publish_usage is not None:
+                        est_reasoning_tokens += estimate_tokens_local(encoded.decode())
+                        if est_output_tokens + est_reasoning_tokens - last_emitted_est >= 8:
+                            last_emitted_est = est_output_tokens + est_reasoning_tokens
+                            publish_usage(TokenUsage(
+                                output_tokens=last_emitted_est,
+                                reasoning_tokens=est_reasoning_tokens,
+                                estimated=True,
+                            ))
             elif kind == "response.output_item.done" and publish_summary is not None:
                 item = event.get("item")
                 if isinstance(item, dict) and item.get("type") == "reasoning" and isinstance(item.get("id"), str):
@@ -220,6 +320,8 @@ class ChatGPTResponses:
                 final = event.get("response")
                 if not isinstance(final, dict) or final.get("status") != "completed":
                     raise ModelFailure("llm_invalid_response")
+                if publish_usage is not None and (usage := _extract_responses_usage(final)) is not None:
+                    publish_usage(usage)
                 return _response_json("".join(chunks).encode())
             elif kind in ("response.failed", "error"):
                 final = event.get("response")
@@ -227,6 +329,8 @@ class ChatGPTResponses:
                 raise _failure(response, error if isinstance(error, dict) else {}, sensitive, in_stream=True)
             elif kind == "response.incomplete":
                 final = event.get("response")
+                if publish_usage is not None and (usage := _extract_responses_usage(final)) is not None:
+                    publish_usage(usage)
                 details = final.get("incomplete_details") if isinstance(final, dict) else None
                 limit = isinstance(details, dict) and details.get("reason") == "max_output_tokens"
                 raise ModelFailure("llm_context_limit" if limit else "llm_invalid_response")

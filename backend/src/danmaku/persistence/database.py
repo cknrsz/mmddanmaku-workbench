@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 import json
 from pathlib import Path
+import re
 from sqlite3 import SQLITE_BUSY, SQLITE_LOCKED, connect
 from tempfile import TemporaryDirectory
 
@@ -16,12 +17,14 @@ from sqlalchemy.orm import Session
 from danmaku.domain.workbench import ErrorInfo, TERMINAL_STATES, WorkbenchError
 from danmaku.domain.inputs import NormalizedItem, REPOST_NOTICE, Snapshot
 from danmaku.persistence.delivery_migration import preserve_legacy_shared_send_cooldown, retire_simulated_deliveries
+from danmaku.persistence.analysis_repository import AnalysisRunBatchRow, ProcessingPresetRow, ProcessingPresetVersionRow
 from danmaku.persistence.input_repository import source_item_data
-from danmaku.persistence.input_rows import SnapshotRow, SourcePayloadRow, SourcePullRow
+from danmaku.persistence.input_rows import ImportChunkRow, ImportRequestRow, SnapshotRow, SourcePayloadRow, SourcePullRow
+from danmaku.persistence.review_repository import BulkReceiptRow, ReviewSelectionRow
 from danmaku.persistence.send_repository import SendRepository, priority_resend_index
 from danmaku.persistence.repository import Base, TaskRow
 
-SCHEMA_VERSION = 37
+SCHEMA_VERSION = 44
 BACKUP_RETENTION_COUNT = 3
 
 
@@ -79,10 +82,21 @@ class Database:
     def _upgrade_schema(self, connection: Connection, version: int) -> dict[str, int] | None:
         self._backup_before_upgrade(version)
         if version >= 34:
+            for table in (
+                ImportRequestRow, ImportChunkRow, BulkReceiptRow, ProcessingPresetRow, ProcessingPresetVersionRow,
+                AnalysisRunBatchRow,
+            ):
+                table.__table__.create(connection, checkfirst=True)
+            ReviewSelectionRow.__table__.create(connection, checkfirst=True)
             if version == 34:
                 preserve_legacy_shared_send_cooldown(connection)
             self._add_publication_release_state(connection)
             self._add_project_repost_notice_text(connection)
+            self._add_console_usage(connection)
+            self._migrate_foreign_subtitle_keys(connection)
+            self._install_row_creation_times(connection)
+            connection.exec_driver_sql("DROP TABLE IF EXISTS review_settings")
+            self._migrate_review_current_state(connection)
             connection.execute(text("UPDATE schema_version SET version = :version WHERE id = 1"),
                                {"version": SCHEMA_VERSION})
             return None
@@ -103,11 +117,6 @@ class Database:
                 'INSERT OR IGNORE INTO send_queue (task_id) SELECT id FROM tasks '
                 "WHERE kind = 'send' AND state IN ('queued', 'running', 'pausing', 'backoff', 'paused') "
                 'ORDER BY "order"'
-            )
-        if version < 12:
-            connection.exec_driver_sql(
-                "INSERT OR IGNORE INTO review_revisions (project_id, revision) "
-                "SELECT project_id, MAX(revision) FROM review_decisions GROUP BY project_id"
             )
         if version < 15:
             connection.exec_driver_sql(
@@ -178,11 +187,15 @@ class Database:
             column["name"] == "summaries" for column in inspect(connection).get_columns("analysis_console_logs")
         ):
             connection.exec_driver_sql("ALTER TABLE analysis_console_logs ADD COLUMN summaries JSON")
+        self._add_console_usage(connection)
+        self._migrate_foreign_subtitle_keys(connection)
         connection.exec_driver_sql(
             "UPDATE analysis_console_logs "
             "SET row_created_at = CAST(strftime('%s', substr(created_at, 1, 19)) AS INTEGER) "
             "WHERE row_created_at IS NULL"
         )
+        connection.exec_driver_sql("DROP TABLE IF EXISTS review_settings")
+        self._migrate_review_current_state(connection)
         retirement = retire_simulated_deliveries(connection)
         preserve_legacy_shared_send_cooldown(connection)
         if not any(column["name"] == "simulation_retirement" for column in inspect(connection).get_columns("schema_version")):
@@ -191,6 +204,123 @@ class Database:
             UPDATE schema_version SET version = :version, simulation_retirement = :retirement WHERE id = 1
         """), {"version": SCHEMA_VERSION, "retirement": json.dumps(retirement)})
         return retirement
+
+    @staticmethod
+    def _migrate_review_current_state(connection: Connection) -> None:
+        if Database._table_exists(connection, "review_decisions"):
+            reset_scope = (
+                "AND d.revision > COALESCE((SELECT MAX(r.revision) FROM review_resets r "
+                "WHERE r.run_id = d.run_id), 0)"
+                if Database._table_exists(connection, "review_resets") else ""
+            )
+            connection.exec_driver_sql(f"""
+                WITH ranked AS (
+                    SELECT d.run_id, d.item_id, d.snapshot_id, d.selected, d.actor_id, d.changed_at,
+                           ROW_NUMBER() OVER (PARTITION BY d.run_id, d.item_id ORDER BY d.revision DESC) AS position
+                    FROM review_decisions d
+                    WHERE 1 = 1 {reset_scope}
+                )
+                INSERT OR REPLACE INTO review_selections
+                    (run_id, item_id, snapshot_id, selected, actor_id, changed_at)
+                SELECT run_id, item_id, snapshot_id, selected, actor_id, changed_at
+                FROM ranked WHERE position = 1
+            """)
+        for table in ("review_decisions", "review_revisions", "review_resets"):
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+        if Database._table_exists(connection, "review_bulk_receipts"):
+            connection.exec_driver_sql("DELETE FROM review_bulk_receipts")
+
+        def update_json(table: str, key: str, value_column: str, transform) -> None:
+            if not Database._table_exists(connection, table):
+                return
+            rows = list(connection.exec_driver_sql(f"SELECT {key}, {value_column} FROM {table}"))
+            for identifier, raw in rows:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+                if transform(data):
+                    connection.execute(text(
+                        f"UPDATE {table} SET {value_column} = :data WHERE {key} = :identifier"
+                    ), {
+                        "data": json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                        "identifier": identifier,
+                    })
+
+        def strip_review_snapshot(summary: dict) -> bool:
+            part = summary.get("part")
+            if not isinstance(part, dict) or part.get("kind") != "review":
+                return False
+            changed = "revision" in part
+            part.pop("revision", None)
+            title = part.get("title")
+            if isinstance(title, str) and title.startswith("审核另存 · "):
+                cleaned = re.sub(r" · 修订 \d+$", "", title)
+                if cleaned != title:
+                    part["title"] = cleaned
+                    changed = True
+            return changed
+
+        if Database._table_exists(connection, "source_snapshots"):
+            rows = list(connection.exec_driver_sql("SELECT id, summary FROM source_snapshots"))
+            for identifier, raw in rows:
+                summary = json.loads(raw) if isinstance(raw, str) else raw
+                if strip_review_snapshot(summary):
+                    connection.execute(text("UPDATE source_snapshots SET summary = :summary WHERE id = :identifier"), {
+                        "summary": json.dumps(summary, ensure_ascii=False, separators=(",", ":")),
+                        "identifier": identifier,
+                    })
+
+        def strip_confirmation(data: dict) -> bool:
+            review = data.get("review")
+            if not isinstance(review, dict) or "revision" not in review:
+                return False
+            review.pop("revision")
+            return True
+
+        def strip_send_batch(data: dict) -> bool:
+            return data.pop("review_revision", None) is not None
+
+        def strip_send_input(data: dict) -> bool:
+            changed = data.pop("expected_review_revision", None) is not None
+            title = data.get("title")
+            if isinstance(title, str) and title.startswith("审核另存 · "):
+                cleaned = re.sub(r" · 修订 \d+$", "", title)
+                if cleaned != title:
+                    data["title"] = cleaned
+                    changed = True
+            return changed
+
+        update_json("project_workflows", "project_id", "data", strip_confirmation)
+        update_json("send_batches", "id", "data", strip_send_batch)
+        update_json("tasks", "id", "inputs", strip_send_input)
+
+    @staticmethod
+    def _table_exists(connection: Connection, table: str) -> bool:
+        return connection.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,),
+        ).first() is not None
+
+    @staticmethod
+    def _add_console_usage(connection: Connection) -> None:
+        if "usage" not in {column["name"] for column in inspect(connection).get_columns("analysis_console_logs")}:
+            connection.exec_driver_sql("ALTER TABLE analysis_console_logs ADD COLUMN usage JSON")
+
+    @staticmethod
+    def _migrate_foreign_subtitle_keys(connection: Connection) -> None:
+        columns = (
+            ("project_workflows", "data", "japanese_subtitle_id", "foreign_subtitle_id"),
+            ("analysis_runs", "inputs", "japanese_subtitle_version_id", "foreign_subtitle_version_id"),
+            ("tasks", "inputs", "japanese_subtitle_version_id", "foreign_subtitle_version_id"),
+        )
+        for table, column, old_key, new_key in columns:
+            connection.execute(text(
+                f"UPDATE {table} SET {column} = json_set({column}, '$.{new_key}', "
+                f"json_extract({column}, '$.{old_key}')) "
+                f"WHERE json_type({column}, '$.{old_key}') IS NOT NULL "
+                f"AND json_type({column}, '$.{new_key}') IS NULL"
+            ))
+            connection.execute(text(
+                f"UPDATE {table} SET {column} = json_remove({column}, '$.{old_key}') "
+                f"WHERE json_type({column}, '$.{old_key}') IS NOT NULL"
+            ))
 
     @staticmethod
     def _add_project_repost_notice_text(connection: Connection) -> None:

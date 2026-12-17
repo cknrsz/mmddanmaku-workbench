@@ -1,5 +1,5 @@
 import { Pagination } from "./Pagination";
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import {
   ApiError, awaitingSendDecision, BilibiliAccountRole, changeDelivery, continueDeliveryQueue, Delivery, DeliveryFilter, DeliveryPage, DeliveryResolution, DeliveryStatus,
@@ -10,7 +10,17 @@ import { SendAttributes } from "./SendPreview";
 import { useRowsPerPage } from "./useRowsPerPage";
 
 const maxTrackedRows = 10;
-const deliveryRowGapRem = 0.5;
+const deliveryRowGapRem = 0.375;
+const deliveryExpandedBottomGapRem = 1.25;
+
+function deliveryRowHeightPx(rem: number) {
+  return Math.min(7.5 * rem, Math.max(4.5 * rem, window.innerHeight * 0.1 - 0.5 * rem));
+}
+
+function deliveryMaxRowHeightPx(rem: number) {
+  return 7.5 * rem;
+}
+
 const statuses: Record<DeliveryStatus, string> = {
   pending: "待投递", in_flight: "发送中", confirmed: "发送成功", failed: "失败", skipped: "已跳过", unknown: "待核对",
   withdrawn: "撤销",
@@ -31,6 +41,18 @@ type DeliveryMotion = {
   position: number;
 };
 type DeliveryView = { page?: DeliveryPage; motions: Map<string, DeliveryMotion> };
+
+export function initialDeliveryFilter(
+  projectCompleted: boolean, reviewAvailable: boolean, saved?: StatusFilter,
+): StatusFilter {
+  return saved ?? (projectCompleted ? "" : reviewAvailable ? "unknown" : "active");
+}
+
+export function deliveryCompletionSettled(
+  taskVersion: number, page: DeliveryPage | undefined, motionCount: number, loadError: boolean,
+): boolean {
+  return motionCount === 0 && (loadError || page?.task_version === taskVersion);
+}
 
 function hasDeliveryError(row: Delivery): boolean {
   if (row.status === "confirmed" || row.status === "skipped" || row.status === "withdrawn") return false;
@@ -139,7 +161,7 @@ function DeliveryDetails({ row, trigger, primaryOnly, onClose }: {
   }, [trigger]);
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-scrim p-4 sm:p-8"
+    <div data-window-control-layer="true" className="fixed inset-0 z-50 flex items-center justify-center bg-scrim p-4 sm:p-8"
       onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section role="dialog" aria-modal="true" aria-labelledby="delivery-details-title"
         className="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-line bg-panel shadow-xl"
@@ -198,6 +220,7 @@ function DeliveryDetails({ row, trigger, primaryOnly, onClose }: {
 type DeliveryPanelProps = {
   task: Task; csrf: string; onTask: (task: Task) => void; onRetry: (task: Task) => void; onUnauthorized: () => void;
   onTaskMissing: (taskId: string) => void;
+  projectCompleted?: boolean; completionSettling?: boolean; completionJustSettled?: boolean; onCompletionSettled?: () => void;
 };
 
 export function deliveryResendConfirmation(task: Task) {
@@ -210,18 +233,38 @@ export function deliveryResendConfirmation(task: Task) {
   return { title: "重新发送这条弹幕？", confirmLabel: "重新发送" };
 }
 
-export function DeliveryPanel({ dual, ...props }: DeliveryPanelProps & { dual: boolean }) {
+export function DeliveryPanel({ dual, completionSettling = false, onCompletionSettled, ...props }: DeliveryPanelProps & { dual: boolean }) {
   const [pending, setPending] = useState(false);
   const actions = { pending, setPending };
+  const settled = useRef({ key: "", columns: new Set<string>(), reported: false });
+  const reportSettled = useCallback((column: string) => {
+    if (!completionSettling || !onCompletionSettled) return;
+    const key = `${props.task.version}:${dual}`;
+    if (settled.current.key !== key) {
+      settled.current = { key, columns: new Set(), reported: false };
+    }
+    if (settled.current.reported) return;
+    settled.current.columns.add(column);
+    const required = dual ? ["primary", "secondary"] : ["all"];
+    if (required.every((name) => settled.current.columns.has(name))) {
+      settled.current.reported = true;
+      onCompletionSettled();
+    }
+  }, [completionSettling, dual, onCompletionSettled, props.task.version]);
 
   return <div className={`grid min-h-0 flex-1 gap-3 border-t pt-3 ${dual ? "grid-cols-2" : "grid-cols-1"}`}>
-    <DeliveryColumn key={dual ? "primary" : "all"} role={dual ? "primary" : undefined} {...props} {...actions} />
-    {dual && <DeliveryColumn key="secondary" role="secondary" {...props} {...actions} />}
+    <DeliveryColumn key={dual ? "primary" : "all"} role={dual ? "primary" : undefined} {...props} {...actions}
+      completionSettling={completionSettling} onCompletionSettled={() => reportSettled(dual ? "primary" : "all")} />
+    {dual && <DeliveryColumn key="secondary" role="secondary" {...props} {...actions}
+      completionSettling={completionSettling} onCompletionSettled={() => reportSettled("secondary")} />}
   </div>;
 }
 
-function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthorized, role, pending, setPending }: DeliveryPanelProps & {
+function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthorized, role, pending, setPending,
+  projectCompleted = false, completionSettling = false, completionJustSettled = false, onCompletionSettled,
+}: Omit<DeliveryPanelProps, "completionSettling" | "onCompletionSettled"> & {
   role?: BilibiliAccountRole; pending: boolean; setPending: (pending: boolean) => void;
+  completionSettling: boolean; onCompletionSettled: () => void;
 }) {
   const { confirm } = useQuestion();
   const reviewAvailable = task.progress.unknown > 0;
@@ -231,7 +274,7 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthor
   const title = `${accountLabel}投递明细`;
   const [{ status, remembered }, setFilter] = useState(() => {
     const saved = readStatusFilter(statusStorageKey);
-    const initial: StatusFilter = saved ?? (reviewAvailable ? "unknown" : "active");
+    const initial = initialDeliveryFilter(projectCompleted, reviewAvailable, saved);
     return { status: initial, remembered: saved !== undefined };
   });
   const [pageIndex, setPageIndex] = useState(0);
@@ -240,13 +283,15 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthor
   const visibleIds = useRef<string[]>([]);
   const loadedRange = useRef<string>();
   const withdrawingId = useRef<string>();
+  const completionReported = useRef<number>();
   const [refresh, setRefresh] = useState(0);
   const [loadError, setLoadError] = useState("");
+  const [loadFailedVersion, setLoadFailedVersion] = useState<number>();
   const [actionError, setActionError] = useState("");
-  const { viewport, size: pageSize, rowHeight } = useRowsPerPage(
-    6, { limit: 500, trailingGapRem: deliveryRowGapRem },
-  );
-  const cardHeight = `calc(${rowHeight} - var(--delivery-row-gap))`;
+  const { viewport, size: pageSize, rowHeight, preferredRowHeight } = useRowsPerPage(4.5, {
+    limit: 500, trailingGapRem: deliveryRowGapRem, adaptiveBottomGapRem: deliveryExpandedBottomGapRem,
+    rowHeightPx: deliveryRowHeightPx, maxRowHeightPx: deliveryMaxRowHeightPx,
+  });
   const pageNumber = Math.floor(pageIndex / pageSize) + 1;
   const totalPages = Math.ceil((page?.total_count ?? 0) / pageSize);
   const currentPage = Math.min(pageNumber, Math.max(1, totalPages));
@@ -257,6 +302,7 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthor
   const resendView = status === "withdrawn" || status === "skipped" || status === "failed";
   const animate = status === "active";
   const freshPage = page?.task_version === task.version;
+  const completionSettled = deliveryCompletionSettled(task.version, page, motions.size, loadFailedVersion === task.version);
   const needsDecision = awaitingSendDecision(task);
   const canRetry = needsDecision || (page && task.state === "failed" && task.progress.failed > 0);
 
@@ -267,13 +313,25 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthor
   }, [totalCount, withdrawing]);
 
   useEffect(() => {
-    if (remembered || resendView || (!reviewAvailable && !canRetry)) return;
+    if (projectCompleted || remembered || resendView || (!reviewAvailable && !canRetry)) return;
     const next = reviewAvailable ? "unknown" : "failed";
     if (status === next || (status === "active" && (motions.size ||
       (!loadError && (!page || page.task_version < task.version))))) return;
     setStatus(next);
     move(1);
-  }, [remembered, canRetry, reviewAvailable, task.version, status, resendView, page, motions, loadError]);
+  }, [projectCompleted, remembered, canRetry, reviewAvailable, task.version, status, resendView, page, motions, loadError]);
+
+  useLayoutEffect(() => {
+    if (!completionJustSettled || remembered || status === "") return;
+    setStatus("");
+    move(1);
+  }, [completionJustSettled, remembered, status]);
+
+  useLayoutEffect(() => {
+    if (!completionSettling || !completionSettled || completionReported.current === task.version) return;
+    completionReported.current = task.version;
+    onCompletionSettled();
+  }, [completionSettling, completionSettled, onCompletionSettled, task.version]);
 
   function setStatus(next: StatusFilter) {
     setFilter((current) => ({ ...current, status: next }));
@@ -282,6 +340,7 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthor
   useEffect(() => {
     const controller = new AbortController();
     setLoadError("");
+    setLoadFailedVersion(undefined);
     const withdrawal = withdrawingId.current;
     const track = [...new Set([...(withdrawal ? [withdrawal] : []), ...(detailsId ? [detailsId] : []),
       ...(animate ? visibleIds.current : [])])]
@@ -312,7 +371,10 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthor
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && error.status === 401) onUnauthorized();
       else if (error instanceof ApiError && error.status === 404) onTaskMissing(task.id);
-      else setLoadError(error instanceof Error ? error.message : "读取投递明细失败");
+      else {
+        setLoadFailedVersion(task.version);
+        setLoadError(error instanceof Error ? error.message : "读取投递明细失败");
+      }
     });
     return () => controller.abort();
   }, [task.id, task.version, status, pageNumber, pageSize, refresh, animate, detailsId, onTaskMissing, onUnauthorized, role]);
@@ -416,6 +478,7 @@ function DeliveryColumn({ task, csrf, onTask, onRetry, onTaskMissing, onUnauthor
       visibleRows.splice(motion.position, 0, { row: motion.row, motion });
     }
   }
+  const cardHeight = `calc(${visibleRows.length >= pageSize ? rowHeight : preferredRowHeight} - var(--delivery-row-gap))`;
 
   return <section aria-label={title} className="flex min-h-0 min-w-0 flex-col gap-2.5 text-sm">
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">

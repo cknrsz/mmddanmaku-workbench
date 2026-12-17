@@ -28,12 +28,12 @@ def find_reusable_analysis(
         if results.keys() != {key for key, _ in source}:
             continue
         chinese = _subtitle_name(repository, run.project_id, run.subtitle_version_id)
-        japanese = _subtitle_name(repository, run.project_id, run.japanese_subtitle_version_id)
-        if (run.subtitle_version_id and chinese is None) or (run.japanese_subtitle_version_id and japanese is None):
+        foreign = _subtitle_name(repository, run.project_id, run.foreign_subtitle_version_id)
+        if (run.subtitle_version_id and chinese is None) or (run.foreign_subtitle_version_id and foreign is None):
             continue
         config = run.config
         candidate = ReusableAnalysis(
-            run_id=run.id, project_name=project_name, chinese_subtitle=chinese, japanese_subtitle=japanese,
+            run_id=run.id, project_name=project_name, chinese_subtitle=chinese, foreign_subtitle=foreign,
             model=config.model if config else None, thinking_enabled=config.thinking_enabled if config else None,
             reasoning_effort=config.reasoning_effort if config and config.supports_reasoning_effort else None,
         )

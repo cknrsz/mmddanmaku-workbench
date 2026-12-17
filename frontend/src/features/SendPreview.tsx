@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   ApiError, BilibiliSettings, createSend, getBilibiliSettings, getSendPreview, SendItem,
   SendPreview as Preview, SendPreviewItem, SendReplacement, Task,
@@ -24,6 +24,7 @@ export function SendAttributes({ item, accountRole = item.account_role }: {
 
 export function SendPreviewRow({ item }: { item: SendPreviewItem }) {
   return <li className="break-words rounded-md border border-line bg-panel px-3 py-2">
+    {item.source_name && <div className="text-xs text-ink-muted">{item.source_name}</div>}
     <div>{item.text}</div><SendAttributes item={item} />
     {item.level_skip && <p className="text-warning">账号等级不足，将跳过该弹幕</p>}
   </li>;
@@ -48,10 +49,11 @@ export function SendPreviewWarnings({ preview }: {
 }
 
 export function SendPreview({
-  projectId, runId, revision, reviewConfirmation, csrf, sendInQueue, publishAt, replaces,
-  onSendConflict, onCreated, onUnauthorized, onStale, onReplacementConflict,
+  projectId, runId, reviewConfirmation, csrf, sendInQueue, publishAt, replaces,
+  onSendConflict, onCreated, onUnauthorized, onStale, onReplacementConflict, recordSelector,
 }: {
-  projectId: string; runId: string; revision: number; csrf: string;
+  projectId: string; runId: string; csrf: string;
+  recordSelector?: ReactNode;
   reviewConfirmation: string | null;
   sendInQueue: boolean; onSendConflict: () => void;
   publishAt?: number | null;
@@ -82,7 +84,7 @@ export function SendPreview({
     async function loadPreview() {
       pageCursor = undefined;
       const first = await getSendPreview(projectId, runId, undefined, controller.signal);
-      if (first.revision !== revision || first.review_confirmation !== reviewConfirmation) return first;
+      if (first.review_confirmation !== reviewConfirmation) return first;
 
       const items = [...first.items];
       let nextCursor = first.next_cursor;
@@ -108,7 +110,7 @@ export function SendPreview({
       else setError(error instanceof Error ? error.message : "读取投递预览失败");
     });
     return () => controller.abort();
-  }, [projectId, runId, revision, reviewConfirmation, refresh, onUnauthorized]);
+  }, [projectId, runId, reviewConfirmation, refresh, onUnauthorized]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -129,7 +131,7 @@ export function SendPreview({
   }, [settingsRefresh, onUnauthorized]);
 
   const accountId = settings?.configured ? settings.account_id : null;
-  const reviewCurrent = !!reviewConfirmation && !!preview && preview.revision === revision &&
+  const reviewCurrent = !!reviewConfirmation && !!preview &&
     preview.review_confirmation === reviewConfirmation;
   const canSubmit = !sendInQueue && reviewCurrent && !!preview &&
     !!preview.selected_count && !preview.outside_count && !preview.uploader_owner_unknown
@@ -173,11 +175,11 @@ export function SendPreview({
     setError("");
     const accountKey = primaryOnly ? `${accountId}:primary-only` : confirmation.secondary_account_id
       ? `${accountId}:${confirmation.secondary_account_id}:${confirmation.secondary_level}` : accountId;
-    const storageKey = `danmaku:send:${projectId}:${runId}:${revision}:${reviewConfirmation}:live:${accountKey}:lv=${confirmation.primary_level}`;
+    const storageKey = `danmaku:send:${projectId}:${runId}:${reviewConfirmation}:live:${accountKey}:lv=${confirmation.primary_level}`;
     try {
       const key = sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
       sessionStorage.setItem(storageKey, key);
-      const task = await createSend(projectId, runId, revision, reviewConfirmation, key, csrf, confirmation, replaces);
+      const task = await createSend(projectId, runId, reviewConfirmation, key, csrf, confirmation, replaces);
       sessionStorage.removeItem(storageKey);
       if (mounted.current) onCreated(task);
     } catch (error) {
@@ -186,7 +188,7 @@ export function SendPreview({
         sessionStorage.removeItem(storageKey);
         setConfirmed(false);
         if (mounted.current) onSendConflict();
-      } else if (error instanceof ApiError && ["revision_conflict", "review_confirmation_changed"].includes(error.code ?? "")) {
+      } else if (error instanceof ApiError && error.code === "review_confirmation_changed") {
         sessionStorage.removeItem(storageKey);
         onStale();
       } else if (error instanceof ApiError && error.code === "publication_queue_changed" && replaces) {
@@ -210,29 +212,37 @@ export function SendPreview({
   }
 
   return <section aria-label="投递预览" className="flex min-h-0 flex-1 flex-col items-start gap-3 rounded-lg border border-line bg-canvas p-4 text-sm">
-    {error && <p role="alert" className="shrink-0 text-danger">{error}</p>}
-    {!preview && (error ? <button className="secondary shrink-0" onClick={() => {
-      setError("");
-      setRefresh((value) => value + 1);
-    }}>重新读取预览</button> : <p role="status">正在读取投递预览…</p>)}
-    {preview && <>
-      <div className="w-full shrink-0 space-y-2 break-words">
-        {(preview.source_parts ?? [preview.source]).map((part, index, parts) => <p key={index}>
-          <strong>源片{parts.length > 1 ? index + 1 : ""}</strong>{" "}
-          {"bvid" in part
-            ? `${part.bvid} P${part.page} · ${part.video_title?.trim() || part.title.trim() || "未记录标题"} · ${formatDuration(part.duration_ms)}`
-            : `CID ${part.cid} · 片长未知`}
-        </p>)}
-        <p><strong>目标</strong> {preview.target.bvid} P{preview.target.page} · {preview.target.title} · {formatDuration(preview.target.duration_ms)}</p>
-        {preview.duration_mismatch_message && <p className="text-warning">
-          {preview.duration_mismatch_message}请核对弹幕是否对齐。
-        </p>}
-        <p>审核修订 {preview.revision} · 整个运行已选 {preview.selected_count} 条 · 效果不支持将计为失败 {preview.unsupported_count} 条</p>
-        <p>重复投递将跳过 {preview.duplicate_count} 条 · 缺少稳定弹幕 ID 将计为失败 {preview.unstable_count} 条</p>
-        {preview.outside_count > 0 && <p role="alert" className="text-danger">
-          {preview.outside_count} 条已选弹幕超出视频时间轴。请返回审核调整偏移或取消勾选相关条目。
-        </p>}
+    <div className="flex w-full shrink-0 flex-col-reverse gap-3 lg:flex-row lg:items-start lg:justify-between">
+      <div className="min-w-0 flex-1 space-y-2 break-words">
+        {error && <p role="alert" className="text-danger">{error}</p>}
+        {!preview && (error ? <button className="secondary" onClick={() => {
+          setError("");
+          setRefresh((value) => value + 1);
+        }}>重新读取预览</button> : <p role="status">正在读取投递预览…</p>)}
+        {preview && <>
+          {(preview.source_parts ?? [preview.source]).map((part, index, parts) => <p key={index}>
+            <strong>来源{parts.length > 1 ? index + 1 : ""}</strong>{" "}
+            {"bvid" in part
+              ? `${part.bvid} P${part.page} · ${part.video_title?.trim() || part.title.trim() || "未记录标题"} · ${formatDuration(part.duration_ms)}`
+              : "kind" in part && part.kind === "review" ? part.title
+                : "kind" in part && part.kind === "manual" ? `${part.title} · 手动添加`
+                  : "kind" in part ? `${part.title} · ${part.format.toUpperCase()} · 片长未知` : `CID ${part.cid} · 片长未知`}
+          </p>)}
+          {preview.has_notice && <p className="text-warning">已选中 1 条转载公告</p>}
+          <p><strong>目标</strong> {preview.target.bvid} P{preview.target.page} · {preview.target.title} · {formatDuration(preview.target.duration_ms)}</p>
+          {preview.duration_mismatch_message && <p className="text-warning">
+            {preview.duration_mismatch_message}请核对弹幕是否对齐。
+          </p>}
+          <p>整个运行已选 {preview.selected_count} 条 · 效果不支持将计为失败 {preview.unsupported_count} 条</p>
+          <p>重复投递将跳过 {preview.duplicate_count} 条 · 缺少稳定弹幕 ID 将计为失败 {preview.unstable_count} 条</p>
+          {preview.outside_count > 0 && <p role="alert" className="text-danger">
+            {preview.outside_count} 条已选弹幕超出视频时间轴。请返回审核调整偏移或取消勾选相关条目。
+          </p>}
+        </>}
       </div>
+      {recordSelector && <div className="ml-auto max-w-full shrink-0 self-end lg:self-start">{recordSelector}</div>}
+    </div>
+    {preview && <>
       {preview.items.length > 0 && <ul
         aria-label={preview.outside_count ? "越界弹幕" : "真实投递已选弹幕"}
         tabIndex={0}

@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
+import re
 from random import uniform
 from typing import Literal, Protocol
 
@@ -147,7 +148,8 @@ def normalize_send_effects(item: SendItem) -> SendItem:
 
 
 def has_stable_send_key(item: SendItem) -> bool:
-    return item.stable_key.startswith("id:") or item.stable_key == REPOST_NOTICE.source_key
+    return (item.stable_key.startswith("id:") or item.stable_key == REPOST_NOTICE.source_key
+            or re.fullmatch(r"local:[0-9a-f]{32}:[0-9]{5}", item.stable_key) is not None)
 
 
 def delivery_preflight_error(item: SendItem, confirmed: set[str]) -> str | None:
@@ -346,43 +348,39 @@ class Sending:
 
     def _selection(
         self, repository: Repository, actor: Principal, project_id: str, run_id: str,
-        expected_revision: int | None = None,
     ):
         project = require_project(repository, actor, project_id)
         run = review_run(repository, project_id, run_id)
-        revision = repository.review_revision(project_id)
-        if expected_revision is not None and expected_revision != revision:
-            raise WorkbenchError(409, "revision_conflict", "审核版本已更新")
         snapshot = repository.snapshot(project_id, run.snapshot_id)
         assert snapshot is not None
         parts = repository.video_parts(project_id)
-        if parts is not None and (snapshot.mode == "mock" or parts.mode == "bilibili"):
+        if parts is not None and (snapshot.mode in {"mock", "local"} or parts.mode == "bilibili"):
             target = parts.target
         elif snapshot.mode == "mock" and self.mock_part is not None:
             target = self.mock_part(project.target_bvid, project.target_page)
         else:
             raise WorkbenchError(409, "target_part_missing", "项目缺少已解析的目标分 P")
-        duration = snapshot.part.duration_ms
-        frozen = [
-            (freeze_item(item, offset_ms), item.diagnostic != "outside_video"
-             and 0 <= item.time_ms and (duration is None or item.time_ms < duration))
-            for item, offset_ms in repository.selected_items(run)
-        ]
+        frozen = []
+        for item, offset_ms in repository.selected_items(run):
+            duration = snapshot.item_duration(item.source_key)
+            source_valid = (item.diagnostic != "outside_video" and item.time_ms >= 0
+                            and (duration is None or item.time_ms < duration))
+            frozen.append((freeze_item(item, offset_ms), source_valid))
         frozen.sort(key=lambda entry: (entry[0].time_ms, entry[0].item_id))
         items = [item for item, _ in frozen]
         outside = [item for item, source_valid in frozen if not source_valid
                    or not 0 <= item.time_ms < target.duration_ms]
         live_target = parts is not None and parts.mode == "bilibili"
-        return run, revision, snapshot, target, items, outside, live_target
+        return run, snapshot, target, items, outside, live_target
 
     def preview(
         self, actor: Principal, project_id: str, run_id: str, cursor: str | None, limit: int,
     ) -> SendPreview:
         with self.database() as repository:
-            run, revision, snapshot, target, selected, outside, live_target = self._selection(
+            run, snapshot, target, selected, outside, live_target = self._selection(
                 repository, actor, project_id, run_id,
             )
-            confirmation = self.review_confirmation(repository, project_id, run_id, revision)
+            confirmation = self.review_confirmation(repository, project_id, run_id)
             source = snapshot.part
             source_parts = [source]
             if snapshot.members:
@@ -416,15 +414,17 @@ class Sending:
             level = secondary.level if secondary else None
             for record in repository.send_queue_records(actor.id, project_id):
                 batch = repository.send_batch(record.task.id)
-                if batch.run_id != run_id or batch.review_revision != revision or outside:
+                if batch.run_id != run_id or outside:
                     continue
                 if record.task.error and record.task.error.code == UPLOADER_RECONFIRMATION_REQUIRED:
                     continue
                 checkpoint = record.task.checkpoint
                 assert isinstance(checkpoint, SendCheckpoint)
+                rows = repository.deliveries(batch.id, None, "", record.task.progress.total)
+                if not self._same_frozen_selection([row.item for row in rows], selected):
+                    continue
                 secondary_id = None if checkpoint.primary_only else batch.secondary_account_id
                 level = level if secondary is not None and secondary.account_id == secondary_id else None
-                rows = repository.deliveries(batch.id, None, "", record.task.progress.total)
                 roles = {
                     row.item.item_id: (
                         "primary" if checkpoint.primary_only and row.status == "pending"
@@ -442,27 +442,29 @@ class Sending:
             samples = outside or selected
             preflight = Counter(delivery_preflight_error(item, keys) for item in selected
                                 if not (uploader_skip and item.checkbox_type))
-            scope = ["send-preview", project_id, run_id, str(revision), confirmation or "",
+            scope = ["send-preview", project_id, run_id, confirmation or "",
                      "live", secondary_id or "", str(level), owner_id or "", account_id or "",
                      str(primary_level), str(uses_saved_time)]
             after = decode_cursor(scope, cursor, valid_id=lambda value: value.isascii() and value.isdecimal()
                                   and len(value) <= 12 and 0 < int(value) < len(samples))
             start = int(after) if after else 0
             shown = [SendPreviewItem(**(item.model_dump() | {
+                "source_name": snapshot.item_origin(item.item_id),
                 "account_role": roles.get(item.item_id), "level_skip": item.item_id in level_skips,
             })) for item in samples[start:start + limit]]
             end = start + len(shown)
             next_cursor = encode_cursor(scope, str(end)) if end < len(samples) else None
             cues = []
-            preview_subtitle_id = run.subtitle_version_id or run.japanese_subtitle_version_id
+            preview_subtitle_id = run.subtitle_version_id or run.foreign_subtitle_version_id
             if shown and preview_subtitle_id:
                 timestamp = shown[0].time_ms
                 near = (cue for cue in repository.cues(preview_subtitle_id)
                         if cue.start_ms <= timestamp + 5000 and cue.end_ms >= timestamp - 5000)
                 cues = sorted(near, key=lambda cue: (cue.start_ms, cue.order))[:5]
             mismatch = duration_mismatch_message(source, target)
-            return SendPreview(revision=revision, review_confirmation=confirmation,
+            return SendPreview(review_confirmation=confirmation,
                                source=source, source_parts=source_parts, target=target,
+                               has_notice=any(i.checkbox_type == 4 for i in selected),
                                selected_count=len(selected),
                                outside_count=len(outside), unsupported_count=preflight["unsupported_effect"],
                                live_target=live_target, duration_mismatch_message=mismatch,
@@ -475,10 +477,20 @@ class Sending:
                                items=shown, next_cursor=next_cursor, cues=cues)
 
     @staticmethod
-    def review_confirmation(repository: Repository, project_id: str, run_id: str, revision: int) -> str | None:
+    def _same_frozen_selection(frozen: list[SendItem], current: list[SendItem]) -> bool:
+        def identity(item: SendItem):
+            return (item.item_id, item.delivery_key, item.time_ms, item.text, item.font_size, item.color_rgb,
+                    item.mode, item.checkbox_type, item.effect_differences)
+
+        return len(frozen) == len(current) and all(
+            identity(left) == identity(right) for left, right in zip(frozen, current)
+        )
+
+    @staticmethod
+    def review_confirmation(repository: Repository, project_id: str, run_id: str) -> str | None:
         workflow = repository.workflow(project_id)
         review = workflow.review if workflow else None
-        if review is None or (review.run_id, review.revision) != (run_id, revision):
+        if review is None or review.run_id != run_id:
             return None
         return review.token
 
@@ -488,11 +500,11 @@ class Sending:
     ) -> tuple[SendBatch, list[Delivery]]:
         if repository.has_project_send_in_queue(project_id):
             raise WorkbenchError(409, "send_active", "投递任务正在进行，请先取消该投递")
-        run, revision, _, target, selected, outside, live_target = self._selection(
-            repository, actor, project_id, command.run_id, command.expected_review_revision,
+        run, _, target, selected, outside, live_target = self._selection(
+            repository, actor, project_id, command.run_id,
         )
         if (command.review_confirmation is None
-                or command.review_confirmation != self.review_confirmation(repository, project_id, run.id, revision)):
+                or command.review_confirmation != self.review_confirmation(repository, project_id, run.id)):
             raise WorkbenchError(409, "review_confirmation_changed", "审核确认已过期，请重新确认投递预览")
         if not selected:
             raise WorkbenchError(409, "empty_selection", "此运行没有已勾选的弹幕")
@@ -528,7 +540,7 @@ class Sending:
                     and (confirmation.secondary_account_id, confirmation.secondary_level) != (secondary_id, level))):
             raise WorkbenchError(409, "send_accounts_changed", "发送账号或等级已更新，请重新确认投递预览")
         keys = repository.live_send_keys(project_id, target.cid)
-        batch = SendBatch(id=task_id, run_id=run.id, review_revision=revision, target=target,
+        batch = SendBatch(id=task_id, run_id=run.id, target=target,
                           account_id=account.account_id, secondary_account_id=secondary_id)
         deliveries = []
         levels: dict[BilibiliAccountRole, int | None] = {"primary": account.level}

@@ -10,7 +10,7 @@ NumericId = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,19}$")]
 TaskState = Literal[
     "queued", "running", "backoff", "pausing", "paused", "cancelling", "cancelled", "succeeded", "failed", "needs_review",
 ]
-TaskKind = Literal["download", "classify", "send"]
+TaskKind = Literal["download", "import", "classify", "send"]
 TERMINAL_STATES = {"succeeded", "failed", "cancelled", "needs_review"}
 TaskView = Literal["attention", "history"]
 TASK_HISTORY_STATES = TERMINAL_STATES - {"needs_review"}
@@ -24,6 +24,7 @@ class ProjectTaskState(NamedTuple):
     send_needs_review: bool
     send_partial_failure: bool
     creation_order: int
+    analysis_trial: bool = False
 
 
 class Command(BaseModel):
@@ -110,13 +111,68 @@ class TaskCreate(Command):
 
 
 ReasoningEffort = Literal["low", "high", "max"]
+BatchMode = Literal["single", "auto"]
+TokenCountSource = Literal["provider_api", "local_estimate"]
+LimitSource = Literal["provider_catalog", "known_model", "conservative_default"]
+
+
+class TokenUsage(BaseModel):
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    context_tokens: int | None = None
+    estimated: bool = False
+    input_source: TokenCountSource | None = None
+    batch_index: int | None = None
+    batch_count: int | None = None
+    cumulative_input_tokens: int | None = None
+    cumulative_output_tokens: int | None = None
+
+
+class FirstSample(Command):
+    mode: Literal["first"] = "first"
+    count: Annotated[int, Field(strict=True, ge=1, le=200)] = 20
+
+
+class RandomSample(Command):
+    mode: Literal["random"] = "random"
+    count: Annotated[int, Field(strict=True, ge=1, le=200)] = 20
+    seed: Annotated[int, Field(strict=True, ge=0, le=2**31 - 1)] | None = None
+
+
+class TimeRangeSample(Command):
+    mode: Literal["time_range"] = "time_range"
+    start_ms: Annotated[int, Field(strict=True, ge=0, le=9_007_199_254_740_991)]
+    end_ms: Annotated[int, Field(strict=True, ge=0, le=9_007_199_254_740_991)]
+    max_count: Annotated[int, Field(strict=True, ge=1, le=200)] = 200
+
+    @model_validator(mode="after")
+    def check_range(self):
+        if self.start_ms > self.end_ms:
+            raise ValueError("start_ms must be <= end_ms")
+        return self
+
+
+SampleSelection = Annotated[FirstSample | RandomSample | TimeRangeSample, Field(discriminator="mode")]
+
+
+class SampleRecord(BaseModel):
+    mode: Literal["first", "random", "time_range"]
+    count: int | None = None
+    seed: int | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    max_count: int | None = None
+    total_items: int
+    sampled_count: int
+    item_ids: list[str]
 
 
 class ClassifyCreate(Command):
     kind: Literal["classify"]
     snapshot_id: ResourceId
     subtitle_version_id: ResourceId | None = None
-    japanese_subtitle_version_id: ResourceId | None = None
+    foreign_subtitle_version_id: ResourceId | None = None
     skip_analysis: Annotated[bool, Field(strict=True)] = False
     # Deprecated analysis reuse command retained for existing API callers.
     reuse_run_id: ResourceId | None = Field(default=None, json_schema_extra={"deprecated": True})
@@ -124,21 +180,38 @@ class ClassifyCreate(Command):
     reasoning_effort: ReasoningEffort | None = Field(
         default=None, json_schema_extra={"deprecated": True},
     )
+    preset_id: ResourceId | None = None
+    preset_version: Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)] | None = None
+    run_requirements: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
+    trial: Annotated[bool, Field(strict=True)] = False
+    sample: SampleSelection | None = None
+    batch_mode: BatchMode = "single"
+    force_single_batch: Annotated[bool, Field(strict=True)] = False
 
     @model_validator(mode="after")
     def check_model_version(self):
         if self.reuse_run_id is not None:
             if self.skip_analysis or any(value is not None for value in (
                 self.llm_config_version, self.reasoning_effort, self.subtitle_version_id,
-                self.japanese_subtitle_version_id,
-            )):
+                self.foreign_subtitle_version_id, self.preset_id, self.preset_version,
+                self.run_requirements, self.sample,
+            )) or self.trial or self.batch_mode != "single" or self.force_single_batch:
                 raise ValueError("reusing analysis uses the source run's subtitles and model")
             return self
-        if self.skip_analysis and self.llm_config_version is not None:
-            raise ValueError("skipping analysis does not accept a model version")
-        if self.skip_analysis and self.reasoning_effort is not None:
-            raise ValueError("skipping analysis does not accept a reasoning effort")
-        if not self.skip_analysis and self.llm_config_version is None:
+        if self.skip_analysis:
+            if any(value is not None for value in (
+                self.llm_config_version, self.reasoning_effort, self.preset_id, self.preset_version,
+                self.run_requirements, self.sample,
+            )) or self.trial or self.batch_mode != "single" or self.force_single_batch:
+                raise ValueError("skipping analysis does not accept model, preset, or trial parameters")
+            return self
+        if self.batch_mode == "auto" and self.force_single_batch:
+            raise ValueError("batch_mode auto cannot be combined with force_single_batch")
+        if self.preset_version is not None and self.preset_id is None:
+            raise ValueError("preset_version requires preset_id")
+        if self.sample is not None and not self.trial:
+            raise ValueError("sample selection is only valid for trial runs")
+        if self.llm_config_version is None:
             raise ValueError("smart analysis requires a model version")
         return self
 
@@ -174,7 +247,6 @@ class SendConfirmation(Command):
 class SendCreate(Command):
     kind: Literal["send"]
     run_id: ResourceId
-    expected_review_revision: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
     review_confirmation: ResourceId | None = None
     replaces: SendReplacement | None = None
     confirmation: SendConfirmation
@@ -252,6 +324,10 @@ class AnalysisCheckpoint(DownloadCheckpoint):
     run_id: str
     analysis_skipped: bool = False
     analysis_reused: bool = False
+    trial: bool = False
+    total_batches: int = 1
+    in_flight_batch: int | None = None
+    token_usage: TokenUsage | None = None
 
 
 class SendAccountProgress(BaseModel):
@@ -315,13 +391,18 @@ class Task(BaseModel):
     error: ErrorInfo | None = None
 
 
+class ImportOrigin(Command):
+    kind: Literal["import"]
+    title: str
+
+
 class TaskRecord(BaseModel):
     task: Task
     created_by: str
     idempotency_key: str
-    inputs: TaskCommand | LegacyClassifyCreate
-    source_bvid: Bvid
-    source_page: PageNumber
+    inputs: TaskCommand | LegacyClassifyCreate | ImportOrigin
+    source_bvid: Bvid | None
+    source_page: PageNumber | None
     secondary_confirmation_explicit: bool | None = Field(default=None, exclude=True)
     attempts: int = 0
     terminal_batch_error: bool = False

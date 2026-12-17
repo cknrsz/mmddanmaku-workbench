@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import sqlite3
 from threading import Barrier
@@ -20,8 +21,7 @@ def get_review(client, endpoint, run, **filters):
 
 
 def patch_review(client, endpoint, run, revision, ids, selected, headers):
-    return client.patch(endpoint, json={"run_id": run, "expected_revision": revision,
-                                        "item_ids": ids, "selected": selected}, headers=headers)
+    return client.patch(endpoint, json={"run_id": run, "item_ids": ids, "selected": selected}, headers=headers)
 
 
 def test_failed_runs_are_diagnostic_only_and_excluded_from_review_pagination(tmp_path):
@@ -72,9 +72,9 @@ def test_failed_runs_are_diagnostic_only_and_excluded_from_review_pagination(tmp
         item = get_review(client, review, skipped)["items"][0]["item_id"]
         with client.app.state.review.database(write=True) as repository:
             legacy = repository.run(project, latest_failed)
-            assert repository.save_review_text(legacy, 1, item, "合成历史改写")
+            assert repository.save_review_text(legacy, item, "合成历史改写")
 
-        change = {"run_id": latest_failed, "expected_revision": 1}
+        change = {"run_id": latest_failed}
         failures = [
             client.get(review, params={"run_id": latest_failed}),
             patch_review(client, review, latest_failed, 1, [item], True, headers),
@@ -83,18 +83,16 @@ def test_failed_runs_are_diagnostic_only_and_excluded_from_review_pagination(tmp
             }),
             client.patch(f"{review}/text", headers=headers, json={**change, "item_id": item, "text": "合成改写"}),
             client.post(f"{review}/reset", headers=headers, json=change),
-            client.put(f"{endpoint}/workflow/review", headers=headers, json={"run_id": latest_failed, "revision": 1}),
+            client.put(f"{endpoint}/workflow/review", headers=headers, json={"run_id": latest_failed}),
             client.get(f"{endpoint}/send-preview", params={"run_id": latest_failed}),
             client.post(f"{endpoint}/tasks", headers={**headers, "Idempotency-Key": "synthetic-rejected-send"}, json={
-                "kind": "send", "run_id": latest_failed, "expected_review_revision": 1,
+                "kind": "send", "run_id": latest_failed,
                 "confirmation": {"target_cid": "502", "account_id": "104"},
             }),
         ]
         for response in failures:
             assert response.status_code == 409, response.text
             assert response.json()["error"]["code"] == "analysis_required"
-        with client.app.state.review.database() as repository:
-            assert repository.review_revision(project) == 1
         with sqlite3.connect(tmp_path / "workbench.sqlite3") as connection:
             assert connection.execute(
                 "SELECT text FROM review_texts WHERE run_id = ? AND item_id = ?", (latest_failed, item),
@@ -102,12 +100,11 @@ def test_failed_runs_are_diagnostic_only_and_excluded_from_review_pagination(tmp
         assert client.get(f"{endpoint}/inputs").json()["workflow"]["review"] is None
         assert not client.get(f"{endpoint}/tasks", params={"kind": "send"}).json()["items"]
 
-        for revision, run in enumerate((skipped, succeeded), start=1):
-            assert get_review(client, review, run)["revision"] == revision
-            changed = patch_review(client, review, run, revision, [item], True, headers)
-            assert changed.status_code == 200 and changed.json()["revision"] == revision + 1
+        for run in (skipped, succeeded):
+            changed = patch_review(client, review, run, 0, [item], True, headers)
+            assert changed.status_code == 200
             ready = client.put(f"{endpoint}/workflow/review", headers=headers,
-                               json={"run_id": run, "revision": revision + 1})
+                               json={"run_id": run})
             assert ready.status_code == 200
             assert client.get(f"{endpoint}/send-preview", params={"run_id": run}).status_code == 200
 
@@ -143,9 +140,9 @@ def test_skip_analysis_defaults_to_all_selected_and_persists_review(tmp_path):
         assert all(row["selected"] and row["classification"] is None for row in page["items"])
         item = page["items"][1]["item_id"]
         assert patch_review(client, endpoint, run, 0, [item], False, headers).json() == {
-            "revision": 1, "changed_count": 1, "selected_count": 1,
+            "changed_count": 1, "selected_count": 1,
         }
-        assert client.put(f"{project_url}/workflow/review", json={"run_id": run, "revision": 1},
+        assert client.put(f"{project_url}/workflow/review", json={"run_id": run},
                           headers=headers).status_code == 200
         preview = client.get(f"{project_url}/send-preview", params={"run_id": run})
         assert preview.status_code == 200 and preview.json()["selected_count"] == 1
@@ -155,10 +152,139 @@ def test_skip_analysis_defaults_to_all_selected_and_persists_review(tmp_path):
         page = get_review(client, endpoint, run, selected=False)
         assert [(row["item_id"], row["selection_source"]) for row in page["items"]] == [(item, "manual")]
         assert classify(client, project, body, headers).json() == task
-        reset = client.post(f"{endpoint}/reset", json={"run_id": run, "expected_revision": 1}, headers=headers)
-        assert reset.json() == {"revision": 2, "changed_count": 1, "selected_count": 2}
+        reset = client.post(f"{endpoint}/reset", json={"run_id": run}, headers=headers)
+        assert reset.json() == {"changed_count": 1, "selected_count": 2}
         assert not get_review(client, endpoint, run, selected=False)["items"]
     assert not model.calls
+
+
+def test_review_selection_keeps_only_current_row_across_toggles_and_reset(tmp_path):
+    with app_with_inputs(tmp_path, [source("合成弹幕", 1000, 0)]) as client:
+        headers = connect_session(client)
+        project = create_project(client, headers)
+        snapshot = download(client, project, headers).json()["id"]
+        wait_task(client, snapshot, "succeeded")
+        path = f"{API}/projects/{project}"
+        endpoint = f"{path}/review"
+        run = classify(client, project, {"kind": "classify", "snapshot_id": snapshot, "skip_analysis": True},
+                       headers).json()["id"]
+        item = get_review(client, endpoint, run)["items"][0]["item_id"]
+
+        for selected in (False, True, False, False):
+            response = patch_review(client, endpoint, run, 0, [item], selected, headers)
+            assert response.status_code == 200
+            with sqlite3.connect(tmp_path / "workbench.sqlite3") as connection:
+                assert connection.execute(
+                    "SELECT selected FROM review_selections WHERE run_id = ? AND item_id = ?", (run, item),
+                ).fetchall() == [(int(selected),)]
+
+        client.patch(f"{endpoint}/text", headers=headers, json={"run_id": run, "item_id": item, "text": "合成改写"})
+        client.patch(f"{endpoint}/offset", headers=headers, json={
+            "run_id": run, "item_id": item, "offset_ms": 250, "apply_to_following": False,
+        })
+        reset = client.post(f"{endpoint}/reset", json={"run_id": run}, headers=headers)
+        assert reset.json() == {"changed_count": 1, "selected_count": 1}
+        row = get_review(client, endpoint, run)["items"][0]
+        assert (row["selected"], row["selection_source"], row["text"], row["offset_ms"]) == (
+            True, "suggestion", "合成改写", 250,
+        )
+        with sqlite3.connect(tmp_path / "workbench.sqlite3") as connection:
+            assert connection.execute("SELECT COUNT(*) FROM review_selections").fetchone() == (0,)
+
+
+def test_v43_upgrade_keeps_only_latest_review_state(tmp_path):
+    with app_with_inputs(tmp_path, [source("第一条", 1000, 0), source("第二条", 2000, 1)]) as client:
+        headers = connect_session(client)
+        project = create_project(client, headers)
+        snapshot = download(client, project, headers).json()["id"]
+        wait_task(client, snapshot, "succeeded")
+        path = f"{API}/projects/{project}"
+        endpoint = f"{path}/review"
+        run = classify(client, project, {"kind": "classify", "snapshot_id": snapshot, "skip_analysis": True},
+                       headers).json()["id"]
+        items = [row["item_id"] for row in get_review(client, endpoint, run)["items"]]
+        client.patch(f"{endpoint}/text", headers=headers, json={
+            "run_id": run, "item_id": items[0], "text": "保留改写",
+        })
+        client.patch(f"{endpoint}/offset", headers=headers, json={
+            "run_id": run, "item_id": items[0], "offset_ms": 125, "apply_to_following": False,
+        })
+        confirmation = client.put(f"{path}/workflow/review", headers=headers, json={"run_id": run}).json()
+        derived = client.post(f"{path}/snapshots/from-review", headers=headers | {"Idempotency-Key": "derive"},
+                              json={"run_id": run}).json()["id"]
+        wait_task(client, derived, "succeeded")
+        with client.app.state.tasks.database() as repository:
+            run_row = repository.run(project, run)
+            snapshot_id = run_row.snapshot_id
+
+    database = tmp_path / "workbench.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE review_selections")
+        connection.executescript("""
+            CREATE TABLE review_decisions (
+                project_id TEXT NOT NULL, revision INTEGER NOT NULL, item_id TEXT NOT NULL,
+                run_id TEXT NOT NULL, snapshot_id TEXT NOT NULL, selected BOOLEAN NOT NULL,
+                actor_id TEXT NOT NULL, changed_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, revision, item_id)
+            );
+            CREATE TABLE review_revisions (project_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+            CREATE TABLE review_resets (
+                run_id TEXT NOT NULL, revision INTEGER NOT NULL, actor_id TEXT NOT NULL,
+                changed_at TEXT NOT NULL, PRIMARY KEY (run_id, revision)
+            );
+        """)
+        connection.executemany(
+            "INSERT INTO review_decisions VALUES (?, ?, ?, ?, ?, ?, 'local-owner', '2026-01-01T00:00:00+00:00')", [
+                (project, 1, items[0], run, snapshot_id, 0),
+                (project, 3, items[0], run, snapshot_id, 1),
+                (project, 1, items[1], run, snapshot_id, 0),
+            ],
+        )
+        connection.execute(
+            "INSERT INTO review_resets VALUES (?, 2, 'local-owner', '2026-01-01T00:00:00+00:00')", (run,),
+        )
+        connection.execute("INSERT INTO review_revisions VALUES (?, 3)", (project,))
+        workflow = json.loads(connection.execute(
+            "SELECT data FROM project_workflows WHERE project_id = ?", (project,),
+        ).fetchone()[0])
+        workflow["review"] = {**confirmation["review"], "revision": 3}
+        connection.execute("UPDATE project_workflows SET data = ? WHERE project_id = ?", (json.dumps(workflow), project))
+        summary = json.loads(connection.execute(
+            "SELECT summary FROM source_snapshots WHERE id = ?", (derived,),
+        ).fetchone()[0])
+        summary["part"]["title"] = "审核另存 · P1 · 修订 3"
+        summary["part"]["revision"] = 3
+        connection.execute("UPDATE source_snapshots SET summary = ? WHERE id = ?", (json.dumps(summary), derived))
+        connection.execute("UPDATE tasks SET inputs = json_set(inputs, '$.title', ?) WHERE id = ?", (
+            "审核另存 · P1 · 修订 3", derived,
+        ))
+        connection.execute("UPDATE schema_version SET version = 43")
+
+    with open_client(tmp_path) as client:
+        headers = connect_session(client)
+        page = get_review(client, f"{path}/review", run)
+        assert [(row["item_id"], row["selected"], row["selection_source"]) for row in page["items"]] == [
+            (items[0], True, "manual"), (items[1], True, "suggestion"),
+        ]
+        assert (page["items"][0]["text"], page["items"][0]["offset_ms"]) == ("保留改写", 125)
+        restored = client.get(f"{path}/inputs").json()["workflow"]["review"]
+        assert restored == {"run_id": run, "token": confirmation["review"]["token"]}
+        derived_row = client.get(f"{path}/snapshots/{derived}/items").json()["items"][0]
+        assert derived_row["text"] == "保留改写" and derived_row["time_ms"] == 1125
+
+    with sqlite3.connect(database) as connection:
+        for table in ("review_decisions", "review_revisions", "review_resets"):
+            assert connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,),
+            ).fetchone() is None
+        assert connection.execute("SELECT COUNT(*) FROM review_selections").fetchone() == (1,)
+        summary = json.loads(connection.execute(
+            "SELECT summary FROM source_snapshots WHERE id = ?", (derived,),
+        ).fetchone()[0])
+        assert summary["part"]["title"] == "审核另存 · P1" and "revision" not in summary["part"]
+        task_inputs = json.loads(connection.execute("SELECT inputs FROM tasks WHERE id = ?", (derived,)).fetchone()[0])
+        assert task_inputs["title"] == "审核另存 · P1"
+        assert Path(str(database) + ".v43.bak").is_file()
 
 
 def test_review_text_persists_and_is_used_for_search_and_preview(tmp_path):
@@ -173,11 +299,11 @@ def test_review_text_persists_and_is_used_for_search_and_preview(tmp_path):
         run = classify(client, project, {"kind": "classify", "snapshot_id": snapshot, "skip_analysis": True},
                        headers).json()["id"]
         item = get_review(client, endpoint, run)["items"][0]
-        command = {"run_id": run, "expected_revision": 0, "item_id": item["item_id"], "text": "合成改写"}
+        command = {"run_id": run, "item_id": item["item_id"], "text": "合成改写"}
         assert client.patch(f"{endpoint}/text", json={**command, "text": "  "}, headers=headers).status_code == 422
         response = client.patch(f"{endpoint}/text", json=command, headers=headers)
-        assert response.json() == {"revision": 1, "changed_count": 1, "selected_count": 1}
-        assert client.patch(f"{endpoint}/text", json=command, headers=headers).status_code == 409
+        assert response.json() == {"changed_count": 1, "selected_count": 1}
+        assert client.patch(f"{endpoint}/text", json=command, headers=headers).json()["changed_count"] == 0
 
     with app_with_inputs(tmp_path, samples) as client:
         headers = connect_session(client)
@@ -187,10 +313,16 @@ def test_review_text_persists_and_is_used_for_search_and_preview(tmp_path):
         preview = client.get(f"{project_url}/send-preview", params={"run_id": run})
         assert preview.status_code == 200, preview.text
         assert preview.json()["items"][0]["text"] == "合成改写"
-        command["expected_revision"] = 1
+        bulk = {"run_id": run, "filters": {"q": "改写"}, "action": "replace",
+                "find": "改写", "replacement": "原文"}
+        url = endpoint + "/bulk-text/preview"
+        protected = client.post(url, headers=headers, json=bulk).json()
+        assert protected["conflicts"] == 1 and protected["changed"] == 0
+        override = client.post(url, headers=headers, json=bulk | {"include_edited": True}).json()
+        assert override["sample"][0]["after"] == "合成原文"
         assert client.patch(f"{endpoint}/text", json=command, headers=headers).json()["changed_count"] == 0
         command["text"] = None
-        assert client.patch(f"{endpoint}/text", json=command, headers=headers).json()["revision"] == 2
+        assert client.patch(f"{endpoint}/text", json=command, headers=headers).json()["changed_count"] == 1
         assert get_review(client, endpoint, run)["items"] == [item]
 
 
@@ -243,8 +375,8 @@ def test_nearby_subtitles_deduplicate_by_track_exact_range_and_plaintext(tmp_pat
         body = {"kind": "classify", "snapshot_id": snapshot,
                 "subtitle_version_id": upload.json()["subtitle_version_id"], "llm_config_version": 0}
         if not legacy:
-            body["japanese_subtitle_version_id"] = upload_subtitle(
-                client, project, headers, [(1, 3, same), (1, 3, f"<i>{same}</i>")], "japanese.srt",
+            body["foreign_subtitle_version_id"] = upload_subtitle(
+                client, project, headers, [(1, 3, same), (1, 3, f"<i>{same}</i>")], "foreign.srt",
             )
         run = classify(client, project, body, headers).json()["id"]
         wait_task(client, run, "succeeded")
@@ -303,7 +435,7 @@ def test_review_filters_evidence_and_run_isolation(tmp_path):
                 repository.session.get(ClassificationRow, (inputs.id, case.id)).result = case.model_dump()
 
         page = get_review(client, endpoint, run)
-        assert page["revision"] == 0 and page["selected_count"] == 1
+        assert page["selected_count"] == 2
         first_page = get_review(client, endpoint, run, limit=1)
         assert first_page["has_needs_review"] is True
         assert [row["item_id"] for row in first_page["items"]] == [keys[0]]
@@ -311,7 +443,7 @@ def test_review_filters_evidence_and_run_isolation(tmp_path):
         for category, expected in (("other", [keys[1], keys[5]]), ("translation", [keys[0]]),
                                    ("needs_review", keys[2:5])):
             assert [row["item_id"] for row in get_review(client, endpoint, run, category=category)["items"]] == expected
-        assert [row["selected"] for row in page["items"]] == [False, True, False, False, False, False, False]
+        assert [row["selected"] for row in page["items"]] == [False, True, False, False, False, True, False]
         assert page["items"][5]["font_size"] == 18
         first = page["items"][0]
         assert first["classification"]["reason"] == "合成理由"
@@ -321,50 +453,42 @@ def test_review_filters_evidence_and_run_isolation(tmp_path):
         filtered = get_review(client, endpoint, run, category="needs_review",
                               selected=False, q=LABELED[3][0][:4])
         assert [row["item_id"] for row in filtered["items"]] == [keys[3]]
-        assert filtered["selected_count"] == 1
-        assert [row["item_id"] for row in get_review(client, endpoint, run, selected=True)["items"]] == [keys[1]]
+        assert filtered["selected_count"] == 2
+        assert [row["item_id"] for row in get_review(client, endpoint, run, selected=True)["items"]] == [keys[1], keys[5]]
         assert not get_review(client, endpoint, run, q="%")["items"]
         assert client.get(endpoint, params={"run_id": run, "q": "x" * 201}).status_code == 422
         assert patch_review(client, endpoint, run, 0, [keys[0]], True, {}).status_code == 403
-        assert patch_review(client, endpoint, run, 0, [keys[5]], True, headers).json() == {
-            "revision": 1, "changed_count": 1, "selected_count": 2,
+        assert patch_review(client, endpoint, run, 0, [keys[0]], True, headers).json() == {
+            "changed_count": 1, "selected_count": 3,
         }
-        assert patch_review(client, endpoint, run, 1, [keys[5], keys[5]], True, headers).json() == {
-            "revision": 1, "changed_count": 0, "selected_count": 2,
+        assert patch_review(client, endpoint, run, 1, [keys[0], keys[0]], True, headers).json() == {
+            "changed_count": 0, "selected_count": 3,
         }
         assert patch_review(client, endpoint, run, 1, [keys[1], "missing"], False, headers).status_code == 404
 
         rerun = classify(client, project, body, headers, key="alternate").json()["id"]
         wait_task(client, rerun, "succeeded")
         new = get_review(client, endpoint, rerun)
-        assert new["revision"] == 1
         assert all(row["selection_source"] == "suggestion" for row in new["items"])
         old = get_review(client, endpoint, run)
-        assert old["items"][5]["selected"] and old["items"][5]["selection_source"] == "manual"
+        assert old["items"][0]["selected"] and old["items"][0]["selection_source"] == "manual"
         assert old["items"][0]["classification"] == first["classification"]
         assert old["items"][1]["selected"]
+        assert old["items"][5]["selected"] and old["items"][5]["selection_source"] == "suggestion"
 
         other_project = create_project(client, headers, name="另一个合成项目")
         other_endpoint = f"{API}/projects/{other_project}/review"
         assert client.get(other_endpoint, params={"run_id": run}).status_code == 404
         assert patch_review(client, other_endpoint, run, 1, [keys[0]], False, headers).status_code == 404
 
-        reset = client.post(f"{endpoint}/reset", json={"run_id": run, "expected_revision": 1}, headers=headers)
+        reset = client.post(f"{endpoint}/reset", json={"run_id": run}, headers=headers)
         assert reset.status_code == 200, reset.text
-        assert reset.json() == {"revision": 2, "changed_count": 1, "selected_count": 1}
+        assert reset.json() == {"changed_count": 1, "selected_count": 2}
         small = get_review(client, endpoint, run)["items"][5]
-        assert not small["selected"] and small["selection_source"] == "suggestion"
-
-        path = f"{API}/settings"
-        assert client.get(path).json()["review"] == {"uncheck_small_by_default": True}
-        update = {"review": {"uncheck_small_by_default": False}}
-        assert client.put(path, headers=headers, json=update).json()["review"] == update["review"]
-        assert client.put(path, headers=headers, json=update).status_code == 200
-        page = get_review(client, endpoint, run, selected=True)
-        assert page["revision"] == 3
-        assert [row["item_id"] for row in page["items"]] == [keys[1], keys[5]]
-        assert patch_review(client, endpoint, run, 2, [keys[5]], False, headers).status_code == 409
-        assert patch_review(client, endpoint, run, 3, [keys[5]], False, headers).status_code == 200
+        assert small["selected"] and small["selection_source"] == "suggestion"
+        assert patch_review(client, endpoint, run, 2, [keys[5]], False, headers).json() == {
+            "changed_count": 1, "selected_count": 1,
+        }
         manual = get_review(client, endpoint, run)["items"][5]
         assert not manual["selected"] and manual["selection_source"] == "manual"
 
@@ -400,23 +524,21 @@ def test_bulk_review_selection_matches_all_filters_across_pages(tmp_path):
         unselected, edited = [row["item_id"] for row in first["items"][:2]]
         assert patch_review(client, endpoint, run, 0, [unselected], False, headers).status_code == 200
         edit = client.patch(f"{endpoint}/text", headers=headers, json={
-            "run_id": run, "expected_revision": 1, "item_id": edited, "text": "合成改写",
+            "run_id": run, "item_id": edited, "text": "合成改写",
         })
         assert edit.status_code == 200
         query = "已经知道"
 
         def bulk(revision, prior_selected, selected, q=query):
             return client.patch(f"{endpoint}/selection", headers=headers, json={
-                "run_id": run, "expected_revision": revision,
+                "run_id": run,
                 "filters": {"category": "other", "selected": prior_selected, "q": q}, "selected": selected,
             })
 
-        stale = bulk(1, True, False)
-        assert stale.status_code == 409 and stale.json()["error"]["code"] == "revision_conflict"
-        assert bulk(2, True, False, "无匹配").json() == {"revision": 2, "changed_count": 0, "selected_count": 598}
-        assert bulk(2, True, False).json() == {"revision": 3, "changed_count": 597, "selected_count": 1}
-        assert bulk(3, True, False).json() == {"revision": 3, "changed_count": 0, "selected_count": 1}
-        assert bulk(3, False, True).json() == {"revision": 4, "changed_count": 598, "selected_count": 599}
+        assert bulk(1, True, False, "无匹配").json() == {"changed_count": 0, "selected_count": 598}
+        assert bulk(1, True, False).json() == {"changed_count": 597, "selected_count": 1}
+        assert bulk(1, True, False).json() == {"changed_count": 0, "selected_count": 1}
+        assert bulk(1, False, True).json() == {"changed_count": 598, "selected_count": 599}
 
         first = get_review(client, endpoint, run, category="other", selected=True, q=query, limit=500)
         assert len(first["items"]) == 500 and first["next_cursor"]
@@ -426,7 +548,7 @@ def test_bulk_review_selection_matches_all_filters_across_pages(tmp_path):
         assert all(row["selected"] and row["selection_source"] == "manual" for row in second["items"])
         outside = get_review(client, endpoint, run, category="translation")["items"]
         assert len(outside) == 1 and not outside[0]["selected"] and outside[0]["selection_source"] == "suggestion"
-        assert bulk(4, True, False, "合成改写").json() == {"revision": 5, "changed_count": 1, "selected_count": 598}
+        assert bulk(1, True, False, "合成改写").json() == {"changed_count": 1, "selected_count": 598}
 
 
 def test_bulk_needs_review_selection_across_pages(tmp_path):
@@ -435,11 +557,11 @@ def test_bulk_needs_review_selection_across_pages(tmp_path):
         project, run = populate_large_run(client, headers, extra_count=501, diagnostic="needs_review")
         endpoint = f"{API}/projects/{project}/review"
         response = client.patch(f"{endpoint}/selection", headers=headers, json={
-            "run_id": run, "expected_revision": 0, "selected": True,
+            "run_id": run, "selected": True,
             "filters": {"category": "needs_review", "selected": False, "q": "已经知道"},
         })
         assert response.status_code == 200, response.text
-        assert response.json() == {"revision": 1, "changed_count": 501, "selected_count": 501}
+        assert response.json() == {"changed_count": 501, "selected_count": 501}
         remaining = get_review(client, endpoint, run, category="needs_review", selected=False)
         assert remaining["items"] == [] and remaining["has_needs_review"] is True
 
@@ -479,24 +601,18 @@ def test_review_10000_items_concurrent_changes_and_restart(tmp_path):
                 assert response.json()["error"]["code"] == "database_busy"
                 assert response.json()["error"]["retryable"]
                 responses[index] = patch_review(client, endpoint, run, 0, first_ids[index], False, headers)
-        assert sorted(response.status_code for response in responses) == [200, 409]
-        winner = next(index for index, response in enumerate(responses) if response.status_code == 200)
-        assert responses[1 - winner].json()["error"]["code"] == "revision_conflict"
-        assert responses[winner].json()["changed_count"] == 100
-        second = patch_review(client, endpoint, run, 1, first_ids[1 - winner][:1], False, headers)
-        assert second.json()["revision"] == 2
+        assert [response.status_code for response in responses] == [200, 200]
+        assert [response.json()["changed_count"] for response in responses] == [100, 100]
 
     client = open_client(tmp_path)
     with client:
         connect_session(client)
         for index, params in enumerate([{}, {"cursor": tokens[0]}]):
             page = get_review(client, endpoint, run, limit=100, **params)
-            assert page["revision"] == 2
-            expected_count = 100 if index == winner else 1
-            assert sum(row["selection_source"] == "manual" for row in page["items"]) == expected_count
+            assert sum(row["selection_source"] == "manual" for row in page["items"]) == 100
             assert all(not row["selected"] for row in page["items"] if row["selection_source"] == "manual")
         with sqlite3.connect(tmp_path / "workbench.sqlite3") as connection:
-            assert connection.execute("SELECT COUNT(*) FROM review_decisions").fetchone() == (101,)
+            assert connection.execute("SELECT COUNT(*) FROM review_selections").fetchone() == (200,)
 
 
 @pytest.mark.parametrize("version", [3, 19, 20, 25])
@@ -514,12 +630,10 @@ def test_upgrade_preserves_run_and_creates_backup(tmp_path, monkeypatch, version
             if version == 19:
                 item = get_review(client, endpoint, run)["items"][0]["item_id"]
                 assert patch_review(client, endpoint, run, 0, [item], True, headers).status_code == 200
-                assert client.post(f"{endpoint}/reset", json={"run_id": run, "expected_revision": 1},
+                assert client.post(f"{endpoint}/reset", json={"run_id": run},
                                    headers=headers).status_code == 200
     path = tmp_path / "workbench.sqlite3"
     with sqlite3.connect(path) as connection:
-        if version == 3:
-            connection.execute("DROP TABLE review_decisions")
         connection.execute("DROP TABLE review_offsets")
         connection.execute("DROP TABLE review_texts")
         connection.execute("UPDATE schema_version SET version = ?", (version,))
@@ -528,7 +642,6 @@ def test_upgrade_preserves_run_and_creates_backup(tmp_path, monkeypatch, version
     with client:
         headers = connect_session(client)
         page = get_review(client, endpoint, run)
-        assert page["revision"] == (2 if version == 19 else 0)
         row = page["items"][0]
         assert row["offset_ms"] == 0
         assert row["classification"]["category"] == "translation" and not row["selected"]
@@ -539,3 +652,56 @@ def test_upgrade_preserves_run_and_creates_backup(tmp_path, monkeypatch, version
         assert backup.execute("SELECT version FROM schema_version").fetchone() == (version,)
         columns = backup.execute("PRAGMA table_info(analysis_runs)").fetchall()
         assert next(column[3] for column in columns if column[1] == "subtitle_version_id") == (version < 20)
+
+
+def test_generic_filter_review_defaults_filtering_bulk_selection_export_and_send_preview(tmp_path):
+    items = [
+        source("正常讨论", 1000, 1),
+        source("加群广告", 2000, 2),
+        source("不确定含义", 3000, 3),
+    ]
+    with app_with_inputs(tmp_path, items) as client:
+        headers = connect_session(client)
+        project, base = prepare(client, headers)
+        preset = client.post(f"{API}/presets", headers=headers, json={
+            "format_version": 1, "name": "广告过滤", "operations": ["filter"],
+            "subtitle_policy": "none", "instructions": "过滤广告",
+        }).json()
+        run = classify(client, project, {
+            "kind": "classify", "snapshot_id": base["snapshot_id"], "llm_config_version": 0,
+            "preset_id": preset["id"],
+        }, headers, key="generic-rev").json()["id"]
+        wait_task(client, run, "succeeded")
+
+        endpoint = f"{API}/projects/{project}/review"
+        page = get_review(client, endpoint, run)
+        assert page["selected_count"] == 1
+        assert page["has_needs_review"] is True
+        assert [(row["text"], row["classification"]["decision"], row["selected"]) for row in page["items"]] == [
+            ("正常讨论", "keep", True),
+            ("加群广告", "exclude", False),
+            ("不确定含义", "review", False),
+        ]
+
+        # Filter by decision and needs_review.
+        assert [r["text"] for r in get_review(client, endpoint, run, decision="exclude")["items"]] == ["加群广告"]
+        assert [r["text"] for r in get_review(client, endpoint, run, decision="review")["items"]] == ["不确定含义"]
+        assert [r["text"] for r in get_review(client, endpoint, run, category="needs_review")["items"]] == ["不确定含义"]
+
+        # Bulk select decision=review across pages.
+        bulk = client.patch(f"{endpoint}/selection", headers=headers, json={
+            "run_id": run,
+            "filters": {"decision": "review"}, "selected": True,
+        })
+        assert bulk.status_code == 200 and bulk.json()["selected_count"] == 2
+
+        # Export & send preview agree on selected items.
+        preview_export = client.post(f"{API}/projects/{project}/exports/preview", headers=headers, json={
+            "run_id": run, "format": "json",
+            "original_text": False, "original_time": False, "selected_only": True, "compatible_only": False,
+        }).json()
+        assert preview_export["count"] == 2
+
+        send_preview = client.get(f"{API}/projects/{project}/send-preview", params={"run_id": run}).json()
+        assert send_preview["selected_count"] == 2
+        assert [item["text"] for item in send_preview["items"]] == ["正常讨论", "不确定含义"]

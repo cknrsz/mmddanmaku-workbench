@@ -5,10 +5,46 @@ from typing import Literal, Protocol, runtime_checkable
 from pydantic import SecretStr
 
 from danmaku.domain.analysis import ModelConfig, Operation
+from danmaku.domain.workbench import LimitSource, TokenCountSource, TokenUsage
 
 ModelText = Literal["reasoning", "output"]
 PublishText = Callable[[ModelText, str], None]
+PublishUsage = Callable[[TokenUsage], None]
 SummaryKey = tuple[str, int]
+
+
+def estimate_tokens_local(text: str) -> int:
+    """Estimate BPE tokens calibrated for Chinese/ASCII/JSON payloads."""
+    if not text:
+        return 0
+    total = 0.0
+    for ch in text:
+        code = ord(ch)
+        if code <= 127:
+            if ch in '{}[]":,':
+                total += 0.65
+            elif ch.isspace():
+                total += 0.25
+            else:
+                total += 0.32
+        elif 0x4E00 <= code <= 0x9FFF or 0x3040 <= code <= 0x30FF or 0xFF00 <= code <= 0xFFEF:
+            total += 0.65
+        else:
+            total += 0.85
+    return max(1, int(total * 1.10 + 0.999))
+
+
+@dataclass(frozen=True)
+class TokenCountResult:
+    tokens: int
+    source: TokenCountSource
+
+
+@dataclass(frozen=True)
+class ModelLimits:
+    input_token_limit: int
+    output_token_limit: int
+    source: LimitSource
 
 
 @dataclass(frozen=True)
@@ -65,4 +101,21 @@ class SummaryStreamingModelProvider(StreamingModelProvider, Protocol):
     async def generate_summary_stream(
         self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
         instructions: str, data: dict, publish: PublishText, publish_summary: PublishSummary,
+    ) -> object: ...
+
+
+@runtime_checkable
+class TokenCountingProvider(Protocol):
+    async def count_input_tokens(
+        self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
+        instructions: str, data: dict,
+    ) -> TokenCountResult | None: ...
+
+
+@runtime_checkable
+class UsageTrackingModelProvider(ModelProvider, Protocol):
+    async def generate_tracked(
+        self, config: ModelConfig, secret: SecretStr | None, operation: Operation,
+        instructions: str, data: dict, publish: PublishText, publish_summary: PublishSummary,
+        publish_usage: PublishUsage,
     ) -> object: ...

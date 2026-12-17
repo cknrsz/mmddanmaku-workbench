@@ -4,8 +4,7 @@ import {
 } from "../api/workbench";
 
 export const settingsSections = {
-  llm: "弹幕LLM分析",
-  review: "审核设置",
+  llm: "LLM模型配置",
   sending: "弹幕投递",
 };
 export type SettingsSection = keyof typeof settingsSections;
@@ -21,11 +20,10 @@ export type SettingsDraft = {
   llm: {
     provider: "deepseek" | "openai_compatible" | "chatgpt_subscription" | "google_ai_studio";
     compatible: { baseUrl: string | null; model: string } | null;
-    thinking: boolean; effort: ReasoningEffort; requirements: string; key: string; removeKey: boolean;
+    thinking: boolean; effort: ReasoningEffort; key: string; removeKey: boolean;
     chatGPT: { accountId: string | null; model: string; effort: ChatGPTEffort | null };
     google: { model: string; effort: GoogleThinking | null; models: GoogleModel[] | null };
   };
-  review: SettingsView["review"];
   sending: {
     itemMin: string; itemMax: string; rateLimit: string; dualAccountEnabled: boolean;
     repostNoticeEnabled: boolean; repostNoticeText: string;
@@ -73,7 +71,7 @@ export function makeSettingsDraft(settings: SettingsView): SettingsDraft {
       compatible: provider === "openai_compatible"
         ? { baseUrl: settings.llm.base_url, model: settings.llm.model } : null,
       thinking: chatGPT || settings.llm.thinking_enabled, effort: chatGPT ? "high" : settings.llm.reasoning_effort,
-      requirements: settings.llm.extra_requirements, key: "", removeKey: false,
+      key: "", removeKey: false,
       chatGPT: {
         accountId: settings.llm.chatgpt_account_id ?? null,
         model: chatGPT ? settings.llm.model : "", effort: settings.llm.chatgpt_effort ?? null,
@@ -83,7 +81,6 @@ export function makeSettingsDraft(settings: SettingsView): SettingsDraft {
         effort: settings.llm.google_thinking ?? null, models: null,
       },
     },
-    review: { ...settings.review },
     sending: {
       itemMin: String(timing.item_min_seconds), itemMax: String(timing.item_max_seconds),
       rateLimit: String(timing.rate_limit_seconds), dualAccountEnabled: timing.dual_account_enabled,
@@ -100,14 +97,13 @@ function intervalInSeconds(value: string) {
 export function reviewSettingsDraft(saved: SettingsView, draft: SettingsDraft) {
   const update: SettingsUpdate = {};
   const errors: Partial<Record<SettingsSection, string>> = {};
-  const { provider, compatible, thinking, effort, requirements, key, removeKey, chatGPT, google } = draft.llm;
+  const { provider, compatible, thinking, effort, key, removeKey, chatGPT, google } = draft.llm;
   const cleanedKey = key.trim();
-  const cleanedRequirements = requirements.trim();
   const savedChatGPT = saved.llm.provider === "chatgpt_subscription";
   if (provider === "google_ai_studio") {
     const same = saved.llm.provider === provider && google.model === saved.llm.model &&
       google.effort === (saved.llm.google_thinking ?? null);
-    if (!same || cleanedKey || removeKey || cleanedRequirements !== saved.llm.extra_requirements) {
+    if (!same || cleanedKey || removeKey) {
       const selected = google.models?.find((model) => model.id === google.model);
       if (removeKey && !same) {
         errors.llm = "请先保存当前模型和思考设置，再删除 Google 密钥。";
@@ -116,26 +112,24 @@ export function reviewSettingsDraft(saved: SettingsView, draft: SettingsDraft) {
       } else {
         update.llm = {
           provider, base_url: null, model: google.model, google_thinking: google.effort,
-          extra_requirements: cleanedRequirements,
           ...(removeKey ? { remove_api_key: true } : cleanedKey ? { api_key: cleanedKey } : {}),
         };
       }
     }
   } else if (provider === "chatgpt_subscription") {
     if (!savedChatGPT || chatGPT.accountId !== saved.llm.chatgpt_account_id || chatGPT.model !== saved.llm.model ||
-        chatGPT.effort !== (saved.llm.chatgpt_effort ?? null) || cleanedRequirements !== saved.llm.extra_requirements) {
+        chatGPT.effort !== (saved.llm.chatgpt_effort ?? null)) {
       if (!chatGPT.accountId || !chatGPT.model) {
         errors.llm = "请登录 ChatGPT 并选择模型。";
       } else {
         update.llm = {
           provider, base_url: null, model: chatGPT.model, chatgpt_account_id: chatGPT.accountId,
           chatgpt_effort: chatGPT.effort, thinking_enabled: chatGPT.effort !== null && chatGPT.effort !== "none",
-          extra_requirements: cleanedRequirements,
         };
       }
     }
   } else if (provider !== modelProvider(saved) || thinking !== saved.llm.thinking_enabled || effort !== saved.llm.reasoning_effort ||
-      cleanedRequirements !== saved.llm.extra_requirements || cleanedKey || removeKey) {
+      cleanedKey || removeKey) {
     const target = provider === "openai_compatible"
       ? compatible : { baseUrl: deepSeekEndpoint(saved), model: DEEPSEEK_MODEL };
     if (!target?.baseUrl) {
@@ -143,14 +137,10 @@ export function reviewSettingsDraft(saved: SettingsView, draft: SettingsDraft) {
     } else {
       update.llm = {
         provider: "openai_compatible", base_url: target.baseUrl, model: target.model,
-        thinking_enabled: thinking, reasoning_effort: effort, extra_requirements: cleanedRequirements,
+        thinking_enabled: thinking, reasoning_effort: effort,
         ...(removeKey ? { remove_api_key: true } : cleanedKey ? { api_key: cleanedKey } : {}),
       };
     }
-  }
-
-  if (draft.review.uncheck_small_by_default !== saved.review.uncheck_small_by_default) {
-    update.review = draft.review;
   }
 
   const { itemMin, itemMax, rateLimit, dualAccountEnabled, repostNoticeEnabled, repostNoticeText } = draft.sending;

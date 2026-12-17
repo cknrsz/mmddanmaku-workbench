@@ -11,7 +11,7 @@ interface PaginationProps {
 export function Pagination({ label, page, totalPages, disabled, onPageChange }: PaginationProps) {
   const [draft, setDraft] = useState<string | null>(null);
   const buttonClass = "secondary inline-grid size-8 place-items-center p-0";
-  const symbolClass = "-translate-y-[3px] text-2xl leading-none";
+  const symbolClass = "-translate-y-[0.1875rem] text-2xl leading-none";
   const pageClass = "relative -top-px inline-block h-5 rounded border px-0.5 text-center align-middle font-semibold leading-none tabular-nums";
   const pageStyle = { width: `calc(${Math.max(2, String(totalPages).length)}ch + 0.5rem)` };
 

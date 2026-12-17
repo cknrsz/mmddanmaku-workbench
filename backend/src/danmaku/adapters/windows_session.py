@@ -7,7 +7,13 @@ from threading import Event, Thread
 
 
 @contextmanager
-def watch_session_end(ended: Event, finished: Event):
+def watch_session_end(ended: Event, finished: Event, *, on_end=None, wait_timeout: float = 12.0):
+    """Listen for logoff/shutdown broadcasts and wake the shutdown owners.
+
+    ``on_end`` is invoked once on the listener thread for a real session end so
+    a visible window can close without showing its normal close confirmation.
+    """
+
     user = ctypes.WinDLL("user32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     window_proc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
@@ -39,6 +45,8 @@ def watch_session_end(ended: Event, finished: Event):
     user.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
     user.DispatchMessageW.restype = ctypes.c_ssize_t
 
+    called = Event()
+
     @window_proc
     def handle(hwnd, message, wparam, lparam):
         if message == 0x0011:  # WM_QUERYENDSESSION
@@ -46,7 +54,14 @@ def watch_session_end(ended: Event, finished: Event):
         if message == 0x0016:  # WM_ENDSESSION
             if wparam:
                 ended.set()
-                finished.wait(3)
+                if not called.is_set():
+                    called.set()
+                    if on_end is not None:
+                        try:
+                            on_end()
+                        except Exception:
+                            pass
+                finished.wait(wait_timeout)
             return 0
         if message == 0x0002:  # WM_DESTROY
             user.PostQuitMessage(0)

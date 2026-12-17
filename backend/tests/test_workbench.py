@@ -247,7 +247,7 @@ def test_task_views_keep_paused_downloads_and_old_sends_reachable(tmp_path):
             cid_source = TaskCreate(kind="download", mode="bilibili", source_cid="42")
             seed(repository, "old-cid", cid_source, "paused", DownloadCheckpoint(completed_batches=2))
             send = SendRequest(
-                kind="send", run_id="synthetic-run", expected_review_revision=0,
+                kind="send", run_id="synthetic-run",
                 confirmation=SendConfirmation(target_cid="42", account_id="73"),
             )
             seed(repository, "send-needs-review", send, "needs_review", SendCheckpoint(batch_id="synthetic-review"))

@@ -17,7 +17,8 @@
 import { useId, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import { cx } from "./motion/cx";
-import { usePullCord } from "./motion/use-pull-cord";
+import { PULL_CORD_TOP_CLIP, usePullCord } from "./motion/use-pull-cord";
+import { useUiScale } from "../../uiScale";
 
 type ThemeMode = "light" | "dark";
 type AssetGroup = "back" | "body" | "brows" | "eyes" | "mouths" | "tints" | "hair" | "extras";
@@ -259,6 +260,7 @@ export function PullCord({
   avatarWidth = 58.8,
 }: PullCordProps) {
   const patternId = useId().replace(/:/g, "");
+  const scale = useUiScale();
   const [selection, setSelection] = useState(() => ({ assets, portrait: nextPortrait(assets) }));
   if (selection.assets !== assets) {
     setSelection({ assets, portrait: nextPortrait(assets) });
@@ -275,53 +277,55 @@ export function PullCord({
   // Shift the visible rope endpoint up to meet the portrait's hair.
   const attachOffset = faceHeight / 2 - faceHeight * 0.09;
   const { path, x, y, handleInteraction } = usePullCord({
-    onPull, length, threshold, attachOffset, onGesture: shufflePortrait,
+    onPull, length, threshold, attachOffset, onGesture: shufflePortrait, scale,
   });
+  const cordHeight = (length + 64) * scale;
+  const patternSize = 9.1 * scale;
 
   return (
     <div
       className={cx("relative inline-block w-12 select-none", className)}
-      style={{ height: length + 64 }}
+      style={{ height: cordHeight, clipPath: PULL_CORD_TOP_CLIP }}
     >
       <svg
         aria-hidden="true"
         className="pointer-events-none absolute left-0 top-0 overflow-visible"
-        width={48}
-        height={length + 64}
+        width={48 * scale}
+        height={cordHeight}
       >
         <defs>
           <pattern
             id={`${patternId}-hemp`}
-            width="9.1"
-            height="9.1"
+            width={patternSize}
+            height={patternSize}
             patternUnits="userSpaceOnUse"
             patternTransform="rotate(40)"
           >
-            <rect width="9.1" height="9.1" fill="#d0a373" />
-            <path d="M 0 0 V 9.1" stroke="#795337" strokeWidth="1.82" opacity="0.72" />
-            <path d="M 2.8 0 V 9.1" stroke="#f0c99a" strokeWidth="1.26" opacity="0.92" />
-            <path d="M 6.3 0 V 9.1" stroke="#ac7c52" strokeWidth="0.77" opacity="0.65" />
+            <rect width={patternSize} height={patternSize} fill="#d0a373" />
+            <path d={`M 0 0 V ${patternSize}`} stroke="#795337" strokeWidth={1.82 * scale} opacity="0.72" />
+            <path d={`M ${2.8 * scale} 0 V ${patternSize}`} stroke="#f0c99a" strokeWidth={1.26 * scale} opacity="0.92" />
+            <path d={`M ${6.3 * scale} 0 V ${patternSize}`} stroke="#ac7c52" strokeWidth={0.77 * scale} opacity="0.65" />
           </pattern>
         </defs>
         {/* Thick outlined, diagonally wound hemp rope (not a flat line). */}
-        <motion.path d={path} fill="none" stroke="#32251d" strokeWidth={7.35} strokeLinecap="round" />
-        <motion.path d={path} fill="none" stroke="#bc8959" strokeWidth={5.81} strokeLinecap="round" />
-        <motion.path d={path} fill="none" stroke={`url(#${patternId}-hemp)`} strokeWidth={5.18} strokeLinecap="round" />
-        <motion.path d={path} fill="none" stroke="#f5cda0" strokeWidth={0.7} strokeLinecap="round" opacity={0.22} />
+        <motion.path d={path} fill="none" stroke="#32251d" strokeWidth={7.35 * scale} strokeLinecap="round" />
+        <motion.path d={path} fill="none" stroke="#bc8959" strokeWidth={5.81 * scale} strokeLinecap="round" />
+        <motion.path d={path} fill="none" stroke={`url(#${patternId}-hemp)`} strokeWidth={5.18 * scale} strokeLinecap="round" />
+        <motion.path d={path} fill="none" stroke="#f5cda0" strokeWidth={0.7 * scale} strokeLinecap="round" opacity={0.22} />
       </svg>
       <motion.button
         type="button"
         aria-label={label}
         {...handleInteraction}
-        style={{ x, y, top: length - 10, left: 14 }}
+        style={{ x, y, top: (length - 10) * scale, left: 14 * scale }}
         className="pointer-events-auto absolute grid size-5 cursor-grab touch-none place-items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent-focus focus-visible:ring-offset-2 focus-visible:ring-offset-canvas active:cursor-grabbing"
       >
         {handle ?? (
           <span
             className="pointer-events-auto absolute left-1/2 top-1/2 block cursor-grab active:cursor-grabbing"
             style={{
-              width: avatarWidth,
-              height: faceHeight,
+              width: avatarWidth * scale,
+              height: faceHeight * scale,
               transform: "translate(-50%, -50%)",
               touchAction: "none",
             }}

@@ -31,12 +31,15 @@ from danmaku.adapters.google_ai import GoogleAI
 from danmaku.adapters.https import HttpsClient
 from danmaku.adapters.instance_lock import data_directory_lock
 from danmaku.adapters.llm import ChatCompletions, SyntheticModel
+from danmaku.adapters.import_parser import parse_import
+from danmaku.application.imports import Imports
 from danmaku.adapters.subtitle_parser import parse
 from danmaku.adapters.synthetic import SyntheticSource, synthetic_download_batch, synthetic_part
 from danmaku.adapters.windows_credentials import WindowsCredentialStore
 from danmaku.application.bilibili_login import BilibiliLogin
 from danmaku.application.classification.chatgpt import ChatGPTSessions
 from danmaku.application.classification.model import ModelProvider
+from danmaku.application.classification.presets import PresetService
 from danmaku.application.classification.service import Analyze
 from danmaku.application.classification.settings import Settings
 from danmaku.application.download.ports import DownloadSource
@@ -46,6 +49,7 @@ from danmaku.api.analysis import router as analysis_router
 from danmaku.api.bilibili_login import router as bilibili_login_router
 from danmaku.api.chatgpt import router as chatgpt_router
 from danmaku.api.diagnostics import BrowserRate, RequestDiagnostics, request_fields, router as diagnostics_router
+from danmaku.api.presets import router as presets_router
 from danmaku.api.publication import router as publication_router
 from danmaku.api.review import router as review_router
 from danmaku.api.sending import router as sending_router
@@ -68,6 +72,7 @@ from danmaku.domain.sending import SendWork
 from danmaku.domain.workbench import WorkbenchError
 from danmaku.diagnostics import context, event, identifier, observe_task, open_log, reported
 from danmaku.persistence.database import Database
+from danmaku.desktop_window import DesktopWindowToken, WINDOW_COOKIE_NAME
 from danmaku.portable_lifecycle import PortableLifecycle
 
 
@@ -101,9 +106,13 @@ def create_app(
     local_ports: tuple[int, ...] = (8000, 5173),
     diagnostic_log=None,
     portable: PortableLifecycle | None = None,
+    lifecycle: PortableLifecycle | None = None,
+    desktop_window_token: DesktopWindowToken | None = None,
+    yukkuri_dir: Path | None = None,
 ) -> FastAPI:
     root = data_dir if data_dir is not None else Path(os.environ.get("DANMAKU_DATA_DIR", "data"))
     root = root.resolve()
+    shutdown_lifecycle = lifecycle if lifecycle is not None else portable
     sessions = sessions if sessions is not None else LocalSessions()
     sink = diagnostic_log if diagnostic_log is not None else open_log(root)
 
@@ -120,6 +129,7 @@ def create_app(
             if retirement is not None:
                 event("database", "simulated_deliveries_retired", logging.INFO, detail=json.dumps(retirement))
             app.state.projects = Projects(database)
+            app.state.imports = Imports(database, parse_import)
             ass_parser_version = f"1/pysubs2-{pysubs2.__version__}"
             app.state.subtitles = Subtitles(database, parse, {
                 "ass": ass_parser_version, "txt": ass_parser_version, "srt": f"2/pysubs2-{pysubs2.__version__}",
@@ -153,7 +163,8 @@ def create_app(
                     probe = partial(probe_bilibili, probe_client)
                 app.state.send_connection = connection = SendConnection(probe)
                 gateway = BilibiliGateway(platform_client, connection,
-                                          stopping=(lambda: portable.stopping) if portable else None)
+                                          stopping=(lambda: shutdown_lifecycle.stopping)
+                                          if shutdown_lifecycle else None)
                 bilibili_settings = BilibiliSettings(database, bilibili_credentials, gateway.profile)
                 tasks = Tasks(database, mock_part=synthetic_part,
                               has_saved_credential=bilibili_settings.has_saved_credential,
@@ -192,6 +203,7 @@ def create_app(
                 providers.update(model_providers or {})
                 analysis = Analyze(database, app.state.llm_settings, providers, tasks)
                 app.state.analysis = analysis
+                app.state.presets = PresetService(database)
 
                 async def execute(record: BatchWork):
                     if isinstance(record, SendWork):
@@ -212,9 +224,10 @@ def create_app(
                     asyncio.create_task(preload.run(LOCAL_OWNER_ID, max(poll_interval, 0.5))), "publication_queue",
                 )
                 background = [monitor, renewal, worker_task, publications]
-                if portable:
+                if shutdown_lifecycle:
                     background.append(observe_task(
-                        asyncio.create_task(portable.run(worker, tasks, publications)), "portable_lifecycle",
+                        asyncio.create_task(shutdown_lifecycle.run(worker, tasks, publications)),
+                        "workbench_lifecycle",
                     ))
                 try:
                     chatgpt.refresh(LOCAL_OWNER_ID)
@@ -225,7 +238,7 @@ def create_app(
                         task.cancel()
                     try:
                         await asyncio.gather(*background, return_exceptions=True)
-                        if portable:
+                        if shutdown_lifecycle:
                             await run_in_threadpool(tasks.recover)
                     finally:
                         await chatgpt.close()
@@ -253,7 +266,7 @@ def create_app(
             try:
                 event("server", "starting")
                 # The portable launcher holds this same lock from before binding the listener.
-                with nullcontext() if portable else data_directory_lock(root):
+                with nullcontext() if shutdown_lifecycle else data_directory_lock(root):
                     async with services(app):
                         event("server", "ready")
                         yield
@@ -284,6 +297,7 @@ def create_app(
     app.include_router(workbench_router, prefix="/api/v1")
     app.include_router(inputs_router, prefix="/api/v1")
     app.include_router(analysis_router, prefix="/api/v1")
+    app.include_router(presets_router, prefix="/api/v1")
     app.include_router(chatgpt_router, prefix="/api/v1")
     app.include_router(review_router, prefix="/api/v1")
     app.include_router(sending_router, prefix="/api/v1")
@@ -302,8 +316,9 @@ def create_app(
             return await call_next(request)
 
     if static_dir is not None:
+        yukkuri = yukkuri_dir if yukkuri_dir is not None else static_dir.parent / "public" / "yukkuri"
         app.mount("/yukkuri", OptionalStaticFiles(
-            directory=root / "yukkuri/png" if portable else static_dir.parent / "public" / "yukkuri",
+            directory=yukkuri,
             check_dir=False,
         ), name="yukkuri")
         @app.get("/", include_in_schema=False)
@@ -312,6 +327,16 @@ def create_app(
             return FileResponse(static_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
         app.mount("/", StaticFiles(directory=static_dir, html=True), name="workbench")
+
+    if desktop_window_token is not None:
+        @app.middleware("http")
+        async def require_desktop_window_token(request: Request, call_next):
+            if not desktop_window_token.matches(request.cookies.get(WINDOW_COOKIE_NAME)):
+                return PlainTextResponse(
+                    "请从桌面程序打开工作台。", status_code=403,
+                    headers={"Cache-Control": "no-store"},
+                )
+            return await call_next(request)
 
     @app.exception_handler(WorkbenchError)
     async def use_case_error(request: Request, exc: WorkbenchError) -> JSONResponse:

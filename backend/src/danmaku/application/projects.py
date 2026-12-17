@@ -1,3 +1,5 @@
+from hashlib import sha256
+from itertools import batched
 from json import dumps, loads
 from time import time
 from uuid import uuid4
@@ -6,16 +8,21 @@ from danmaku.application.ports import Repository, UnitOfWork
 from danmaku.application.pagination import decode_cursor, encode_cursor, valid_creation_cursor
 from danmaku.domain.analysis import REVIEWABLE_RUN_STATES
 from danmaku.domain.inputs import (
-    ProjectInputs, ProjectParts, ReviewConfirmation, ReviewReady, Snapshot, SnapshotItemPage, SnapshotMerge,
-    SourcePart, VideoPart, Workflow,
+    ManualPart, ManualSnapshotCreate, NormalizedItem, ProjectInputs, ProjectParts, ReviewConfirmation, ReviewReady,
+    Snapshot, SnapshotExportOptions, SnapshotItem, SnapshotItemPage, SnapshotMerge, SnapshotPreviewItem,
+    SnapshotPreviewPage, SourceItem, SourcePart, VideoPart, Workflow,
 )
 from danmaku.domain.publication import Publication
 from danmaku.domain.workbench import (
-    TERMINAL_STATES, DownloadCheckpoint, Page, Principal, Project, ProjectActivity, ProjectCompletion, ProjectCreate, ProjectDetail,
+    TERMINAL_STATES, DownloadCheckpoint, ImportOrigin, Page, Principal, Project, ProjectActivity, ProjectCompletion, ProjectCreate, ProjectDetail,
     ProjectRename, ProjectTaskState, Task, TaskCreate, TaskKind, TaskProgress, TaskRecord, WorkbenchError,
 )
 
 ACTIVE_STATES = {"queued", "backoff", "running", "pausing", "cancelling"}
+
+
+def _digest(value: object) -> str:
+    return sha256(dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def require_project(repository: Repository, actor: Principal, project_id: str) -> Project:
@@ -58,7 +65,7 @@ def duration_mismatch_message(source: SourcePart, target: VideoPart) -> str | No
 
 def project_activity(states: set[ProjectTaskState], review_ready: bool) -> ProjectActivity:
     """Summarize persisted tasks and the current review confirmation."""
-    stages: tuple[TaskKind, ...] = ("send", "classify", "download")
+    stages: tuple[TaskKind, ...] = ("send", "classify", "import", "download")
     active = any(task.state in ACTIVE_STATES for task in states)
     running_stages = {
         task.kind for task in states
@@ -73,14 +80,15 @@ def project_activity(states: set[ProjectTaskState], review_ready: bool) -> Proje
 
     latest_delivery_step = max(
         (task for task in states if task.kind == "send" or
-         (task.kind == "classify" and task.state in REVIEWABLE_RUN_STATES)),
+         (task.kind == "classify" and not task.analysis_trial and task.state in REVIEWABLE_RUN_STATES)),
         key=lambda task: task.creation_order, default=None,
     )
     if review_ready or (latest_delivery_step and latest_delivery_step.kind == "send"):
         return ProjectActivity(stage="send", active=active)
     if latest_delivery_step:
         return ProjectActivity(stage="review", active=active)
-    if any(task.kind == "classify" or (task.kind == "download" and task.state == "succeeded") for task in states):
+    if any((task.kind == "classify" and not task.analysis_trial)
+           or (task.kind in {"download", "import"} and task.state == "succeeded") for task in states):
         return ProjectActivity(stage="classify", active=active)
     return ProjectActivity(active=active)
 
@@ -187,8 +195,8 @@ class Projects:
                 if workflow.snapshot_id is not None and all(s.id != workflow.snapshot_id for s in snapshots):
                     workflow.snapshot_id = None
                 subtitle_ids = {subtitle.subtitle_version_id for subtitle in subtitles}
-                if workflow.japanese_subtitle_id not in subtitle_ids:
-                    workflow.japanese_subtitle_id = None
+                if workflow.foreign_subtitle_id not in subtitle_ids:
+                    workflow.foreign_subtitle_id = None
                 if workflow.chinese_subtitle_id not in subtitle_ids:
                     workflow.chinese_subtitle_id = None
                 if workflow.analysis_id is not None and repository.run(project_id, workflow.analysis_id) is None:
@@ -221,14 +229,117 @@ class Projects:
             items = repository.snapshot_items(snapshot.id, tuple(loads(after)) if after else None, limit + 1,
                                               offset=offset)
         shown = items[:limit]
+        for item in shown:
+            item.source_name = snapshot.item_origin(item.id)
         next_cursor = encode_cursor(scope, dumps([shown[-1].time_ms, shown[-1].id])) if len(items) > limit else None
         return SnapshotItemPage(items=shown, next_cursor=next_cursor, total_count=total)
+
+    def snapshot_preview(
+        self, actor: Principal, project_id: str, snapshot_ids: list[str], limit: int,
+        page_number: int | None = None,
+    ) -> SnapshotPreviewPage:
+        ids = sorted(set(snapshot_ids))
+        with self.database() as repository:
+            require_project(repository, actor, project_id)
+            snapshots = {snapshot.id: snapshot for snapshot in repository.snapshots(project_id)}
+            selected = [snapshots.get(snapshot_id) for snapshot_id in ids]
+            if any(snapshot is None for snapshot in selected):
+                raise WorkbenchError(404, "snapshot_not_found", "找不到弹幕快照")
+            if any(snapshot.state != "complete" for snapshot in selected if snapshot is not None):
+                raise WorkbenchError(409, "snapshot_incomplete", "弹幕快照尚未完成")
+            total = sum(repository.snapshot_item_count(snapshot_id) for snapshot_id in ids)
+            last_page = max(1, (total + limit - 1) // limit)
+            offset = (min(page_number or 1, last_page) - 1) * limit
+            rows = repository.snapshot_preview_items(ids, limit, offset=offset)
+        by_id = {snapshot.id: snapshot for snapshot in selected if snapshot is not None}
+        items = []
+        for snapshot_id, preview_key, item in rows:
+            snapshot = by_id[snapshot_id]
+            item.source_name = snapshot.item_origin(item.id)
+            data = item.model_dump()
+            data["id"] = preview_key
+            items.append(SnapshotPreviewItem(**data, snapshot_id=snapshot_id, snapshot_name=snapshot.name))
+        return SnapshotPreviewPage(items=items, next_cursor=None, total_count=total)
+
+    def export_snapshot_items(
+        self, actor: Principal, project_id: str, command: SnapshotExportOptions,
+    ) -> list[SnapshotItem]:
+        ids = list(dict.fromkeys(command.snapshot_ids))
+        with self.database() as repository:
+            require_project(repository, actor, project_id)
+            for snapshot_id in ids:
+                require_snapshot(repository, project_id, snapshot_id)
+            return repository.snapshot_export_items(ids)
+
+    def create_manual_snapshot(
+        self, actor: Principal, project_id: str, command: ManualSnapshotCreate, key: str,
+    ) -> Snapshot:
+        request_hash = _digest(command.model_dump(mode="json"))
+        with self.database(write=True) as repository:
+            require_project(repository, actor, project_id)
+            saved = repository.import_request(project_id, key)
+            if saved is not None:
+                if saved[0] != request_hash:
+                    raise WorkbenchError(409, "idempotency_conflict", "幂等键已用于其他请求")
+                snapshot = repository.snapshot(project_id, saved[1])
+                if snapshot is None:
+                    raise WorkbenchError(409, "idempotency_conflict", "幂等键对应的快照已不存在")
+                return snapshot
+            if repository.by_key(actor.id, project_id, key) or repository.bulk_receipt(project_id, key):
+                raise WorkbenchError(409, "idempotency_conflict", "幂等键已用于其他请求")
+            parts = repository.video_parts(project_id)
+            if parts is None:
+                raise WorkbenchError(409, "target_part_missing", "请先解析目标分 P")
+            sid = uuid4().hex
+            title = "手动添加弹幕"
+            count = len(command.items)
+            outside = sum(item.time_ms >= parts.target.duration_ms for item in command.items)
+            repository.save_task(TaskRecord(
+                task=Task(id=sid, project_id=project_id, creation_order=0, kind="import", state="succeeded",
+                          version=1, progress=TaskProgress(done=count, total=count),
+                          checkpoint=DownloadCheckpoint()),
+                inputs=ImportOrigin(kind="import", title=title), created_by=actor.id,
+                idempotency_key=key, source_bvid=None, source_page=None,
+            ))
+            snapshot = Snapshot(
+                id=sid, mode="local", part=ManualPart(title=title, source_id=sid), range_kind="imported",
+                state="draft", segment_count=0, item_count=0, outside_count=outside,
+            )
+            repository.save_snapshot(snapshot)
+            entries = []
+            for index, row in enumerate(command.items, 1):
+                source_key = f"manual:{sid}:{index:05d}"
+                raw = SourceItem(text=row.text, time_ms=row.time_ms, color=int(row.color[1:], 16),
+                                 font_size=row.font_size, mode=row.mode)
+                normalized = NormalizedItem(
+                    source_key=source_key, delivery_key=source_key, time_ms=row.time_ms, text=row.text,
+                    color_rgb=raw.color, font_size=row.font_size, mode=row.mode,
+                )
+                entries.append((raw, normalized))
+            for start in range(0, count, 500):
+                if repository.add_source_items(sid, entries[start:start + 500]) != len(entries[start:start + 500]):
+                    raise RuntimeError("Could not persist manual snapshot items")
+            snapshot.item_count = count
+            snapshot.covered_until_ms = max(row.time_ms for row in command.items) + 1
+            snapshot.state = "complete"
+            snapshot.sequence = repository.next_snapshot_sequence(project_id)
+            snapshot.content_hash = repository.snapshot_content_hash(sid)
+            repository.save_snapshot(snapshot)
+            workflow = repository.workflow(project_id) or Workflow()
+            repository.save_workflow(project_id, workflow.with_inputs(snapshot_id=sid))
+            repository.remember_import(project_id, key, request_hash, sid, True)
+            return snapshot
 
     def merge_snapshots(self, actor: Principal, project_id: str, command: SnapshotMerge) -> Snapshot:
         with self.database(write=True) as repository:
             project = require_project(repository, actor, project_id)
             snapshots = repository.snapshots(project_id)
-            sources = repository.merge_sources(project_id, snapshots)
+            if command.selection == "selected":
+                ids = set(command.snapshot_ids)
+                sources = sorted((s for s in snapshots if s.id in ids and s.state == "complete"
+                                  and s.range_kind != "merged"), key=lambda s: s.sequence or 0)
+            else:
+                sources = repository.merge_sources(project_id, snapshots)
             members = [snapshot.id for snapshot in sources]
             if len(command.snapshot_ids) != len(members) or set(command.snapshot_ids) != set(members):
                 raise WorkbenchError(409, "snapshot_set_changed", "可合并的原始快照已更新，请刷新后重试")
@@ -248,21 +359,28 @@ class Projects:
                 ))
             task_id = uuid4().hex
             count = sum(snapshot.item_count for snapshot in sources)
-            mode = "bilibili" if any(snapshot.mode == "bilibili" for snapshot in sources) else "mock"
+            modes = {s.mode for s in sources}
+            mode = "bilibili" if "bilibili" in modes else "local" if "local" in modes else "mock"
             representative = max(unknown, key=lambda snapshot: snapshot.covered_until_ms) if unknown else longest
             coverage = max(source.covered_until_ms for source in sources)
             snapshot = Snapshot(
                 id=task_id, mode=mode, part=representative.part, range_kind="merged", state="complete",
                 merged_name="合并" + "+".join(f"{source.sequence:02d}" for source in sources),
+                member_names={source.id: source.name for source in sources},
+                origin_names={f"{source.id}:{prefix}": name for source in sources
+                              for prefix, name in source.origins.items()},
+                outside_count=sum(s.outside_count for s in sources),
                 members=members, member_parts={source.id: source.part for source in sources},
                 segment_count=0, item_count=count, covered_until_ms=coverage,
             )
+            local = "local" in modes or any(s.range_kind == "derived" for s in sources)
             repository.save_task(TaskRecord(
-                task=Task(id=task_id, project_id=project_id, creation_order=0, kind="download", state="succeeded",
+                task=Task(id=task_id, project_id=project_id, creation_order=0, kind="import" if local else "download", state="succeeded",
                           version=1, progress=TaskProgress(done=count, total=count), checkpoint=DownloadCheckpoint()),
-                inputs=TaskCreate(kind="download", mode=mode), created_by=actor.id, idempotency_key=f"merge:{task_id}",
-                source_bvid=longest.part.bvid if longest else project.target_bvid,
-                source_page=longest.part.page if longest else project.target_page,
+                inputs=ImportOrigin(kind="import", title=snapshot.name) if local else TaskCreate(kind="download", mode=mode),
+                created_by=actor.id, idempotency_key=f"merge:{task_id}",
+                source_bvid=None if local else longest.part.bvid if longest else project.target_bvid,
+                source_page=None if local else longest.part.page if longest else project.target_page,
             ))
             repository.save_snapshot(snapshot)
             for source in sources:
@@ -295,9 +413,9 @@ class Projects:
         run = repository.run(project_id, ready.run_id)
         if run is None or run.state not in REVIEWABLE_RUN_STATES:
             raise WorkbenchError(409, "analysis_required", "请先完成分析")
-        if ready.revision != repository.review_revision(project_id):
-            raise WorkbenchError(409, "revision_conflict", "审核版本已更新，请重新核对")
-        review = ReviewConfirmation(run_id=ready.run_id, revision=ready.revision, token=uuid4().hex)
+        if run.trial:
+            raise WorkbenchError(409, "trial_run_not_reviewable", "试运行结果不能提交发送")
+        review = ReviewConfirmation(run_id=ready.run_id, token=uuid4().hex)
         workflow = (repository.workflow(project_id) or Workflow()).model_copy(update={"review": review})
         repository.save_workflow(project_id, workflow)
         return workflow

@@ -1,7 +1,8 @@
+import { commitText, confirmPresetImport, createPreset, deactivatePreset, deletePreset, deriveSnapshot, duplicatePreset, exportFile, exportPreset, getPreset, getTrialRunItems, listPresets, listPresetVersions, previewPresetImport, updatePreset } from "../src/api/workbench";
 import { afterEach, expect, it, vi } from "vitest";
 import { watchTask } from "../src/api/taskEvents";
 import {
-  cancelBilibiliLogin, cancelSendTask, changeDelivery, clearSubtitleLanguage, continueDeliveryQueue, controlTask, createAnalysis, createProject,
+  confirmImport, previewImport, cancelBilibiliLogin, cancelSendTask, changeDelivery, clearSubtitleLanguage, continueDeliveryQueue, controlTask, createAnalysis, createManualSnapshot, createProject, exportSnapshots,
   createPreloadProject, createSend, createTask, decideOverduePublication, decidePublicationRefresh, refreshPublication,
   deleteProject, getActiveSendTaskId, getAnalysisRun, getBilibiliLogin, getModelSettings, getPendingSendDecision, getSendPreview, getSendTiming, getSettings,
   getInterruptedSendCount, getOverduePublication, getOverduePublicationDetails, getBilibiliLogoutImpact,
@@ -67,16 +68,16 @@ it("refreshes and decides publication with CSRF and the matching task versions",
   }
 });
 
-it("submits the edited review text with its item and expected revision", async () => {
-  const commit = { revision: 5, changed_count: 1, selected_count: 3 };
+it("submits the edited review text with its item", async () => {
+  const commit = { changed_count: 1, selected_count: 3 };
   const fetch = vi.fn().mockResolvedValue(Response.json(commit));
   vi.stubGlobal("fetch", fetch);
-  await expect(updateReviewText("project", "run", 4, "item", "合成改写", "csrf")).resolves.toEqual(commit);
+  await expect(updateReviewText("project", "run", "item", "合成改写", "csrf")).resolves.toEqual(commit);
   const [[url, init]] = fetch.mock.calls;
   expect(url).toBe("/api/v1/projects/project/review/text");
   expect(init.method).toBe("PATCH");
   expect(init.headers.get("X-CSRF-Token")).toBe("csrf");
-  expect(JSON.parse(init.body)).toEqual({ run_id: "run", expected_revision: 4, item_id: "item", text: "合成改写" });
+  expect(JSON.parse(init.body)).toEqual({ run_id: "run", item_id: "item", text: "合成改写" });
 });
 
 it("reads the latest sending connection status without caching", async () => {
@@ -84,7 +85,7 @@ it("reads the latest sending connection status without caching", async () => {
   vi.stubGlobal("fetch", fetch);
   const { signal } = new AbortController();
   await expect(getSendConnection(signal)).resolves.toBe(false);
-  expect(fetch).toHaveBeenCalledWith("/api/v1/send-queue/connection", { signal, cache: "no-store" });
+  expect(fetch).toHaveBeenCalledWith("/api/v1/send-queue/connection", expect.objectContaining({ signal, cache: "no-store" }));
 });
 
 it("reads preloading options and submits only the selected part or overdue decision", async () => {
@@ -98,10 +99,10 @@ it("reads preloading options and submits only the selected part or overdue decis
   await decideOverduePublication("earliest-task", false, "csrf");
   await prioritizeSendTask(initial, "csrf", "active-preload");
   const [list, create, overdue, decide, prioritize] = fetch.mock.calls;
-  expect(list).toEqual(["/api/v1/preload/parts", { cache: "no-store" }]);
+  expect(list).toEqual(["/api/v1/preload/parts", expect.objectContaining({ cache: "no-store" })]);
   expect(create[0]).toBe("/api/v1/preload/projects");
   expect(JSON.parse(create[1].body)).toEqual({ bvid: part.bvid, page: part.page });
-  expect(overdue).toEqual(["/api/v1/preload/overdue", { signal, cache: "no-store" }]);
+  expect(overdue).toEqual(["/api/v1/preload/overdue", expect.objectContaining({ signal, cache: "no-store" })]);
   expect(decide[0]).toBe("/api/v1/preload/overdue");
   expect(JSON.parse(decide[1].body)).toEqual({ task_id: "earliest-task", send: false });
   expect(JSON.parse(prioritize[1].body)).toEqual({ expected_version: initial.version, confirmed_preload_task_id: "active-preload" });
@@ -125,7 +126,44 @@ it.each([
   expect(download[1].headers.get("Idempotency-Key")).toBe("download-key");
 });
 
-it("uses scoped snapshot reads and writes, including the reviewed revision and merge confirmation", async () => {
+it("sends the same import bytes without format or encoding settings, and opts in to selected merge", async () => {
+  const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({})));
+  vi.stubGlobal("fetch", fetch);
+  const input = {
+    projectId: "project", csrf: "token", body: new Blob(["00:00 hello"]), options: { filename: "dance.json" },
+  };
+  await previewImport(input);
+  await confirmImport(input, "key", "hash", true, false);
+  await mergeSnapshots("project", ["a", "b"], "token", false, true);
+  const [preview, confirm, merge] = fetch.mock.calls;
+  expect(preview[0]).toBe("/api/v1/projects/project/imports/preview?filename=dance.json");
+  expect(confirm[0]).toBe("/api/v1/projects/project/imports?filename=dance.json");
+  expect(confirm[1].body).toBe(preview[1].body);
+  expect(new Headers(confirm[1].headers).get("Preview-Token")).toBe("hash");
+  expect(new Headers(confirm[1].headers).get("Independent")).toBe("true");
+  expect(new Headers(confirm[1].headers).get("Idempotency-Key")).toBe("key");
+  expect(JSON.parse(merge[1].body).selection).toBe("selected");
+});
+
+it("creates manual snapshots and exports the selected snapshots", async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ id: "manual" }))
+    .mockResolvedValueOnce(new Response("csv-data"));
+  vi.stubGlobal("fetch", fetch);
+  const items = [{ time_ms: 1000, text: "正文", color: "#FFFFFF", font_size: 25, mode: 1 }];
+  await createManualSnapshot("project", items, "token", "manual-key");
+  const blob = await exportSnapshots("project", ["a", "b"], "csv", "token");
+  expect(await blob.text()).toBe("csv-data");
+  const [manual, exported] = fetch.mock.calls;
+  expect(manual[0]).toBe("/api/v1/projects/project/snapshots/manual");
+  expect(manual[1].headers.get("Idempotency-Key")).toBe("manual-key");
+  expect(JSON.parse(manual[1].body)).toEqual({ items });
+  expect(exported[0]).toBe("/api/v1/projects/project/snapshots/export");
+  expect(exported[1].headers.get("X-CSRF-Token")).toBe("token");
+  expect(JSON.parse(exported[1].body)).toEqual({ snapshot_ids: ["a", "b"], format: "csv" });
+});
+
+it("uses scoped snapshot reads and writes, including review confirmation and merge confirmation", async () => {
   const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({})));
   vi.stubGlobal("fetch", fetch);
   await listSnapshotItems("project", "first", "opaque=cursor");
@@ -133,7 +171,7 @@ it("uses scoped snapshot reads and writes, including the reviewed revision and m
   await listSnapshotItems("project", "first", 3, signal);
   await mergeSnapshots("project", ["first", "second"], "csrf", true);
   await selectSnapshot("project", "merged", "csrf");
-  await markReviewReady("project", { run_id: "analysis", revision: 3 }, "csrf");
+  await markReviewReady("project", { run_id: "analysis" }, "csrf");
   await clearSubtitleLanguage("project", "chinese", "csrf");
   const [read, numbered, merge, select, review, clear] = fetch.mock.calls;
   expect(read[0]).toBe("/api/v1/projects/project/snapshots/first/items?cursor=opaque%3Dcursor");
@@ -145,7 +183,7 @@ it("uses scoped snapshot reads and writes, including the reviewed revision and m
   expect(clear[1].method).toBe("DELETE");
   expect(JSON.parse(merge[1].body)).toEqual({ snapshot_ids: ["first", "second"], confirm_duration_mismatch: true });
   expect(JSON.parse(select[1].body)).toEqual({ snapshot_id: "merged" });
-  expect(JSON.parse(review[1].body)).toEqual({ run_id: "analysis", revision: 3 });
+  expect(JSON.parse(review[1].body)).toEqual({ run_id: "analysis" });
   expect([merge, select, review, clear].map(([, init]) => init.headers.get("X-CSRF-Token")))
     .toEqual(["csrf", "csrf", "csrf", "csrf"]);
 });
@@ -158,7 +196,7 @@ it("opens a local session without a pairing code", async () => {
   const [path, init] = fetch.mock.calls[0];
   expect(path).toBe("/api/v1/session");
   expect(init.method).toBe("POST");
-  expect(init.headers).toEqual({ "X-Danmaku-Local": "1" });
+  expect(init.headers.get("X-Danmaku-Local")).toBe("1");
   expect(init.body).toBeUndefined();
 });
 
@@ -274,7 +312,7 @@ it("sends live account and target confirmation and saves model and timing settin
     sending: { item_min_seconds: 5, item_max_seconds: 7, rate_limit_seconds: 180 },
   }, "synthetic-csrf");
   await getSendPreview(initial.project_id, "synthetic-run");
-  await createSend(initial.project_id, "synthetic-run", 3, "review-token", "synthetic-key", "synthetic-csrf",
+  await createSend(initial.project_id, "synthetic-run", "review-token", "synthetic-key", "synthetic-csrf",
     { target_cid: "72002", account_id: "17001" });
   const [[read, get], [settings, put], [preview], [, send]] = fetch.mock.calls;
   expect(read).toBe("/api/v1/settings");
@@ -288,7 +326,7 @@ it("sends live account and target confirmation and saves model and timing settin
   expect(preview).toContain("limit=500");
   expect(send.headers.get("Idempotency-Key")).toBe("synthetic-key");
   expect(JSON.parse(send.body)).toEqual({
-    kind: "send", run_id: "synthetic-run", expected_review_revision: 3, review_confirmation: "review-token",
+    kind: "send", run_id: "synthetic-run", review_confirmation: "review-token",
     confirmation: { target_cid: "72002", account_id: "17001" },
   });
 });
@@ -311,7 +349,7 @@ it("forwards the idempotency key, CSRF token and expected version", async () => 
 
 it("forwards the confirmed logout and versioned preload replacement", async () => {
   const task = { task_id: "overdue-batch", expected_version: 5 };
-  const review = { run_id: "original-run", revision: 7, token: "review-token" };
+  const review = { run_id: "original-run", token: "review-token" };
   const fetch = vi.fn()
     .mockResolvedValueOnce(Response.json({ preload_confirmation: "logout-token" }))
     .mockResolvedValueOnce(new Response(null, { status: 204 }))
@@ -328,7 +366,7 @@ it("forwards the confirmed logout and versioned preload replacement", async () =
   const confirmation = {
     target_cid: "101", account_id: "17002", allow_saved_publication_time: true, skip_uploader_comments: true,
   };
-  await createSend(renewed.project_id, review.run_id, review.revision, review.token, "replacement-key",
+  await createSend(renewed.project_id, review.run_id, review.token, "replacement-key",
     csrf, confirmation, renewed.task);
   const [[tokenPath, tokenOptions], [logoutPath, logout], [overduePath], [confirmPath, confirm], [sendPath, send]] =
     fetch.mock.calls;
@@ -347,7 +385,7 @@ it("requests the frozen Bilibili batch and uses scoped delivery filters and vers
   vi.stubGlobal("fetch", fetch);
   await getSendPreview("synthetic-project", "synthetic-run", "page=2");
   const confirmation = { target_cid: "72002", account_id: "17001" };
-  await createSend("synthetic-project", "synthetic-run", 7, "review-token", "send-key", "synthetic-csrf", confirmation);
+  await createSend("synthetic-project", "synthetic-run", "review-token", "send-key", "synthetic-csrf", confirmation);
   await listDeliveries("synthetic-task", "unknown", 2, 10);
   await resolveDelivery("synthetic-task", "synthetic-delivery", 13, "retry", "synthetic-csrf");
 
@@ -357,7 +395,7 @@ it("requests the frozen Bilibili batch and uses scoped delivery filters and vers
   expect(create[1].headers.get("Idempotency-Key")).toBe("send-key");
   expect(create[1].headers.get("X-CSRF-Token")).toBe("synthetic-csrf");
   expect(JSON.parse(create[1].body)).toEqual({
-    kind: "send", run_id: "synthetic-run", expected_review_revision: 7, review_confirmation: "review-token", confirmation,
+    kind: "send", run_id: "synthetic-run", review_confirmation: "review-token", confirmation,
   });
   expect(ledger[0]).toBe("/api/v1/tasks/synthetic-task/deliveries?page=2&limit=10&status=unknown");
   expect(resolve[0]).toBe("/api/v1/tasks/synthetic-task/deliveries/synthetic-delivery/resolve");
@@ -672,9 +710,11 @@ it.each(["srt", "txt"] as const)("phase 2 client submits live mode and uploads o
     kind: "download", mode: "bilibili",
   });
   const file = new File(["1\n00:00:01,000 --> 00:00:02,000\n合成"], `synthetic.${format}`);
-  await uploadSubtitle(initial.project_id, file, format, "utf-8", "synthetic-csrf");
+  await uploadSubtitle(initial.project_id, file, format, "synthetic-csrf", "foreign");
   const [url, options] = mockedFetch.mock.calls[1];
-  expect(url).toBe(`/api/v1/projects/synthetic-project/subtitles?format=${format}&encoding=utf-8&filename=synthetic.${format}`);
+  expect(url).toBe(
+    `/api/v1/projects/synthetic-project/subtitles?format=${format}&filename=synthetic.${format}&language=foreign`,
+  );
   expect(new Headers(options?.headers).get("X-CSRF-Token")).toBe("synthetic-csrf");
   expect(new Headers(options?.headers).get("Content-Type")).toBe("application/octet-stream");
   expect(options?.body).toBe(file);
@@ -690,7 +730,7 @@ it("sends model credentials only on settings writes and pins analysis inputs", a
     thinking_enabled: false, reasoning_effort: "low", extra_requirements: "合成要求",
   }, "synthetic-csrf");
   await createAnalysis("p1", "analysis-key", "synthetic-csrf", {
-    snapshot_id: "s1", subtitle_version_id: "u1", japanese_subtitle_version_id: "u2", llm_config_version: 4,
+    snapshot_id: "s1", subtitle_version_id: "u1", foreign_subtitle_version_id: "u2", llm_config_version: 4,
   });
   await getAnalysisRun("p1", "r1");
   await listTasks("p1", "next=page", "classify");
@@ -708,7 +748,7 @@ it("sends model credentials only on settings writes and pins analysis inputs", a
   expect(new Headers(submit[1]?.headers).get("X-CSRF-Token")).toBe("synthetic-csrf");
   expect(JSON.parse(String(submit[1]?.body))).toEqual({
     kind: "classify", snapshot_id: "s1", subtitle_version_id: "u1",
-    japanese_subtitle_version_id: "u2", llm_config_version: 4,
+    foreign_subtitle_version_id: "u2", llm_config_version: 4,
   });
   expect(run[0]).toBe("/api/v1/projects/p1/runs/r1");
   expect(tasks[0]).toBe("/api/v1/projects/p1/tasks?cursor=next%3Dpage&kind=classify");
@@ -751,8 +791,8 @@ it("updates send timing and explicitly removes a saved model key", async () => {
 });
 
 it.each([
-  { subtitle_version_id: "zh1", japanese_subtitle_version_id: null },
-  { subtitle_version_id: null, japanese_subtitle_version_id: "ja1" },
+  { subtitle_version_id: "zh1", foreign_subtitle_version_id: null },
+  { subtitle_version_id: null, foreign_subtitle_version_id: "ja1" },
 ])("submits analysis with one subtitle language (%j)", async (subtitles) => {
   const mockedFetch = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({}));
   vi.stubGlobal("fetch", mockedFetch);
@@ -795,22 +835,22 @@ it("sends review filters, an explicit page and an atomic revisioned update", asy
   });
   expect(options.signal).toBe(signal);
 
-  await updateReview("project", "run", 7, ["first", "second"], false, "synthetic-csrf");
+  await updateReview("project", "run", ["first", "second"], false, "synthetic-csrf");
   const [path, init] = fetch.mock.calls[1];
   expect(path).toBe("/api/v1/projects/project/review");
   expect(init.method).toBe("PATCH");
   expect(init.headers.get("X-CSRF-Token")).toBe("synthetic-csrf");
   expect(JSON.parse(init.body)).toEqual({
-    run_id: "run", expected_revision: 7, item_ids: ["first", "second"], selected: false,
+    run_id: "run", item_ids: ["first", "second"], selected: false,
   });
 });
 
 it("sends all active filters in a single bulk review request", async () => {
-  const commit = { revision: 8, changed_count: 599, selected_count: 0 };
+  const commit = { changed_count: 599, selected_count: 0 };
   const fetch = vi.fn().mockResolvedValue(Response.json(commit));
   vi.stubGlobal("fetch", fetch);
 
-  await expect(updateReviewSelection("project", "run", 7, { category: "needs_review", selected: true, q: "合成" },
+  await expect(updateReviewSelection("project", "run", { category: "needs_review", selected: true, q: "合成" },
     false, "synthetic-csrf")).resolves.toEqual(commit);
   expect(fetch).toHaveBeenCalledTimes(1);
   const [path, init] = fetch.mock.calls[0];
@@ -818,32 +858,21 @@ it("sends all active filters in a single bulk review request", async () => {
   expect(init.method).toBe("PATCH");
   expect(init.headers.get("X-CSRF-Token")).toBe("synthetic-csrf");
   expect(JSON.parse(init.body)).toEqual({
-    run_id: "run", expected_revision: 7, filters: { category: "needs_review", selected: true, q: "合成" }, selected: false,
+    run_id: "run", filters: { category: "needs_review", selected: true, q: "合成" }, selected: false,
   });
 });
 
-it("surfaces review revision conflicts without retrying the write", async () => {
-  const fetch = vi.fn().mockResolvedValue(Response.json({
-    error: { code: "revision_conflict", message: "审核版本已更新" },
-  }, { status: 409 }));
-  vi.stubGlobal("fetch", fetch);
-
-  await expect(updateReview("project", "run", 7, ["visible-page-item"], true, "synthetic-csrf"))
-    .rejects.toMatchObject({ status: 409, code: "revision_conflict", message: "审核版本已更新" });
-  expect(fetch).toHaveBeenCalledTimes(1);
-});
-
-it("sends a signed millisecond offset and range choice with the review revision", async () => {
-  const commit = { revision: 8, changed_count: 3, selected_count: 2 };
+it("sends a signed millisecond offset and range choice", async () => {
+  const commit = { changed_count: 3, selected_count: 2 };
   const fetch = vi.fn().mockResolvedValue(Response.json(commit));
   vi.stubGlobal("fetch", fetch);
-  expect(await updateReviewOffset("project", "run", 7, "synthetic-item", -125, true, "synthetic-csrf")).toEqual(commit);
+  expect(await updateReviewOffset("project", "run", "synthetic-item", -125, true, "synthetic-csrf")).toEqual(commit);
   const [path, init] = fetch.mock.calls[0];
   expect(path).toBe("/api/v1/projects/project/review/offset");
   expect(init.method).toBe("PATCH");
   expect(init.headers.get("X-CSRF-Token")).toBe("synthetic-csrf");
   expect(JSON.parse(init.body)).toEqual({
-    run_id: "run", expected_revision: 7, item_id: "synthetic-item", offset_ms: -125, apply_to_following: true,
+    run_id: "run", item_id: "synthetic-item", offset_ms: -125, apply_to_following: true,
   });
 });
 
@@ -857,23 +886,95 @@ it("loads all matching review rows in cursor order for one scrollable list", asy
     const end = offset + 500;
     return Response.json({
       items: items.slice(offset, end), next_cursor: end < items.length ? String(end) : null,
-      revision: 8, selected_count: 2, has_needs_review: true,
+      selected_count: 2, has_needs_review: true,
     });
   });
   vi.stubGlobal("fetch", fetch);
   const signal = new AbortController().signal;
 
   await expect(loadReviewResults("project", "run", { q: "合成" }, signal))
-    .resolves.toEqual({ items, revision: 8, selected_count: 2, has_needs_review: true });
+    .resolves.toEqual({ items, selected_count: 2, has_needs_review: true });
   expect(fetch).toHaveBeenCalledTimes(21);
-  expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("cursor=10000"), { signal });
+  expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining("cursor=10000"), expect.objectContaining({ signal }));
 });
 
-it("rejects a scrollable list assembled from different review revisions", async () => {
+it("assembles a scrollable list without review version fields", async () => {
   vi.stubGlobal("fetch", vi.fn()
-    .mockResolvedValueOnce(Response.json({ items: [], next_cursor: "next", revision: 8, selected_count: 0 }))
-    .mockResolvedValueOnce(Response.json({ items: [], next_cursor: null, revision: 9, selected_count: 0 })));
+    .mockResolvedValueOnce(Response.json({ items: [{ item_id: "first" }], next_cursor: "next", selected_count: 0 }))
+    .mockResolvedValueOnce(Response.json({ items: [{ item_id: "second" }], next_cursor: null, selected_count: 0 })));
 
   await expect(loadReviewResults("project", "run", {}, new AbortController().signal))
-    .rejects.toMatchObject({ status: 409, code: "revision_conflict" });
+    .resolves.toMatchObject({ items: [{ item_id: "first" }, { item_id: "second" }] });
+});
+
+
+it("binds review exports, edits and derived snapshots to the preview", async () => {
+  const mock = vi.fn().mockResolvedValueOnce(new Response("sample"))
+    .mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(Response.json({}));
+  vi.stubGlobal("fetch", mock);
+  const version = { run_id: "run" };
+  const file = await exportFile("p", { ...version, format: "csv", original_text: false, original_time: false,
+    selected_only: true, compatible_only: false }, "csrf", "export");
+  expect(await file.text()).toBe("sample");
+  await commitText("p", { ...version, filters: { sources: ["A", "B"] }, action: "spaces",
+    find: "", replacement: "", include_edited: false }, "csrf", "preview", "bulk");
+  await deriveSnapshot("p", version, "csrf", "derived");
+  const [download, change, snapshot] = mock.mock.calls;
+  expect(download[1].headers.get("Preview-Token")).toBe("export");
+  expect(change[1].headers.get("Idempotency-Key")).toBe("bulk");
+  expect(change[1].headers.get("Preview-Token")).toBe("preview");
+  expect(JSON.parse(change[1].body).filters.sources).toEqual(["A", "B"]);
+  expect(snapshot[0]).toBe("/api/v1/projects/p/snapshots/from-review");
+  expect(JSON.parse(snapshot[1].body)).toEqual(version);
+});
+
+it("manages presets, trial analysis requests, and generic review decision filters", async () => {
+  const mock = vi.fn().mockImplementation(async () => Response.json({ items: [], next_cursor: null }));
+  vi.stubGlobal("fetch", mock);
+
+  await listPresets(true);
+  await getPreset("preset-1");
+  await listPresetVersions("preset-1");
+  await createPreset({
+    name: "广告筛选", description: "清理推广", operations: ["filter"], subtitle_policy: "none", instructions: "排除广告",
+  }, "csrf-token");
+  await updatePreset("preset-1", {
+    name: "广告筛选 v2", description: "", operations: ["filter"], subtitle_policy: "optional",
+    instructions: "排除广告与引流", expected_version: 1,
+  }, "csrf-token");
+  await duplicatePreset("preset-1", "csrf-token", { version: 1 });
+  await deactivatePreset("preset-1", 2, "csrf-token");
+  await exportPreset("preset-1");
+  await previewPresetImport('{"format_version":1}', "csrf-token");
+  await confirmPresetImport('{"format_version":1}', "preview-tok", "csrf-token");
+  await createAnalysis("p1", "trial-key", "csrf-token", {
+    snapshot_id: "s1", llm_config_version: 2, preset_id: "preset-1", preset_version: 2,
+    run_requirements: "临时要求", trial: true, sample: { mode: "random", count: 15, seed: 42 },
+  });
+  await getTrialRunItems("p1", "r-trial");
+  await listReview("p1", "r-formal", { decision: "exclude" }, undefined, 100);
+  await deletePreset("preset-1", "csrf-token");
+
+  const calls = mock.mock.calls;
+  expect(calls[0][0]).toBe("/api/v1/presets?include_inactive=true");
+  expect(calls[1][0]).toBe("/api/v1/presets/preset-1");
+  expect(calls[2][0]).toBe("/api/v1/presets/preset-1/versions");
+  expect(calls[3][0]).toBe("/api/v1/presets");
+  expect(calls[4][0]).toBe("/api/v1/presets/preset-1");
+  expect(calls[4][1].method).toBe("PUT");
+  expect(JSON.parse(String(calls[4][1].body))).toMatchObject({ expected_version: 1, subtitle_policy: "optional" });
+  expect(calls[5][0]).toBe("/api/v1/presets/preset-1/duplicate");
+  expect(calls[6][0]).toBe("/api/v1/presets/preset-1/deactivate");
+  expect(calls[7][0]).toBe("/api/v1/presets/preset-1/export");
+  expect(calls[8][0]).toBe("/api/v1/presets/import/preview");
+  expect(calls[9][0]).toBe("/api/v1/presets/import");
+  expect(new Headers(calls[9][1].headers).get("Preview-Token")).toBe("preview-tok");
+  expect(JSON.parse(String(calls[10][1].body))).toEqual({
+    kind: "classify", snapshot_id: "s1", llm_config_version: 2, preset_id: "preset-1", preset_version: 2,
+    run_requirements: "临时要求", trial: true, sample: { mode: "random", count: 15, seed: 42 },
+  });
+  expect(calls[11][0]).toBe("/api/v1/projects/p1/runs/r-trial/trial-items");
+  expect(calls[12][0]).toContain("decision=exclude");
+  expect(calls[13][0]).toBe("/api/v1/presets/preset-1");
+  expect(calls[13][1].method).toBe("DELETE");
 });

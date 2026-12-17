@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadYukkuriAssets, nextPortrait, PullCord } from "../src/components/galactrex/pull-cord-yukkuri";
+import { pullCordGeometry } from "../src/components/galactrex/motion/use-pull-cord";
 
 const cirno = "ゆっくりチルノ";
 const daiyousei = "ゆっくり大妖精";
@@ -68,6 +69,28 @@ it("omits missing optional layers and keeps the only possible portrait", async (
   expect(markup.match(/<img /g)).toHaveLength(5);
   expect(markup).toContain(encodeURIComponent("006_猫目.png"));
   expect(markup).not.toContain(encodeURIComponent("001_後ろ姿.png"));
+});
+
+it("scales the complete yukkuri pull cord with the workbench scale", async () => {
+  mockAssets(baseLayers, []);
+  const assets = (await loadYukkuriAssets())!.light!;
+  vi.stubGlobal("document", { documentElement: {} });
+  vi.stubGlobal("getComputedStyle", () => ({ fontSize: "24px" }));
+  const markup = renderToStaticMarkup(<PullCord assets={assets} theme="light" label="Synthetic"
+    length={100} threshold={40} avatarWidth={60} onPull={() => {}} />);
+
+  expect(markup).toContain('width="72"');
+  expect(markup).toContain('height="246"');
+  expect(markup).toMatch(/width="13\.649/);
+  expect(markup).toMatch(/stroke-width="11\.024/);
+  expect(markup).toContain('d="M 36 0 Q 36 64.911 36 118.02"');
+  expect(markup).toContain("top:135px;left:21px");
+  expect(markup).toContain("width:90px;height:78px");
+  expect(markup).toContain("clip-path:inset(0 -100vmax -100vmax -100vmax)");
+  expect(pullCordGeometry({ length: 100, threshold: 40, attachOffset: 20, scale: 1.5 })).toEqual({
+    center: 36, length: 150, threshold: 60, attachOffset: 30,
+    dragLeft: -42, dragRight: 42, dragBottom: 120, tugDistance: 78,
+  });
 });
 
 it("can change a mouth or toggle an available effect when the eyes have no alternative", async () => {

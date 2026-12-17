@@ -92,7 +92,7 @@ class SendCapabilities(BaseModel):
     platform_verified: bool = False
 
 
-LIVE_CAPABILITIES = SendCapabilities(modes=(1, 4, 5, 7), font_sizes=(18, 25, 36))
+LIVE_CAPABILITIES = SendCapabilities(modes=(1, 4, 5, 7), font_sizes=(18, 25))
 BilibiliSendError = Literal[
     "bilibili_credential_missing", "bilibili_credential_rejected",
     "bilibili_account_changed", "bilibili_access_denied", "bilibili_sdk_missing",
@@ -123,7 +123,6 @@ class SendItem(BaseModel):
 class SendBatch(BaseModel):
     id: str
     run_id: str
-    review_revision: int
     account_id: NumericId
     secondary_account_id: NumericId | None = None
     target: VideoPart
@@ -136,11 +135,12 @@ class SendBatch(BaseModel):
 
 
 class SendPreviewItem(SendItem):
+    source_name: str | None = None
     level_skip: bool = False
 
 
 class SendPreview(BaseModel):
-    revision: int
+    has_notice: bool = False
     review_confirmation: str | None = None
     selected_count: int
     outside_count: int

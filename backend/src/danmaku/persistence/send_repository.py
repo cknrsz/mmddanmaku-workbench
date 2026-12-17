@@ -11,10 +11,10 @@ from danmaku.domain.sending import (
 )
 from danmaku.domain.settings import SendingSettings
 from danmaku.domain.workbench import Task, TaskRecord
-from danmaku.persistence.analysis_repository import AnalysisBatchRow, AnalysisRunRow, ClassificationRow
+from danmaku.persistence.analysis_repository import AnalysisBatchRow, AnalysisRunBatchRow, AnalysisRunRow, ClassificationRow
 from danmaku.persistence.input_rows import CueRow, ProjectPartsRow, SnapshotRow, SourceItemRow, SourcePullRow, SubtitleRow
 from danmaku.persistence.repository import Base, ProjectRow, SendQueueRow, TaskEventRow, TaskRow
-from danmaku.persistence.review_repository import ReviewDecisionRow, ReviewRepository
+from danmaku.persistence.review_repository import ReviewRepository, ReviewSelectionRow
 
 
 GLOBAL_SEND_COOLDOWN_KEY = "rate-limit:global"
@@ -141,7 +141,7 @@ class SendRepository(ReviewRepository):
         self.session.merge(SendTimingRow(owner_id=owner_id, data=settings.model_dump()))
 
     def task_in_use(self, task: Task) -> bool:
-        if task.kind == "download":
+        if task.kind in {"download", "import"}:
             dependency = select(AnalysisRunRow.id).where(AnalysisRunRow.snapshot_id == task.id)
             other_pulls = select(SourcePullRow.task_id).where(
                 SourcePullRow.snapshot_id == task.id, SourcePullRow.task_id != task.id,
@@ -161,8 +161,9 @@ class SendRepository(ReviewRepository):
             self.session.execute(delete(DeliveryRow).where(DeliveryRow.batch_id == task_id))
             self.session.execute(delete(SendBatchRow).where(SendBatchRow.id == task_id))
         elif task.kind == "classify":
-            self.session.execute(delete(ReviewDecisionRow).where(ReviewDecisionRow.run_id == task_id))
+            self.session.execute(delete(ReviewSelectionRow).where(ReviewSelectionRow.run_id == task_id))
             self.session.execute(delete(ClassificationRow).where(ClassificationRow.run_id == task_id))
+            self.session.execute(delete(AnalysisRunBatchRow).where(AnalysisRunBatchRow.run_id == task_id))
             self.session.execute(delete(AnalysisBatchRow).where(AnalysisBatchRow.run_id == task_id))
             self.session.execute(delete(AnalysisRunRow).where(AnalysisRunRow.id == task_id))
             workflow = self.workflow(task.project_id)
@@ -198,8 +199,9 @@ class SendRepository(ReviewRepository):
             (DeliveryRow, DeliveryRow.batch_id.in_(tasks)),
             (SendBatchRow, SendBatchRow.id.in_(tasks)),
             (LiveDeliveryRow, LiveDeliveryRow.project_id == project_id),
-            (ReviewDecisionRow, ReviewDecisionRow.run_id.in_(runs)),
+            (ReviewSelectionRow, ReviewSelectionRow.run_id.in_(runs)),
             (ClassificationRow, ClassificationRow.run_id.in_(runs)),
+            (AnalysisRunBatchRow, AnalysisRunBatchRow.run_id.in_(runs)),
             (AnalysisBatchRow, AnalysisBatchRow.run_id.in_(runs)),
             (AnalysisRunRow, AnalysisRunRow.project_id == project_id),
             (SourcePullRow, SourcePullRow.task_id.in_(tasks)),

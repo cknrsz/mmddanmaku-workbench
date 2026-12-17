@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-A full-stack application that uses large language models (LLMs) to preserve historical viewer comments when bringing older videos back to a new audience on Bilibili.
+A local Windows desktop application for migrating, AI-filtering, organizing, and batch-posting Bilibili danmaku (bullet comments). Originally built to filter out redundant viewer-made translation comments when re-uploading subtitled Touhou MMD videos, it now also supports custom LLM filtering presets, local batch editing, dual-account posting, and preloading comments for scheduled video releases.
 
 ## Background and Motivation
 
@@ -31,55 +31,57 @@ Manually reviewing hundreds or thousands of comments, identifying translations, 
 
 ### How this project solves the problem
 
-I built this workbench to automate the process of retrieving, filtering, and reposting danmaku. The application provides an LLM with the original comments and the video's subtitle content. By comparing the comments with the dialogue and its translation, the model identifies translation-related comments while preserving unrelated viewer reactions and discussions.
+I built this workbench to automate the process of retrieving, filtering, organizing, and reposting danmaku. By default, the application provides an LLM with the original comments and the video's subtitle content to distinguish translation-related comments from genuine viewer reactions and discussions. Beyond translation filtering, users can also define custom LLM presets to filter comments by their own rules (such as removing spoilers or spam).
 
-The selected comments are then reposted to the new video through Bilibili's API endpoints, retaining their playback timestamps and visual properties. The entire workflow is managed through a web-based frontend and a local backend, with an optional manual review step to correct the model's decisions before posting.
+The selected comments are then reposted to the target video through Bilibili's API endpoints, retaining their playback timestamps and visual properties. The entire workflow runs in a local desktop application with an optional manual review and local editing stage before posting.
 
-The goal is not simply to copy text, but to **preserve the original community's viewing experience while removing content made redundant by the new subtitles**.
+The goal is not simply to copy text, but to **preserve the original community's viewing experience while giving creators flexible, AI-assisted control over what gets carried over**.
 
 ## Workflow
 
 ```mermaid
 flowchart TD
-    A[Original Bilibili video] --> B[Retrieve timestamped comments]
-    B --> C[LLM-based classification]
-    S[Subtitle files] --> C
-    C --> D[Translation-related: exclude by default]
-    C --> E[Other comments: keep by default]
-    C --> F[Uncertain: flag for review]
-    D --> G[Review and confirm]
-    E --> G
-    F --> G
-    B -. Skip LLM analysis .-> G
-    G --> H[Automated posting queue]
-    H --> I[New subtitled video]
-```
+    A["Original Bilibili video / Local files / Manual entry"] --> B["① Comment Sources (Fetch, Import & Merge)"]
+    B --> Q{"Run LLM Analysis?"}
 
-The tool was originally developed for Chinese-subtitled Touhou Project MMD (MikuMikuDance) videos, but the workflow can also be used for other Bilibili videos with similar needs.
+    Q -->|Yes| C["② LLM Smart Analysis"]
+    S["Subtitle files (when required by preset)"] --> C
+
+    C --> D["Exclude"]
+    C --> E["Keep"]
+    C --> F["Needs Manual Review"]
+
+    D -->|Unchecked by default| G["③ Manual Review & Local Organization<br/>(Advanced Filters / Batch Replace / Dedupe / Time Offset)"]
+    E -->|Checked by default| G
+    F -->|Unchecked, highlighted with reasoning| G
+
+    Q -->|Skip (select all by default)| G
+
+    G -->|Export / Save Snapshot| X["CSV / TSV / JSON or New Snapshot"]
+    G -->|Confirm Preview| H["④ Automated Delivery Queue"]
+    H --> I["Target Bilibili Video"]
+
+    style D fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style E fill:#dcfce7,stroke:#16a34a,color:#166534
+    style F fill:#fef3c7,stroke:#d97706,color:#92400e
+    style I fill:#dcfce7,stroke:#16a34a,color:#166534
+```
 
 ## Screenshots
 
-### 1. Comment retrieval
+### LLM-based analysis
 
-![Comment retrieval](docs/images/弹幕拉取页面.png)
+![LLM-based analysis](docs/images/LLM分析页面.png)
 
-### 2. LLM-based classification
-
-![LLM-based classification](docs/images/LLM分析页面.png)
-
-### 3. Manual review
-
-![Manual review](docs/images/弹幕审核页面.png)
-
-### 4. Automated posting
+### Automated posting
 
 ![Automated posting](docs/images/弹幕发送页面.png)
 
-The current screenshots show the Chinese-language interface.
+*The current screenshots show the Chinese-language interface.*
 
 ## Technical Overview
 
-The project is a local, full-stack application rather than a standalone script. It combines a web interface, persistent project data, LLM integrations, and a background task system that communicates with Bilibili.
+The project is a local, full-stack desktop application rather than a standalone script. It combines a web-based UI inside a native desktop window, persistent local project storage, multi-provider LLM integrations, and a background delivery scheduler that communicates with Bilibili.
 
 | Layer | Technologies |
 | --- | --- |
@@ -87,106 +89,62 @@ The project is a local, full-stack application rather than a standalone script. 
 | Backend | Python, FastAPI |
 | Data persistence | SQLite, SQLAlchemy |
 | LLM integration | DeepSeek, ChatGPT (OAuth), Google AI Studio |
-| Distribution | Portable Windows application |
+| Distribution | Standalone Windows 11 x64 desktop application |
 
 Key engineering aspects include:
 
-- **Context-aware classification:** subtitle content provides the context needed to distinguish translations from ordinary viewer comments. Uncertain results are exposed to the user along with the model's reasoning for the classification.
-- **Human-in-the-loop design:** automated classification assists the user rather than making irreversible decisions. Comments can be edited, selected, excluded, or re-timed before submission.
-- **Background task processing:** posting continues independently of the browser interface while the local backend is running. Tasks support queueing, pausing, cancellation, and retries.
-- **Delivery state tracking:** confirmed submissions are not reposted when a task is resumed. Requests with unknown outcomes are tracked separately for verification, rather than automatically being treated as failures.
-- **Scheduled execution:** posting can be prepared before a video becomes public, with release-time changes and task priorities handled by the scheduler.
-- **Local credential protection:** authentication credentials are stored in the operating system's credential store or protected using Windows DPAPI, depending on the provider.
+- **Context-aware classification & extensible presets:** Subtitle content provides the context needed to separate translations or spoilers from ordinary viewer reactions. Custom user rules are automatically wrapped in a system shell that guards against prompt injection, prevents comment text alteration, and enforces structured outputs.
+- **Human-in-the-loop design:** Automated classification assists the user rather than making irreversible decisions. Uncertain items are highlighted alongside synchronized subtitles and model reasoning, and comments can be filtered, edited, deduplicated, or re-timed before submission.
+- **Background task processing:** Delivery runs in a managed local queue supporting pausing, queue reordering, cancellation, and automatic retries after transient network drops.
+- **Delivery state tracking:** Confirmed submissions are skipped if a canceled task is resumed. Requests sent without a confirmed receipt (e.g., due to sudden disconnects) are isolated as "pending verification" to prevent accidental duplicate posts.
+- **Scheduled execution:** Posting can be prepared in advance for scheduled video releases, with dynamic release-time rechecks and automatic task prioritization.
+- **Local credential protection:** Authentication credentials and API keys stay on the local machine, stored in the Windows Credential Manager or protected via Windows DPAPI depending on the provider.
 
-## Getting Started
+## Key Features
 
-1. On Windows 11 x64, download `danmaku-workbench-windows-portable-x64.zip` from [GitHub Releases](https://github.com/cknrsz/mmddanmaku-workbench/releases).
-2. Extract the entire archive to a writable directory and run `弹幕迁移工作台.exe`. Keep the executable and the `_internal` directory together. No separate installation of Python, Node.js, or other runtime dependencies is required for normal use.
-3. The workbench opens in your default browser. Use the login button in the upper-right corner and scan the QR code with the Bilibili mobile app.
-4. Configure an LLM provider under Settings → Danmaku LLM Analysis if you want to use automatic classification.
+### Multi-source comment preparation
+- **Bilibili fetching:** Pull comments from one or more source videos via BV number or CID (including unavailable videos whose danmaku endpoints remain accessible), preserving playback timestamps, colors, font sizes, display modes, and supported advanced danmaku.
+- **Local import & manual entry:** Import local **CSV, TSV, or JSON** files, or compose comments directly in a built-in editor.
+- **Snapshot management:** Each source is stored as an independent snapshot that can be previewed, merged into a combined dataset, or exported back to CSV/TSV/JSON.
 
-The supported providers include DeepSeek V4.1 Flash, ChatGPT through OAuth, and Google AI Studio through an API key. For Google AI Studio, enter your [API key](https://aistudio.google.com/apikey), retrieve the available models, and select a Gemini or Gemma 4 model. The saved key is used to load the model list when the provider settings are opened again. Thinking options depend on the selected model; the analysis console can display Gemini thinking summaries or thinking text returned by Gemma 4.
+### LLM-based analysis & custom presets
+- **Built-in & custom rules:** Ships with a built-in translation-filtering preset and supports user-defined **Custom LLM Filtering Presets** (e.g., removing spoilers, clearing spam, or keeping only plot discussions). An LLM-assisted preset workflow lets users turn plain-language requirements into structured filtering rules.
+- **Three-way triage:** Comments are sorted into *Keep* (selected by default), *Exclude* (deselected), and *Uncertain / Manual Review* (deselected, highlighted, and paired with the model's reasoning). LLM analysis is optional and can be skipped entirely.
 
-## Core Features
+### Manual review & local organization
+- Review any comment alongside synchronized subtitles and LLM reasoning.
+- Organize datasets locally with advanced filtering, batch find-and-replace, deduplication, timestamp offset adjustments, and snapshot exporting before entering the final posting preview.
 
-### Comment retrieval and preservation
+### Automated posting, dual-account & scheduled preloading
+- **Reliable delivery queue:** Posts comments sequentially with configurable intervals (minimum 5 seconds) and rate-limit backoff. Supports pausing, cancellation, individual comment revocation, and automatic recovery without duplicating confirmed posts.
+- **Dual-account posting:** Optionally sign in with a secondary Bilibili account to dynamically balance posting load based on account levels, with independent interval/rate-limit tracking and live switching between single- and dual-account modes.
+- **Preloading for scheduled releases:** Prepare and approve comments ahead of time for videos awaiting scheduled publication. The scheduler rechecks release status 10 seconds before the expected time, adapts to schedule changes or early releases, temporarily prioritizes scheduled tasks over regular queues, and begins posting automatically once the video goes live.
 
-Create a project using the destination video's BV number (Bilibili's public video identifier) and select the video part you want to populate with comments. Then retrieve comments from one or more source videos using their BV numbers or CIDs (identifiers for individual video parts).
+## Quick Start
 
-Multiple comment collections can be merged into a single dataset. Even comments from an unavailable video may still be retrievable if its CID is known and the platform continues to expose the data.
-
-The application preserves the original comments' playback timestamps, colors, font sizes, and display modes, including supported advanced danmaku formats.
-
-### Subtitle-aware LLM classification
-
-Upload foreign-language subtitles, Chinese subtitles, or both. The application accepts ASS and SRT files, including TXT files containing either subtitle format.
-
-The model assigns comments to three categories:
-
-| Category | Default behavior |
-| --- | --- |
-| Translations and translation-related discussions | Excluded |
-| Other viewer comments | Included |
-| Uncertain cases | Excluded and highlighted for review, with the model's explanation |
-
-LLM analysis is optional. If skipped, all retrieved comments are initially selected for manual review. The same dataset can also be analyzed again using a different model without deleting previous analysis results.
-
-### Manual review and timestamp adjustment
-
-Users retain full control over which comments are reposted. The review interface supports editing comment text, changing playback offsets, and applying timestamp changes to subsequent comments in bulk. This is useful when the destination video has timing differences compared with the source.
-
-A final preview is available before posting begins.
-
-### Automated posting and recovery
-
-Once the user confirms the selection, the backend submits comments one by one through Bilibili's unofficial API endpoints. Posting intervals and waiting periods after rate-limit responses are configurable.
-
-- Pausing a task holds the current task and the tasks behind it. Canceling it marks unsent comments as canceled and allows the next queued task to proceed.
-- Confirmed successful submissions are skipped if a canceled task is resumed. Individual pending comments can also be canceled and retried later.
-- A comment is marked as failed after four rate-limit responses and can be retried later.
-- If a request is sent but no confirmation is received, the comment is marked as requiring verification. The user should check Bilibili before retrying to avoid duplicate comments.
-- Interrupted network connections are retried after connectivity is restored. Shutting down the backend pauses posting tasks.
-
-Canceling a submission in the workbench does not delete comments that have already been posted to Bilibili.
-
-## Additional Features
-
-### Dual-account posting
-
-A secondary Bilibili account can be added in Settings. When dual-account mode is enabled, posting tasks are dynamically distributed between the two accounts. Users can switch between single-account and dual-account operation while a task is running. Both accounts use the same configured posting and retry rules, with independent timing and rate-limit wait states.
-
-### Preloading comments for scheduled video releases
-
-For videos that have already passed moderation and transcoding but are waiting for scheduled publication, the entire comment preparation workflow can be completed in advance. The workbench can detect eligible uploads belonging to the primary account and automatically start posting after the destination video becomes public.
-
-The scheduler accounts for changes in the expected publication time, early publication, delayed publication, and multiple pending tasks. It can temporarily pause an ordinary posting task to prioritize a scheduled release, then resume the previous task automatically.
-
-The backend rechecks publication status 10 seconds before the expected release time. If the time is unchanged, posting begins 5 seconds after the scheduled release. Users can also manually refresh the expected publication time. If the video is already public, the workbench can ask whether to begin posting immediately.
-
-Scheduled tasks are prioritized by expected posting time, with project creation time used to break ties. To start on schedule, the backend must be running and the computer must be online at least 10 seconds before the expected release and throughout posting. If a scheduled release occurs while the backend is offline, the application asks whether to resume the overdue task on the next launch.
+1. On Windows 11 x64, download `danmaku-workbench-windows-x64.zip` from [GitHub Releases](https://github.com/cknrsz/mmddanmaku-workbench/releases) and extract it to a writable directory.
+2. Run `弹幕迁移工作台.exe` to launch the desktop window. No external runtime dependencies need to be installed.
+3. Click the login button in the upper-right corner to sign in via Bilibili QR code. To enable AI filtering, configure an LLM provider under **Settings → LLM Model Configuration** (supports DeepSeek V4.1 Flash, ChatGPT via OAuth, and Google AI Studio via API key).
 
 ## Data Persistence and Privacy
 
-Projects, retrieved comments, analysis results, review decisions, and posting records are stored locally and persist across application restarts.
+Projects, comment snapshots, custom presets, analysis results, review decisions, and delivery logs are persisted locally across restarts.
 
-- Bilibili login credentials (such as cookies, not account passwords) and LLM API keys are stored in the system credential store. Bilibili sessions can be reused and renewed when necessary.
-- ChatGPT authentication tokens are protected locally using Windows Data Protection API (DPAPI). Signing out clears local tokens and attempts to revoke the remote authorization.
-- The application does not send stored credentials to unrelated third parties. Normal use still requires communication with Bilibili and the selected LLM provider. During LLM analysis, comments and relevant subtitle content are sent to that provider for processing.
-
-Closing the browser does not stop the backend. As long as the backend remains active, posting tasks can continue. The interface can be reopened at `http://127.0.0.1:8000/`.
+- Bilibili session credentials (cookies, not passwords) and LLM API keys are stored in the OS credential store; ChatGPT OAuth tokens are encrypted locally with Windows DPAPI.
+- Stored credentials are never sent to unrelated third parties. Normal operation communicates only with Bilibili and the configured LLM provider (which receives comments and relevant subtitles during analysis).
+- Closing the application window pauses active posting and exits cleanly (with a confirmation prompt if a delivery task is currently running).
 
 ## Limitations and Responsible Use
 
-- This is an independent project and uses unofficial Bilibili API endpoints. Their availability and stability are not guaranteed.
-- Migration creates new comments on the destination video; it does not transfer the original authorship or original submission dates.
-- LLM classification is not always accurate. Review the selected comments when necessary before posting.
-- LLM requests may consume API credits or account usage allowances and may incur costs.
-- Users are responsible for following platform rules and respecting the rights of original content creators and commenters.
+- This project relies on unofficial Bilibili API endpoints; availability and stability are not guaranteed.
+- LLM analysis consumes API credits or ChatGPT usage allowances and may incur costs.
+- Migration posts new comments on the destination video and does not transfer original authorship or submission timestamps.
+- Users are responsible for reviewing content before posting and complying with platform rules.
 - Codex was used as a development assistant for this project.
 
 ## Feedback
 
-Report bugs through [GitHub Issues](https://github.com/cknrsz/mmddanmaku-workbench/issues). Application logs are located at `data\logs\workbench.jsonl`. Check logs for sensitive information before sharing them.
+Report bugs through [GitHub Issues](https://github.com/cknrsz/mmddanmaku-workbench/issues). Application logs are stored at `data\logs\workbench.jsonl` (please inspect logs for sensitive information before sharing).
 
 ## Third-Party Components and Artwork
 
@@ -194,15 +152,11 @@ The ChatGPT sign-in button uses the official logo from the OpenAI DevKit ([sourc
 
 The interactive pull cord for switching between light and dark themes is based on [Galactrex UI – Pull Cord](https://galactrex.com/ui/pull-cord/), subject to the [Galactrex UI License](https://galactrex.com/ui/license/).
 
-The optional pull-cord character artwork uses Yukkuri-style illustrations by **らの** from the 「らの式立ち絵」 series. Cirno is used in light mode and Daiyousei in dark mode.
-
-For copyright reasons, the original artwork and generated PNG files are not included. They can be obtained from the creator:
+The optional pull-cord character artwork uses Yukkuri-style illustrations by **らの** from the 「らの式立ち絵」 series (Cirno in light mode, Daiyousei in dark mode). For copyright reasons, original artwork and generated PNGs are not bundled and can be downloaded from the creator:
 
 - Cirno (ゆっくりチルノ): [Distribution page](https://booth.pm/en/items/6141823) · [PSD download](https://booth.pm/downloadables/5221454?variation_id=10373165)
 - Daiyousei (ゆっくり大妖精): [Distribution page](https://booth.pm/en/items/6141847) · [PSD download](https://booth.pm/downloadables/5221490?variation_id=10373209)
 
-Place `ゆっくりチルノ.psd` and `ゆっくり大妖精.psd` in `data\yukkuri\PSD` and run `tools\yukkuri\转换油库里素材.exe`. The converter includes its dependencies and works offline. Refresh the browser after conversion.
+Place `ゆっくりチルノ.psd` and `ゆっくり大妖精.psd` in `data\yukkuri\PSD` and run `tools\yukkuri\转换油库里素材.exe` (works offline), then refresh the page.
 
-Artwork creator: らの · [YouTube channel](https://www.youtube.com/@rano-chan).
-
-Follow the creator's terms of use and the Touhou Project fan content guidelines. The project license does not apply to third-party assets.
+Artwork creator: らの · [YouTube channel](https://www.youtube.com/@rano-chan). Please follow the creator's terms of use and the Touhou Project fan content guidelines. The project license does not apply to third-party assets.

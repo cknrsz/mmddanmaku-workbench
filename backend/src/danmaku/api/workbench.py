@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+import asyncio
 import logging
 from hmac import compare_digest
 from ipaddress import ip_address
@@ -31,7 +32,8 @@ def check_origin(request: Request) -> None:
 
 
 def get_session(request: Request) -> LocalSession:
-    return request.app.state.sessions.authenticate(request.cookies.get(COOKIE_NAME))
+    session = request.app.state.sessions.authenticate(request.cookies.get(COOKIE_NAME))
+    return session
 
 
 ReadSession = Annotated[LocalSession, Depends(get_session)]
@@ -204,7 +206,8 @@ async def task_events(
         loop = asyncio.get_running_loop()
         heartbeat = loop.time() + heartbeat_seconds
         last_run: ConsoleRun | None = None
-        position: tuple[int, int, int] | None = None
+        position: tuple[int, int, int, int] | None = None
+        usage_version: int | None = None
         saved_attempt: int | None = None
         checked_version: int | None = None
         yield ": connected\n\n"
@@ -216,12 +219,16 @@ async def task_events(
             if consoles is not None:
                 run = consoles.runs.get(task_id)
                 update = None
+                usage_payload = None
                 if run is not None:
                     if run is not last_run:
                         last_run = run
                         position = None
+                        usage_version = None
                     update = run.update(position)
                     position = run.position
+                    if (next_usage := run.usage_update(usage_version)) is not None:
+                        usage_payload, usage_version = next_usage
                 elif last_run is not None or checked_version != latest.version:
                     try:
                         saved = await run_in_threadpool(
@@ -239,7 +246,7 @@ async def task_events(
                     shown_attempt = last_run.attempt_id if last_run is not None else saved_attempt
                     saved_attempt = saved.id if saved is not None else None
                     reasoning, output = (saved.reasoning, saved.output) if saved is not None else ("", "")
-                    end = (len(reasoning), len(output), 0)
+                    end = (len(reasoning), len(output), 0, 0)
                     replace = (position is None or shown_attempt != saved_attempt or
                                position[0] > end[0] or position[1] > end[1])
                     summaries = None
@@ -248,17 +255,22 @@ async def task_events(
                     elif not replace and last_run is not None and last_run.summary_parts:
                         summaries = ConsoleSummaries(parts=[])
                     if replace or position != end or summaries is not None:
-                        start = (0, 0, 0) if replace or position is None else position
+                        start = (0, 0, 0, 0) if replace or position is None else position
                         update = ConsoleUpdate(
                             replace=replace, reasoning=reasoning[start[0]:], output=output[start[1]:],
                             summaries=summaries,
                         )
+                    if saved is not None and saved.usage is not None and (replace or usage_version != -1):
+                        usage_payload = saved.usage
+                        usage_version = -1
                     position = end
                     last_run = None
                     checked_version = latest.version
                 if update is not None:
                     payload = update.model_dump_json(exclude={"summaries"} if update.summaries is None else None)
                     yield f"event: analysis.console\ndata: {payload}\n\n"
+                if usage_payload is not None:
+                    yield f"event: analysis.usage\ndata: {usage_payload.model_dump_json()}\n\n"
             if (last > latest.version or
                     (last < latest.version and (not events or events[0].version != last + 1))):
                 yield f"id: {latest.version}\nevent: reset\ndata: {latest.model_dump_json()}\n\n"

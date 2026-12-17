@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 import logging
+from typing import Literal
 
 from danmaku.diagnostics import context, event
 from danmaku.application.sending.connection import SendConnection
@@ -45,13 +46,14 @@ class Worker:
     async def run(self) -> None:
         async with asyncio.TaskGroup() as group:
             for _ in range(PARALLEL_DOWNLOADS):
-                group.create_task(self._run_download_queue())
+                group.create_task(self._run_source_queue("download"))
+            group.create_task(self._run_source_queue("import"))
             group.create_task(self._run_analysis_queue())
             group.create_task(self._run_send_queue())
 
-    async def _run_download_queue(self) -> None:
+    async def _run_source_queue(self, kind: Literal["download", "import"]) -> None:
         while not self.stopping.is_set():
-            record = await self._database(self.tasks.claim, "download")
+            record = await self._database(self.tasks.claim, kind)
             if record is None:
                 await asyncio.sleep(self.poll_interval)
                 continue
@@ -130,7 +132,7 @@ class Worker:
                 result = SendResult(outcome="deferred")
             elif self.stopping.is_set():
                 return None
-            else:
+            elif not isinstance(batch, TaskRecord) or batch.task.kind != "import":
                 result = await self.execute(batch)
         except BatchError as exc:
             failure = exc

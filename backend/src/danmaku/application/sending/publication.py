@@ -164,7 +164,7 @@ class Preload:
         with self.database(write=True) as repository:
             task = require_send_reconfirmation(repository, actor, replacement).task
             batch = repository.send_batch(task.id)
-            ready = ReviewReady(run_id=batch.run_id, revision=repository.review_revision(task.project_id))
+            ready = ReviewReady(run_id=batch.run_id)
             workflow = self.projects.confirm_review(repository, actor, task.project_id, ready)
             return SendReconfirmation(task=replacement, project_id=task.project_id, workflow=workflow)
 

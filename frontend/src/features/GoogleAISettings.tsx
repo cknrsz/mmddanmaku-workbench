@@ -23,6 +23,7 @@ function ThinkingFields({ model, effort, select }: {
       <input type="checkbox" checked={enabled} disabled={!optional}
         onChange={(event) => select(event.currentTarget.checked ? (choices[0] ?? model.default_effort) : "off")} />
       启用思考
+      {!optional && <span className="text-warning">此模型要求思考</span>}
     </label>}
     <label className={!gemma && !enabled ? "field opacity-60" : "field"}>{gemma ? "思考" : "思考强度"}
       <select value={gemma || enabled ? effort : choices[0]} disabled={!gemma && !enabled}

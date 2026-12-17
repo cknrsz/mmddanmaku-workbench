@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { SettingsView } from "../src/api/workbench";
-import { defaultChatGPTEffort, makeSettingsDraft, repostNoticeLength, reviewSettingsDraft } from "../src/features/settingsDraft";
+import { defaultChatGPTEffort, makeSettingsDraft, repostNoticeLength, reviewSettingsDraft, settingsSections } from "../src/features/settingsDraft";
 
 const saved: SettingsView = {
   bilibili: { configured: true, version: 1, account_id: "17001" },
@@ -8,7 +8,6 @@ const saved: SettingsView = {
     configured: true, can_set_reasoning_effort: true, provider: "openai_compatible", base_url: "https://api.deepseek.com",
     model: "deepseek-flash", version: 2, thinking_enabled: true, reasoning_effort: "high", extra_requirements: "",
   },
-  review: { uncheck_small_by_default: true },
   sending: {
     item_min_seconds: 5, item_max_seconds: 7, rate_limit_seconds: 180, dual_account_enabled: false,
     repost_notice_enabled: true, repost_notice_text: "站内转载，因此会将之前的弹幕一并搬运过来（不含弹幕翻译）",
@@ -16,13 +15,14 @@ const saved: SettingsView = {
 };
 
 it("treats restored fields, whitespace, and equivalent timing values as unchanged", () => {
+  expect(settingsSections.llm).toBe("LLM模型配置");
+  expect(settingsSections).toEqual({ llm: "LLM模型配置", sending: "弹幕投递" });
   const draft = makeSettingsDraft(saved);
   expect(reviewSettingsDraft(saved, draft).dirty).toBe(false);
   draft.llm.thinking = false;
   draft.sending.itemMin = "6";
   expect(reviewSettingsDraft(saved, draft).dirty).toBe(true);
   draft.llm.thinking = true;
-  draft.llm.requirements = "  ";
   draft.sending.itemMin = "05";
   expect(reviewSettingsDraft(saved, draft)).toEqual({ dirty: false, update: {}, errors: {} });
 });
@@ -33,11 +33,11 @@ it("combines the edited sections and supports undoing key removal", () => {
   expect(reviewSettingsDraft(saved, draft).update.llm?.remove_api_key).toBe(true);
   draft.llm.removeKey = false;
   expect(reviewSettingsDraft(saved, draft).dirty).toBe(false);
-  draft.llm.requirements = "合成要求";
+  draft.llm.thinking = false;
   draft.sending.rateLimit = "45";
   expect(reviewSettingsDraft(saved, draft)).toMatchObject({
     dirty: true, errors: {}, update: {
-      llm: { extra_requirements: "合成要求" },
+      llm: { thinking_enabled: false },
       sending: { rate_limit_seconds: 45 },
     },
   });
@@ -77,9 +77,9 @@ it.each([
   expect(draft.llm.compatible).toEqual({ baseUrl: base_url, model });
   expect(reviewSettingsDraft(initial, draft).dirty).toBe(false);
 
-  draft.llm.requirements = " 合成要求 ";
+  draft.llm.thinking = false;
   expect(reviewSettingsDraft(initial, draft).update.llm).toMatchObject({
-    provider: "openai_compatible", base_url, model, extra_requirements: "合成要求",
+    provider: "openai_compatible", base_url, model, thinking_enabled: false,
   });
   draft.llm.removeKey = true;
   expect(reviewSettingsDraft(initial, draft).update.llm).toMatchObject({
@@ -87,7 +87,7 @@ it.each([
   });
 
   draft.llm.removeKey = false;
-  draft.llm.requirements = "";
+  draft.llm.thinking = true;
   draft.llm.provider = "deepseek";
   expect(reviewSettingsDraft(initial, draft).update.llm).toMatchObject({
     base_url: "https://api.deepseek.com", model: "deepseek-flash",
@@ -140,25 +140,16 @@ it("counts Unicode characters and keeps overlong uploader notice text out of sav
   });
 });
 
-it("saves the review preference independently and detects undoing the change", () => {
-  const draft = makeSettingsDraft(saved);
-  draft.review.uncheck_small_by_default = false;
-  expect(reviewSettingsDraft(saved, draft).update).toEqual({ review: { uncheck_small_by_default: false } });
-  draft.review.uncheck_small_by_default = true;
-  expect(reviewSettingsDraft(saved, draft).dirty).toBe(false);
-});
-
 it("saves only ChatGPT fields when switching from a DeepSeek draft", () => {
   const draft = makeSettingsDraft(saved);
   draft.llm.key = "synthetic-key";
   draft.llm.provider = "chatgpt_subscription";
   expect(reviewSettingsDraft(saved, draft).errors.llm).toBeTruthy();
   draft.llm.chatGPT = { accountId: "profile-one", model: "gpt-6.1-terra", effort: "none" };
-  draft.llm.requirements = " 合成要求 ";
   const change = reviewSettingsDraft(saved, draft);
   expect(change.update.llm).toEqual({
     provider: "chatgpt_subscription", model: "gpt-6.1-terra", base_url: null, chatgpt_account_id: "profile-one",
-    chatgpt_effort: "none", thinking_enabled: false, extra_requirements: "合成要求",
+    chatgpt_effort: "none", thinking_enabled: false,
   });
   const persisted: SettingsView = { ...saved, llm: { ...saved.llm, ...change.update.llm! } };
   expect(reviewSettingsDraft(persisted, makeSettingsDraft(persisted)).dirty).toBe(false);

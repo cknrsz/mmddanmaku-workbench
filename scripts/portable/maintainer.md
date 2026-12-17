@@ -15,11 +15,16 @@ $publicSha = git -C github-release rev-parse HEAD
 
 可重复指定 `--wheelhouse` 从本地目录读取锁定的 Python 构建依赖。使用 `--sdk-source` 指定 B 站 SDK 源码归档。有已填充的 npm 缓存时，可以设置 `npm_config_offline=true`。变更 Python 依赖时应更新受影响的锁文件。更新 B 站 SDK 时同时更新打包脚本里源码归档的版本、URL 和 SHA-256。
 
+桌面窗口由 `pywebview 6.2.1`、`pythonnet 3.2.1` 和 `clr_loader 0.3.1` 提供，连同 `bottle`、`proxy_tools` 一并锁定在 `scripts/portable/app.lock`。源码态和发布态都从 `portable_launcher.py` 进入，本地双击壳只拉起同一个主程序，不在开发时执行 PyInstaller。打包使用 `--windowed`，收集 `webview`、`pythonnet`、`clr_loader` 的模块、WebView2 托管程序集与 `WebView2Loader.dll`，并排除 Qt、CEF 等未使用后端以控制体积。冻结后会校验 `WebView2Loader.dll`、`Microsoft.Web.WebView2.Core.dll`、`Microsoft.Web.WebView2.WinForms.dll`、`Python.Runtime.dll`、`ClrLoader.dll`、pywebview 注入脚本和应用图标均已进入包内，缺失即中止打包。第三方许可证从锁定虚拟环境逐包收集到 `licenses/Workbench`，打包还会确认 pywebview、pythonnet、clr_loader 和 bottle 的许可证已收集。WebView2 Evergreen Runtime 不随包分发，由 Windows 系统提供；缺少时应用提示安装并退出。
+
 ## 发布前检查
 
-- 在干净 Windows 11 x64 快照记录系统构建号、浏览器版本和 ZIP 哈希。确认未安装 Python、Node.js 和额外的 VC 再分发运行库，以普通桌面用户断网测试。用 Explorer 解压到含中文及空格的目录并实际双击 EXE。检查默认浏览器、WebUI 脚本样式、API、回环监听、可选挂件回退以及程序退出后数据库完整性。
-- 在 Edge 和 Chrome 分别验证关闭最后一个页面、刷新重连、隐藏页面、多标签页、取消与确认离开。用合成投递覆盖全局活动识别、双账号在途、到达超时、预装等待及预装开送。模拟强制结束浏览器、关机、注销、强杀后端。使用 `后端/UI` 回执及 SQLite 检查任务暂停、已确认项不重发、未确认项待核对、预装保留和逾期恢复。
-- 验证并发双击、已有旧版占锁、端口占用、进程强制结束后的残留记录。关闭期间重复启动应当重新验证实例，或在旧锁释放后接管。核对进程数、端口和投递账本。
+- 在干净 Windows 11 x64 快照记录系统构建号、WebView2 Runtime 版本和 ZIP 哈希。确认未安装 Python、Node.js 和额外的 VC 再分发运行库，以普通桌面用户断网测试。用 Explorer 解压到含中文及空格的目录并实际双击 EXE。检查原生窗口标题和图标、加载过渡、WebUI 样式、API、回环监听、可选挂件回退、窗口位置恢复以及程序退出后数据库完整性。
+- 在真实 WebView2 窗口验证随机窗口令牌由 WinForms UI 线程在首次导航前写入 HttpOnly + SameSite=Strict Cookie，普通浏览器直接访问首页、静态资源和 API 均返回 403；继续检查同源会话、错误 CSRF 拒绝、SSE 和页面渲染。确认主题、油库里开关与选中项目在重启后保留，`data\webview2` 被复用；旧进程令牌在新进程启动后失效。实际检查弹幕导出的「另存为」对话框、外部链接跳出以及 ChatGPT OAuth 使用系统浏览器。
+- 验证普通关窗立即退出；用合成投递覆盖活跃态关窗的「继续投递」与「暂停投递并退出」、在途回执等待、双账号、到达超时、预装等待及预装开送。通过注销、关机和强杀后端检查窗口关闭、任务暂停、已确认项不重发、未确认项待核对、预装保留和逾期恢复。
+- 在未安装或临时停用 WebView2 Runtime 的验收快照中确认弹出安装提示后退出，窗口和服务都不启动，也不会打开默认浏览器。
+- 验证并发双击、最小化窗口唤醒、旧版或崩溃进程留下的锁与端口记录、进程强制结束后的残留记录。相同数据目录再次启动应恢复并前置原有窗口，关闭期间重复启动应在旧锁释放后接管。核对进程数、端口和投递账本。
+- 核对便携版冒烟使用内部环境开关，不暴露用户命令行参数；读取 `.portable-port` 时必须同时用本次随机令牌请求健康检查，旧端口或其他本机服务不能使冒烟误判就绪。验证无令牌关闭请求被拒绝、带令牌关闭后正常落盘退出。
 - 用旧版和新版数据库副本验收项目、导入、分析、审核、投递预览、升级备份、高版本拒绝和回退。凭据使用 Windows 交互会话及合成值，复验系统凭据与 DPAPI。真实投递和服务登录使用单独获授权的账号。
 - 放入合成 PSD，断网运行转换器。检查隐藏及透明图层、缺件、损坏文件、失败后保留已有 PNG、包内文件完整、刷新后识别。需要验证作者素材时由使用者自行准备，产物留在个人数据目录。
 
